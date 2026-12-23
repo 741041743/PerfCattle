@@ -31,6 +31,9 @@ from perfcattle.unity.profiles import supported_areas as _supported_areas
 from perfcattle.unity.profiles import supported_versions as _supported_versions
 
 
+FRAME_DEBUGGER_MAX_FRAMES = 10
+
+
 def _report_dir():
     path = os.path.join(os.getcwd(), "report")
     os.makedirs(path, exist_ok=True)
@@ -555,8 +558,19 @@ class UnityCapture(object):
                 result["warning"] = data["warning"]
             return result
 
-    def frame_debugger_capture(self, timeout=10):
-        """Capture the current Unity FrameDebugger response into the report staging directory."""
+    def frame_debugger_capture(self, timeout=10, frames=1):
+        """Capture one or more Unity FrameDebugger frames into the staging directory."""
+        try:
+            frames = int(frames)
+        except (TypeError, ValueError):
+            return {"status": 0, "msg": "frames must be an integer"}
+        if frames < 1 or frames > FRAME_DEBUGGER_MAX_FRAMES:
+            return {
+                "status": 0,
+                "msg": "frames must be between 1 and {}".format(
+                    FRAME_DEBUGGER_MAX_FRAMES
+                ),
+            }
         with self.lock:
             if not self.available or self.backend is None:
                 return {
@@ -565,36 +579,74 @@ class UnityCapture(object):
                 }
             if self.mode != "protocol":
                 return {"status": 0, "msg": "FrameDebugger requires the protocol backend"}
-            name = self._capture_name("frame_debugger")
-            try:
-                data = self.backend.frame_debugger(name, timeout=timeout)
-            except Exception as e:
-                logger.exception(e)
-                return {"status": 0, "msg": str(e)}
-            self.files.append({"name": data["name"], "size": data["size"]})
-            if data.get("json_name"):
-                self.files.append(
-                    {"name": data["json_name"], "size": data["json_size"]}
+            captures = []
+            for index in range(frames):
+                if index:
+                    # Give the player a moment to flush messages from the
+                    # previous disable before enabling the next frame.
+                    time.sleep(0.05)
+                name = self._capture_name("frame_debugger")
+                try:
+                    data = self.backend.frame_debugger(name, timeout=timeout)
+                except Exception as e:
+                    logger.exception(e)
+                    result = {"status": 0, "msg": str(e)}
+                    if captures:
+                        result["frames"] = len(captures)
+                        result["captures"] = captures
+                    return result
+                self.files.append({"name": data["name"], "size": data["size"]})
+                if data.get("json_name"):
+                    self.files.append(
+                        {"name": data["json_name"], "size": data["json_size"]}
+                    )
+                captures.append(
+                    {
+                        "file": data["file"],
+                        "name": data["name"],
+                        "size": data["size"],
+                        "json_file": data.get("json_file"),
+                        "json_name": data.get("json_name"),
+                        "json_size": data.get("json_size"),
+                        "messages": data.get("messages", 0),
+                        "event_count": data.get("event_count", 0),
+                        "detail_count": data.get("detail_count"),
+                        "details_complete": data.get("details_complete"),
+                        "warning": data.get("warning"),
+                    }
                 )
             self._update_meta()
+            total_events = sum(item["event_count"] for item in captures)
+            total_messages = sum(item["messages"] for item in captures)
+            warnings = [item["warning"] for item in captures if item.get("warning")]
             logger.info(
-                "[Unity] FrameDebugger saved: {} ({} events, {} messages)".format(
-                    data["file"],
-                    data.get("event_count", 0),
-                    data.get("messages", 0),
+                "[Unity] FrameDebugger saved {} frame(s): {} ({} events, {} messages)".format(
+                    len(captures),
+                    captures[0]["file"] if len(captures) == 1 else "batch",
+                    total_events,
+                    total_messages,
                 )
             )
-            return {
+            if len(captures) == 1:
+                result = dict(captures[0])
+                result.update(
+                    {
+                        "status": 1,
+                        "frames": 1,
+                        "captures": captures,
+                    }
+                )
+                return result
+            result = {
                 "status": 1,
-                "file": data["file"],
-                "name": data["name"],
-                "size": data["size"],
-                "json_file": data.get("json_file"),
-                "json_name": data.get("json_name"),
-                "json_size": data.get("json_size"),
-                "messages": data.get("messages", 0),
-                "event_count": data.get("event_count", 0),
+                "frames": len(captures),
+                "captures": captures,
+                "messages": total_messages,
+                "event_count": total_events,
             }
+            if warnings:
+                result["warning"] = "; ".join(warnings)
+            return result
 
     def apply_options(self, deep_profiling=None, areas=None):
         """在采集过程中修改 Deep Profiling / Profiler Modules。

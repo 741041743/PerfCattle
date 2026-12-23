@@ -623,6 +623,75 @@ def test_frame_debugger_capture_times_out_when_player_returns_no_frames():
     ]
 
 
+def test_frame_debugger_capture_returns_partial_details_when_player_stalls(tmp_path):
+    session = _frame_debugger_session()
+    sent = []
+
+    def send(packet):
+        sent.append(packet)
+        command = struct.unpack_from("<I", packet, 28)[0]
+        if command == 0:
+            session._on_frame_debugger_frame(
+                _event_list_message(0x111, 2, 2, [("Draw Mesh", 14), ("Draw Sub", 15)])
+            )
+        elif command == 2:
+            limit = struct.unpack_from("<I", packet, 32)[0]
+            if limit == 1:
+                session._on_frame_debugger_frame(_detail_message(index=0))
+
+    session._send = send
+    result = session.capture_frame_debugger(
+        str(tmp_path / "partial.raw"), timeout=0.05
+    )
+
+    assert result["event_count"] == 2
+    assert result["detail_count"] == 1
+    assert result["details_complete"] is False
+    assert result["events"][0]["detail"]["frame_event_index"] == 0
+    assert result["events"][1]["detail"] is None
+    assert "details incomplete (1/2)" in result["warning"]
+    assert session._frame_debugger_active is False
+
+
+def test_frame_debugger_capture_degrades_when_frame_keeps_changing(tmp_path):
+    session = _frame_debugger_session()
+    sent = []
+    counter = [0]
+
+    def send(packet):
+        sent.append(packet)
+        command = struct.unpack_from("<I", packet, 28)[0]
+        if command == 0:
+            session._on_frame_debugger_frame(
+                _event_list_message(0x111, 2, 2, [("Draw Mesh", 14), ("Draw Sub", 15)])
+            )
+        elif command == 2:
+            # Simulate a moving camera: every frame produces a new event list
+            # hash and the player never gets a stable pair of frames.
+            for _ in range(2):
+                counter[0] += 1
+                session._on_frame_debugger_frame(
+                    _event_list_message(
+                        0x1000 + counter[0],
+                        2,
+                        2,
+                        [("Draw Mesh", 14), ("Draw Sub", 15)],
+                    )
+                )
+
+    session._send = send
+    result = session.capture_frame_debugger(
+        str(tmp_path / "unstable.raw"), timeout=0.35
+    )
+
+    assert result["event_count"] == 2
+    assert result["detail_count"] == 0
+    assert result["details_complete"] is False
+    assert "unchanged between consecutive frames" in result["warning"]
+    assert all(event["detail"] is None for event in result["events"])
+    assert result["frame_hash"] == 0x1000 + counter[0]
+
+
 def test_begin_record_restarts_capture_into_a_raw_file():
     session = _session()
     with patch.object(session, "stop_profiler") as stop, patch.object(

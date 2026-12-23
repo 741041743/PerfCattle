@@ -280,7 +280,13 @@ def unityFrameDebuggerCapture():
     """Capture Unity FrameDebugger player messages into the current report."""
     try:
         timeout = float(_arg("timeout", 10))
-        return unity_capture.frame_debugger_capture(timeout=timeout)
+        kwargs = {"timeout": timeout}
+        if "frames" in request.values:
+            try:
+                kwargs["frames"] = int(_arg("frames"))
+            except ValueError:
+                return {"status": 0, "msg": "frames must be an integer"}
+        return unity_capture.frame_debugger_capture(**kwargs)
     except Exception as e:
         logger.exception(e)
         return {"status": 0, "msg": str(e)}

@@ -595,6 +595,13 @@ class ProtocolBackend(object):
         raw_path = os.path.join(self.staging_dir, name + ".frame-debugger.raw")
         data = self.session.capture_frame_debugger(raw_path, timeout=timeout)
         json_path = os.path.join(self.staging_dir, name + ".frame-debugger.json")
+        events = data.get("events", [])
+        detail_count = data.get("detail_count")
+        if detail_count is None:
+            detail_count = sum(1 for event in events if event.get("detail"))
+        details_complete = data.get("details_complete")
+        if details_complete is None:
+            details_complete = detail_count == len(events)
         document = {
             "format": "perfcattle-frame-debugger",
             "format_version": 1,
@@ -605,17 +612,21 @@ class ProtocolBackend(object):
             "frame_hash": data.get("frame_hash"),
             "draw_call_limit": data.get("draw_call_limit"),
             "total_draw_calls": data.get("total_draw_calls"),
-            "event_count": data.get("event_count", len(data.get("events", []))),
+            "event_count": data.get("event_count", len(events)),
+            "detail_count": detail_count,
+            "details_complete": details_complete,
             "raw_messages": data.get("messages", 0),
-            "events": data.get("events", []),
+            "events": events,
         }
+        if data.get("warning"):
+            document["warning"] = data["warning"]
         with open(json_path, "w", encoding="utf-8") as fp:
             json.dump(document, fp, ensure_ascii=False, indent=2)
         raw_size = data["size"]
         json_size = os.path.getsize(json_path)
         self.files.append({"name": os.path.basename(raw_path), "size": raw_size})
         self.files.append({"name": os.path.basename(json_path), "size": json_size})
-        return {
+        result = {
             "file": raw_path,
             "name": os.path.basename(raw_path),
             "size": raw_size,
@@ -624,8 +635,13 @@ class ProtocolBackend(object):
             "json_size": json_size,
             "messages": data.get("messages", 0),
             "event_count": document["event_count"],
-            "events": document["events"],
+            "detail_count": detail_count,
+            "details_complete": details_complete,
+            "events": events,
         }
+        if data.get("warning"):
+            result["warning"] = data["warning"]
+        return result
 
     def begin_record(self):
         """Restart capture so ``profiler.raw`` starts at the recording start.

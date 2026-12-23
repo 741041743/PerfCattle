@@ -29,6 +29,33 @@ def test_frame_debugger_capture_endpoint_passes_timeout():
     capture.assert_called_once_with(timeout=4.5)
 
 
+def test_frame_debugger_capture_endpoint_passes_frames():
+    client = make_client()
+
+    with patch(
+        "perfcattle.view.unity_api.unity_capture.frame_debugger_capture",
+        return_value={"status": 1, "frames": 3, "captures": []},
+    ) as capture:
+        response = client.get(
+            "/apm/unity/frame-debugger/capture",
+            query_string={"timeout": "4.5", "frames": "3"},
+        )
+
+    assert response.json["frames"] == 3
+    capture.assert_called_once_with(timeout=4.5, frames=3)
+
+
+def test_frame_debugger_capture_endpoint_rejects_invalid_frames():
+    client = make_client()
+
+    response = client.get(
+        "/apm/unity/frame-debugger/capture", query_string={"frames": "many"}
+    )
+
+    assert response.json["status"] == 0
+    assert "integer" in response.json["msg"]
+
+
 def test_snapshot_summary_endpoint_parses_new_format_snap(tmp_path):
     scene_dir = tmp_path / "apm_scene" / "unity"
     scene_dir.mkdir(parents=True)

@@ -415,7 +415,8 @@
                 if (!data.available) return;
                 el('status').textContent = uiText('正在抓取，请保持连接…', 'Capturing, keep Unity connected…');
                 const result = await request(memory ? 'snapshot' : 'frame-debugger/capture', 'POST');
-                el('status').textContent = uiText('抓取完成 ', 'Captured ') + (result.name || '');
+                el('status').textContent = uiText('抓取完成 ', 'Captured ') + (result.name || '') +
+                    (result.warning ? ' · ' + result.warning : '');
                 el('search').value = '';
                 await refresh();
             } catch (error) {

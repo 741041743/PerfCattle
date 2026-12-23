@@ -91,9 +91,11 @@ Unity 版本或新的 Profiler 功能。
    Unity 曲线、`unity_stats.log` 与 `profiler.raw` 和 CPU/内存/FPS 等系统
    指标同时开始；开始前面板只显示实时数字。
 
-6. 需要内存快照时，点击 **MemoryProfiler → 抓取**。Unity 2022.3 v16 的 Development Build 可直接走 Protocol，无需在工程添加脚本，也不需要安装 Editor。要同时抓帧，请使用 Protocol 模式。
+6. 需要内存快照时，点击 **MemoryProfiler → 抓取**。Unity 2022.3 v16 的 Development Build 可直接走 Protocol，无需在工程添加脚本，也不需要安装 Editor。要同时抓帧，请使用 Protocol 模式。点击 **FrameDebugger** 时可选择抓取帧数（1–10），每帧会生成独立的 `.frame-debugger.raw/.json` 并在渲染抓帧报告中单独列出。
 
    **测试报告** 分为性能录制、内存数据和渲染抓帧三个分页。每个快照或帧单独列出，无需先生成性能录制报告。可从实时页保持连接，在新标签打开报告进行抓取；详情支持导出独立 HTML、JSON 及原件。系统饼图优先使用采集前的 Android App Summary PSS，缺失时使用快照的驻留区域，不与 Unity 标签统计相加。帧报告按绘制事件的 Draws 汇总，清屏不算绘制；Pass 切换不是 SetPass，事件数也不是 GPU 耗时。
+
+   **FrameDebugger 抓取耗时与帧稳定性**：Unity Player 的 FrameDebugger 只在连续两帧的事件哈希一致时，才发送当前选中事件的详情；每条详情还携带整屏 RGBA 预览（2340×1080 约 10 MB/事件），因此完整抓取 200+ 事件通常需要 1–3 分钟。Unity Editor 原版窗口只拉取事件列表和当前选中事件的详情，所以看起来很快。镜头或场景持续变化时，Player 不会发送任何事件详情：PerfCattle 会提前结束等待，返回最新事件列表并附带 `warning` / `details_complete=false`（不报错）；需要完整详情时请先暂停镜头或保持画面静止再抓取。
 
 7. 停止监控并生成报告。分析页可以单独下载：
 

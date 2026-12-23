@@ -1233,6 +1233,15 @@ class UnityProtocolSession(object):
         event_list = None
         target_hash = None
         latest_hash = None
+        latest_event_list = None
+        stop_reason = None
+
+        # Unity Player only sends the selected event's detail when two
+        # consecutive frames have the same event-list hash. A changing frame
+        # (moving camera / animated scene) therefore never produces a detail;
+        # abort early instead of waiting for every event to time out.
+        unstable_hash_changes = 4
+        unstable_min_seconds = 0.3
 
         def next_frame(deadline):
             nonlocal cursor
@@ -1270,6 +1279,7 @@ class UnityProtocolSession(object):
                     event_list = parse_frame_debugger_event_list(raw)
                     target_hash = event_list["frame_hash"]
                     latest_hash = target_hash
+                    latest_event_list = event_list
                 # Details before the first list have no frame identity and are
                 # discarded; the player will resend one after a limit change.
 
@@ -1278,40 +1288,72 @@ class UnityProtocolSession(object):
                 if index in pending_details:
                     continue
                 request_deadline = time.monotonic() + timeout
+                request_started = time.monotonic()
+                hash_changes = 0
                 while index not in pending_details:
                     if time.monotonic() >= request_deadline:
-                        raise UnityProtocolError(
-                            "FrameDebugger event {} detail timed out".format(index)
-                        )
+                        stop_reason = "unstable" if hash_changes else "timeout"
+                        break
                     if latest_hash != target_hash:
-                        raw = next_frame(request_deadline)
+                        # If the original frame never comes back, do not burn
+                        # the whole per-event timeout waiting for it.
+                        drain_deadline = min(
+                            request_deadline, time.monotonic() + 1.0
+                        )
+                        raw = next_frame(drain_deadline)
                         if raw is None:
-                            raise UnityProtocolError(
-                                "FrameDebugger event {} detail timed out".format(index)
-                            )
+                            if drain_deadline < request_deadline:
+                                stop_reason = "unstable"
+                            else:
+                                stop_reason = "unstable" if hash_changes else "timeout"
+                            break
                         message = parse_frame_debugger_message(raw)
                         if message["kind"] == "event_list":
-                            latest_hash = parse_frame_debugger_event_list(raw)[
-                                "frame_hash"
-                            ]
+                            info = parse_frame_debugger_event_list(raw)
+                            latest_event_list = info
+                            if info["frame_hash"] != target_hash:
+                                hash_changes += 1
+                            latest_hash = info["frame_hash"]
                         elif message["kind"] == "event_detail":
                             remember_detail(raw)
+                        if (
+                            latest_hash != target_hash
+                            and hash_changes >= unstable_hash_changes
+                            and time.monotonic() - request_started
+                            >= unstable_min_seconds
+                        ):
+                            stop_reason = "unstable"
+                            break
                         continue
 
                     self._send_frame_debugger_command(2, index + 1)
                     while index not in pending_details and latest_hash == target_hash:
                         raw = next_frame(request_deadline)
                         if raw is None:
-                            raise UnityProtocolError(
-                                "FrameDebugger event {} detail timed out".format(index)
-                            )
+                            stop_reason = "unstable" if hash_changes else "timeout"
+                            break
                         message = parse_frame_debugger_message(raw)
                         if message["kind"] == "event_list":
-                            latest_hash = parse_frame_debugger_event_list(raw)[
-                                "frame_hash"
-                            ]
+                            info = parse_frame_debugger_event_list(raw)
+                            latest_event_list = info
+                            if info["frame_hash"] != target_hash:
+                                hash_changes += 1
+                            latest_hash = info["frame_hash"]
                         elif message["kind"] == "event_detail":
-                            remember_detail(raw, expected_index=index)
+                            if remember_detail(raw, expected_index=index):
+                                hash_changes = 0
+                    if stop_reason:
+                        break
+                    if index not in pending_details and latest_hash != target_hash:
+                        if (
+                            hash_changes >= unstable_hash_changes
+                            and time.monotonic() - request_started
+                            >= unstable_min_seconds
+                        ):
+                            stop_reason = "unstable"
+                            break
+                if stop_reason:
+                    break
         finally:
             try:
                 self._send_frame_debugger_command(1)
@@ -1345,8 +1387,37 @@ class UnityProtocolSession(object):
                 fp.write(payload)
                 written += 1
 
+        chosen_list = event_list
+        if not pending_details and latest_event_list is not None:
+            # No details could be captured for the original frame; report the
+            # most recent event list instead of a stale one.
+            chosen_list = latest_event_list
+            pending_details = {}
+
+        detail_count = sum(
+            1
+            for index in range(chosen_list["event_count"])
+            if index in pending_details
+        )
+        details_complete = detail_count == chosen_list["event_count"]
+        warning = None
+        if not details_complete:
+            if stop_reason == "unstable":
+                warning = (
+                    "FrameDebugger details incomplete ({}/{}): Unity Player only sends "
+                    "event details when the rendered frame's event list is unchanged "
+                    "between consecutive frames. The frame kept changing (moving camera "
+                    "or animated scene), so pause the scene and capture again."
+                ).format(detail_count, chosen_list["event_count"])
+            else:
+                warning = (
+                    "FrameDebugger details incomplete ({}/{}): stopped waiting for the "
+                    "Unity Player to send the remaining event details."
+                ).format(detail_count, chosen_list["event_count"])
+            logger.warning("[Unity] %s", warning)
+
         events = []
-        for event in event_list["events"]:
+        for event in chosen_list["events"]:
             index = event["index"]
             events.append(
                 {
@@ -1357,17 +1428,22 @@ class UnityProtocolSession(object):
                     "detail": pending_details.get(index),
                 }
             )
-        return {
+        result = {
             "path": path,
             "size": os.path.getsize(path),
             "messages": written,
             "protocol_version": 21,
-            "frame_hash": event_list["frame_hash"],
-            "draw_call_limit": event_list["draw_call_limit"],
-            "total_draw_calls": event_list["total_draw_calls"],
-            "event_count": event_list["event_count"],
+            "frame_hash": chosen_list["frame_hash"],
+            "draw_call_limit": chosen_list["draw_call_limit"],
+            "total_draw_calls": chosen_list["total_draw_calls"],
+            "event_count": chosen_list["event_count"],
+            "detail_count": detail_count,
+            "details_complete": details_complete,
             "events": events,
         }
+        if warning:
+            result["warning"] = warning
+        return result
 
     def _on_frame_debugger_frame(self, payload):
         payload = _compact_frame_debugger_payload(bytes(payload))
