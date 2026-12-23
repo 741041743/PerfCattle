@@ -13,7 +13,9 @@
 import datetime
 import json
 import os
+import re
 import shutil
+import tempfile
 import threading
 import time
 
@@ -56,6 +58,7 @@ class UnityCapture(object):
         self.available = False
         self.last_error = None
         self.files = []
+        self.snapshots = []
         self.mode = None
         self.backend = None
         self.remote_port = None
@@ -87,9 +90,7 @@ class UnityCapture(object):
 
     def _new_staging_dir(self):
         stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
-        path = os.path.join(_report_dir(), "unity_{}".format(stamp))
-        os.makedirs(path, exist_ok=True)
-        return path
+        return tempfile.mkdtemp(prefix="unity_{}_".format(stamp), dir=_report_dir())
 
     @staticmethod
     def supported_versions():
@@ -280,6 +281,7 @@ class UnityCapture(object):
                 self.mode = None
                 self.backend = None
                 self.files = []
+                self.snapshots = []
                 self.deep_profiling = bool(deep_profiling)
                 self.areas = areas
                 self.enabled_categories = None
@@ -418,32 +420,140 @@ class UnityCapture(object):
         data["unity_version"] = unity_version
         return data
 
-    def snapshot(self, timeout=300):
-        """抓取一次 MemoryProfiler 快照。"""
+    def _capture_name(self, prefix):
+        stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+        base = prefix + "_" + stamp
+        used = {item["name"].split(".", 1)[0] for item in self.files}
+        if self.staging_dir and os.path.isdir(self.staging_dir):
+            used.update(name.split(".", 1)[0] for name in os.listdir(self.staging_dir))
+        name = base
+        index = 1
+        while name in used:
+            name = "{}_{}".format(base, index)
+            index += 1
+        return name
+
+    def _sample_pss(self):
+        # Only App Summary's first column is mutually exclusive PSS. Detailed
+        # heap rows and TOTAL RSS / SWAP PSS must not be counted again.
+        target = str(self.pid or self.pkg or "")
+        if not self.device or not re.fullmatch(r"[\w.:]+", target):
+            return None
+        try:
+            from perfcattle.collector.base import adb_read_optional
+            from perfcattle.core.adb_client import adb
+
+            output = adb_read_optional(
+                adb, cmd="dumpsys meminfo " + target, deviceId=self.device, timeout=5
+            )
+            # A package query may include children; a PID may have been reused.
+            sections = re.split(r"MEMINFO in pid (\d+) \[([^\]]+)\]", output)
+            if len(sections) > 1:
+                matches = [
+                    body for pid, package, body in zip(sections[1::3], sections[2::3], sections[3::3])
+                    if (not self.pid or pid == str(self.pid))
+                    and (not self.pkg or package == self.pkg)
+                ]
+                if len(matches) != 1:
+                    return None
+                output = matches[0]
+            if output.count("App Summary") != 1:
+                return None
+            parts = {}
+            for line in output.split("App Summary", 1)[1].splitlines():
+                match = re.match(r"\s*([^:]+):\s*(\d+)\b", line)
+                if not match:
+                    continue
+                label, value = match.group(1).strip(), int(match.group(2))
+                if label in ("TOTAL PSS", "TOTAL"):
+                    if parts and value:
+                        return {
+                            "total_kb": value, "parts_kb": parts,
+                            "sampled_at": datetime.datetime.now().isoformat(),
+                        }
+                    break
+                if label in ("Java Heap", "Native Heap", "Code", "Stack", "Graphics",
+                             "Private Other", "System", "Unknown"):
+                    parts[label] = value
+        except Exception as exc:
+            logger.debug("[Unity] PSS unavailable: %s", exc)
+        return None
+
+    def _save_pss(self, filename, pss):
+        name = filename + ".pss.json"
+        try:
+            path = os.path.join(self.staging_dir, name)
+            with open(path, "w", encoding="utf-8") as fp:
+                json.dump(pss, fp, ensure_ascii=False)
+            entry = {"name": name, "size": os.path.getsize(path)}
+            self.files.append(entry)
+            self.backend.files.append(entry)
+        except Exception as exc:
+            logger.warning("[Unity] cannot save snapshot PSS: %s", exc)
+
+    def _update_meta(self):
+        try:
+            self._write_meta()
+        except Exception as exc:
+            logger.warning("[Unity] cannot update meta.json: %s", exc)
+
+    def snapshot(self, timeout=300, flags=None):
+        """Capture through Helper or the active PlayerConnection session."""
+        if flags is not None:
+            try:
+                flags = int(flags)
+            except (TypeError, ValueError):
+                return {"status": 0, "msg": "flags must be an integer bitmask"}
+            if flags < 0 or flags > 31:
+                return {"status": 0, "msg": "flags must be between 0 and 31"}
         with self.lock:
             if not self.available or self.backend is None:
                 return {
                     "status": 0,
                     "msg": self.last_error or "unity capture is not running",
                 }
-            name = time.strftime("memory_%Y%m%d_%H%M%S", time.localtime())
+            name = self._capture_name("memory")
+            pss = self._sample_pss()
             try:
-                data = self.backend.snapshot(name)
+                if self.mode == "protocol":
+                    data = self.backend.snapshot(name, flags=flags, timeout=timeout)
+                elif flags is None:
+                    data = self.backend.snapshot(name)
+                else:
+                    data = self.backend.snapshot(name, flags=flags)
             except Exception as e:
                 logger.exception(e)
                 return {"status": 0, "msg": str(e)}
             self.files.append({"name": data["name"], "size": data["size"]})
+            info = {
+                "name": data["name"],
+                "format": data.get("format", "unknown"),
+            }
+            if data.get("flags") is not None:
+                info["flags"] = data["flags"]
+            if data.get("warning"):
+                info["warning"] = data["warning"]
+            self.snapshots.append(info)
+            if pss:
+                self._save_pss(data["name"], pss)
+            self._update_meta()
             logger.info(
-                "[Unity] memory snapshot saved: {} ({} bytes)".format(
-                    data["file"], data["size"]
+                "[Unity] memory snapshot saved: {} ({} bytes, format={})".format(
+                    data["file"], data["size"], info["format"]
                 )
             )
-            return {
+            result = {
                 "status": 1,
                 "file": data["file"],
                 "name": data["name"],
                 "size": data["size"],
+                "format": info["format"],
             }
+            if data.get("flags") is not None:
+                result["flags"] = data["flags"]
+            if data.get("warning"):
+                result["warning"] = data["warning"]
+            return result
 
     def frame_debugger_capture(self, timeout=10):
         """Capture the current Unity FrameDebugger response into the report staging directory."""
@@ -455,7 +565,7 @@ class UnityCapture(object):
                 }
             if self.mode != "protocol":
                 return {"status": 0, "msg": "FrameDebugger requires the protocol backend"}
-            name = time.strftime("frame_debugger_%Y%m%d_%H%M%S", time.localtime())
+            name = self._capture_name("frame_debugger")
             try:
                 data = self.backend.frame_debugger(name, timeout=timeout)
             except Exception as e:
@@ -466,6 +576,7 @@ class UnityCapture(object):
                 self.files.append(
                     {"name": data["json_name"], "size": data["json_size"]}
                 )
+            self._update_meta()
             logger.info(
                 "[Unity] FrameDebugger saved: {} ({} events, {} messages)".format(
                     data["file"],
@@ -509,10 +620,7 @@ class UnityCapture(object):
             self.deep_profiling = info["deep_profiling"]
             self.areas = info["areas"]
             self.enabled_categories = info.get("enabled_categories")
-            try:
-                self._write_meta()
-            except Exception as e:
-                logger.warning("[Unity] cannot update meta.json: {}".format(e))
+            self._update_meta()
             result = self.status()
             result["status"] = 1
             return result
@@ -912,10 +1020,12 @@ class UnityCapture(object):
             "enabled_categories": self.enabled_categories,
             "ignored_options": self.ignored_options,
             "files": self.files,
+            "snapshots": self.snapshots,
             "raw_complete": self._raw_complete,
             "stream_error": self._stream_error,
             "note": (
-                "raw captures only; open .snapshot with Memory Profiler, "
+                "raw captures only; new-format .snap snapshots (with Native "
+                "Allocations / Memory Labels) open in Memory Profiler 1.1+, "
                 "profiler.raw with a Unity profiler binary-log reader"
             ),
         }

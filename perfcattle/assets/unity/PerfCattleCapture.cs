@@ -11,7 +11,10 @@
 // Commands (one line each):
 //   ping                 -> ok <unity_version> <product_name> <debug_build>
 //   start <name>         -> ok <path>       rotate the binary log to <name>.raw
-//   snapshot <name>      -> started <path> then ok <path> / err <reason>
+//   snapshot <name> [flags] -> started <path> then ok <path> / err <reason>
+//                          new-format .snap; flags defaults to 31
+//                          (ManagedObjects|NativeObjects|NativeAllocations|
+//                           NativeAllocationSites|NativeStackTraces)
 //   stats                -> ok <json>       live Unity counters (frame time, draw calls, ...)
 //   stop                 -> ok              flush and close the log
 //
@@ -30,11 +33,20 @@ using UnityEngine.Profiling;
 #if UNITY_2019_3_OR_NEWER
 using Unity.Profiling;
 #endif
+#if UNITY_2022_2_OR_NEWER
+using Unity.Profiling.Memory;
+#endif
 
 public static class PerfCattleCapture
 {
     const int BasePort = 39777;
     const int PortTries = 24;
+    // CaptureFlags: ManagedObjects|NativeObjects|NativeAllocations|
+    // NativeAllocationSites|NativeStackTraces. NativeAllocations is what makes
+    // Memory Labels and native allocation callstacks available in Memory
+    // Profiler; use 12 (NativeAllocations|NativeAllocationSites) for a smaller
+    // snapshot without native stack traces.
+    const int SnapshotDefaultFlags = 31;
 
     static TcpListener listener;
 
@@ -139,6 +151,15 @@ public static class PerfCattleCapture
                             writer.WriteLine("ok " + RotateLogOnMainThread(Argument(parts, "profiler")));
                             break;
                         case "snapshot":
+                        {
+                            string snapshotArg = Argument(parts, DateTime.Now.ToString("yyyyMMdd_HHmmss"));
+                            string snapshotName;
+                            int snapshotFlags;
+                            if (!ParseSnapshotArgs(snapshotArg, out snapshotName, out snapshotFlags))
+                            {
+                                writer.WriteLine("err invalid_snapshot_flags");
+                                break;
+                            }
                             if (Interlocked.CompareExchange(ref snapshotBusy, 1, 0) != 0)
                             {
                                 writer.WriteLine("err snapshot_in_progress");
@@ -146,13 +167,14 @@ public static class PerfCattleCapture
                             }
                             try
                             {
-                                TakeSnapshot(Argument(parts, DateTime.Now.ToString("yyyyMMdd_HHmmss")), writer);
+                                TakeSnapshot(snapshotName, snapshotFlags, writer);
                             }
                             finally
                             {
                                 Interlocked.Exchange(ref snapshotBusy, 0);
                             }
                             break;
+                        }
                         case "stats":
                             writer.WriteLine("ok " + PerfCattleGameStats.Snapshot);
                             break;
@@ -177,6 +199,23 @@ public static class PerfCattleCapture
     static string Argument(string[] parts, string fallback)
     {
         return parts.Length > 1 && parts[1].Trim().Length > 0 ? parts[1].Trim() : fallback;
+    }
+
+    static bool ParseSnapshotArgs(string raw, out string name, out int flags)
+    {
+        name = "memory";
+        flags = SnapshotDefaultFlags;
+        string[] tokens = (raw ?? "").Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0) return true;
+        name = tokens[0];
+        if (tokens.Length == 1) return true;
+        int parsed;
+        if (!int.TryParse(tokens[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+            return false;
+        // CaptureFlags currently uses bits 0..4.
+        if (parsed < 0 || parsed > 31) return false;
+        flags = parsed;
+        return true;
     }
 
     static string RotateLog(string name)
@@ -207,17 +246,14 @@ public static class PerfCattleCapture
         return result;
     }
 
-    static void TakeSnapshot(string name, StreamWriter writer)
+    static void TakeSnapshot(string name, int flags, StreamWriter writer)
     {
-        string path = Path.Combine(captureDir, name + ".snapshot");
+        // New-format snapshots use the .snap extension. TakeSnapshot lives in
+        // UnityEngine.CoreModule (Unity.Profiling.Memory on 2022.2+), not in
+        // the Memory Profiler editor package; it is async and must be invoked
+        // on the main thread.
+        string path = Path.Combine(captureDir, name + ".snap");
         writer.WriteLine("started " + path);
-
-        MethodInfo method = FindSnapshotMethod();
-        if (method == null)
-        {
-            writer.WriteLine("err memoryprofiler_not_installed");
-            return;
-        }
 
         var done = new ManualResetEventSlim(false);
         Action<string, bool> finished = (snapshotPath, ok) =>
@@ -227,11 +263,30 @@ public static class PerfCattleCapture
             finally { done.Set(); }
         };
 
-        object[] args = method.GetParameters().Length >= 3
-            ? new object[] { path, finished, false }
-            : new object[] { path, finished };
-
-        // snapshotting must run on the main thread
+#if UNITY_2022_2_OR_NEWER
+        PerfCattleCaptureRunner.Enqueue(() =>
+        {
+            try
+            {
+                Unity.Profiling.Memory.MemoryProfiler.TakeSnapshot(
+                    path, finished, (Unity.Profiling.Memory.CaptureFlags)flags);
+            }
+            catch (Exception e)
+            {
+                Exception inner = e.InnerException ?? e;
+                try { writer.WriteLine("err " + Token(inner.GetType().Name)); }
+                catch (Exception) { }
+                done.Set();
+            }
+        });
+#else
+        MethodInfo method = FindSnapshotMethod();
+        if (method == null)
+        {
+            writer.WriteLine("err memoryprofiler_not_installed");
+            return;
+        }
+        object[] args = BuildSnapshotArgs(method, path, finished, flags);
         PerfCattleCaptureRunner.Enqueue(() =>
         {
             try { method.Invoke(null, args); }
@@ -243,6 +298,7 @@ public static class PerfCattleCapture
                 done.Set();
             }
         });
+#endif
 
         if (!done.Wait(TimeSpan.FromSeconds(300)))
         {
@@ -251,24 +307,78 @@ public static class PerfCattleCapture
         }
     }
 
+#if !UNITY_2022_2_OR_NEWER
+    static bool IsSnapshotMethod(MethodInfo method)
+    {
+        if (method.Name != "TakeSnapshot") return false;
+        if (!method.IsPublic || !method.IsStatic) return false;
+        var parameters = method.GetParameters();
+        // Skip the 4-argument overload that also takes a screenshot callback.
+        if (parameters.Length < 2 || parameters.Length > 3) return false;
+        if (parameters[0].ParameterType != typeof(string)) return false;
+        return typeof(Delegate).IsAssignableFrom(parameters[1].ParameterType);
+    }
+
     static MethodInfo FindSnapshotMethod()
     {
+        string[] typeNames = new[]
+        {
+            "Unity.Profiling.Memory.MemoryProfiler",
+            "UnityEngine.Profiling.Memory.Experimental.MemoryProfiler",
+            "Unity.MemoryProfiler.MemoryProfiler",
+        };
+        MethodInfo best = null;
+        int bestScore = -1;
         foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
         {
-            var type = assembly.GetType("Unity.MemoryProfiler.MemoryProfiler", false);
-            if (type == null) continue;
-            foreach (var method in type.GetMethods(BindingFlags.Public | BindingFlags.Static))
+            for (int i = 0; i < typeNames.Length; i++)
             {
-                if (method.Name != "TakeSnapshot") continue;
-                var parameters = method.GetParameters();
-                if (parameters.Length >= 2 && parameters[0].ParameterType == typeof(string))
+                var type = assembly.GetType(typeNames[i], false);
+                if (type == null) continue;
+                foreach (var method in type.GetMethods(BindingFlags.Public | BindingFlags.Static))
                 {
-                    return method;
+                    if (!IsSnapshotMethod(method)) continue;
+                    var parameters = method.GetParameters();
+                    int score = parameters.Length == 3
+                        ? (parameters[2].ParameterType.IsEnum ? 3 : 1)
+                        : 2;
+                    if (score > bestScore)
+                    {
+                        best = method;
+                        bestScore = score;
+                    }
                 }
             }
         }
-        return null;
+        return best;
     }
+
+    static object[] BuildSnapshotArgs(MethodInfo method, string path,
+                                      Action<string, bool> finished, int flags)
+    {
+        var parameters = method.GetParameters();
+        if (parameters.Length < 3)
+        {
+            return new object[] { path, finished };
+        }
+        Type flagType = parameters[2].ParameterType;
+        object flagValue;
+        if (flagType.IsEnum)
+        {
+            flagValue = Enum.ToObject(flagType, flags);
+        }
+        else if (flagType == typeof(bool))
+        {
+            // Very old overloads took a bool for captureAllocCallstacks.
+            flagValue = (flags & 12) != 0;
+        }
+        else
+        {
+            flagValue = Convert.ChangeType(flags, flagType, CultureInfo.InvariantCulture);
+        }
+        return new object[] { path, finished, flagValue };
+    }
+#endif
 
     static void DisableProfilerOnMainThread()
     {
@@ -426,7 +536,8 @@ internal static class PerfCattleGameStats
             string name = metric.Names[i];
             try
             {
-                ProfilerRecorder recorder = ProfilerRecorder.StartNew(name, 1);
+                ProfilerRecorder recorder = new ProfilerRecorder(
+                    name, 1, ProfilerRecorderOptions.Default | ProfilerRecorderOptions.StartImmediately);
                 if (recorder.Valid)
                 {
                     metric.Recorder = recorder;

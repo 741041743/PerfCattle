@@ -19,6 +19,7 @@
 import os
 import socket
 import struct
+import tempfile
 import threading
 import time
 
@@ -670,6 +671,7 @@ class UnityProtocolSession(object):
         self._stream_bytes = 0
         self._snap_lock = threading.Lock()
         self._snap_state = None
+        self._snap_draining = False
         self._frame_debugger_lock = threading.Lock()
         self._frame_debugger_cond = threading.Condition(self._frame_debugger_lock)
         self._frame_debugger_active = False
@@ -785,6 +787,7 @@ class UnityProtocolSession(object):
             raise UnityProtocolError(
                 "cannot connect to Unity player on {}: {}".format(self.remote_port, e)
             )
+        self._snap_draining = False  # A fresh socket cannot receive old responses.
         deadline = time.time() + 5
         frames = 0
         try:
@@ -1064,31 +1067,42 @@ class UnityProtocolSession(object):
                     self.profile.label
                 )
             )
-        with self._snap_lock:
-            self._snap_state = {
-                "path": path,
-                "buffer": bytearray(),
-                "done": threading.Event(),
-                "error": None,
-                "chunks": 0,
-            }
-            state = self._snap_state
-        self._send(
-            build_packet(
-                self.profile.message("snapshot", "request"),
-                struct.pack("<I", flags),
-            )
+        packet = build_packet(
+            self.profile.message("snapshot", "request"), struct.pack("<I", flags)
         )
-        if not state["done"].wait(timeout):
-            with self._snap_lock:
-                self._snap_state = None
-            raise UnityProtocolError("snapshot timed out")
-        if state["error"]:
-            raise UnityProtocolError(state["error"])
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as fp:
-            fp.write(state["buffer"])
-        return {"path": path, "size": len(state["buffer"]), "chunks": state["chunks"]}
+        directory = os.path.dirname(os.path.abspath(path))
+        os.makedirs(directory, exist_ok=True)
+        fp = tempfile.NamedTemporaryFile(dir=directory, suffix=".part", delete=False)
+        try:
+            with fp:
+                with self._snap_lock:
+                    if not self._running:
+                        raise UnityProtocolError("snapshot stream is not running")
+                    if self._snap_state or self._snap_draining:
+                        raise UnityProtocolError("snapshot in progress or draining; retry or reconnect")
+                    state = self._snap_state = {
+                        "file": fp, "done": threading.Event(), "error": None,
+                        "started": False, "chunks": 0, "size": 0,
+                    }
+                try:
+                    self._send(packet)
+                    state["done"].wait(timeout)
+                finally:
+                    with self._snap_lock:
+                        self._snap_state = None
+                        if not state["done"].is_set():
+                            # Responses have no request ID. Discard the whole late
+                            # response before admitting another request.
+                            self._snap_draining = True
+                if not state["done"].is_set():
+                    raise UnityProtocolError("snapshot timed out")
+                if state["error"]:
+                    raise UnityProtocolError(state["error"])
+            os.replace(fp.name, path)
+            return {"path": path, "size": state["size"], "chunks": state["chunks"]}
+        finally:
+            if os.path.exists(fp.name):
+                os.remove(fp.name)
 
     # ------------------------------------------------------- transport
 
@@ -1099,6 +1113,17 @@ class UnityProtocolSession(object):
             self.sock.sendall(packet)
 
     def _reader_loop(self):
+        try:
+            self._read_frames()
+        finally:
+            with self._snap_lock:
+                self._running = False
+                state = self._snap_state
+                if state and not state["done"].is_set():
+                    state["error"] = self._error or "snapshot stream disconnected"
+                    state["done"].set()
+
+    def _read_frames(self):
         import select
 
         profile = self.profile
@@ -1151,20 +1176,32 @@ class UnityProtocolSession(object):
                 )
             elif frame_debugger is not None and frame.guid == frame_debugger:
                 self._on_frame_debugger_frame(frame.payload)
-        self._running = False
 
     def _on_snapshot_frame(self, guid, payload, begin, chunk, end, terminate):
         with self._snap_lock:
-            state = self._snap_state
-            if state is None:
+            if self._snap_draining:
+                if guid in (end, terminate):
+                    self._snap_draining = False
                 return
-            if guid == begin:
-                state["buffer"] = bytearray()
-            elif guid == chunk:
-                state["buffer"] += payload
-                state["chunks"] += 1
-            elif guid in (end, terminate):
-                state["done"].set()
+            state = self._snap_state
+            if not state or state["done"].is_set():
+                return
+            if guid == terminate:
+                state["error"] = "snapshot terminated by player"
+            elif guid == begin and not state["started"]:
+                state["started"] = True
+                return
+            elif guid == chunk and state["started"]:
+                try:
+                    state["size"] += state["file"].write(payload)
+                    state["chunks"] += 1
+                    return
+                except (OSError, ValueError) as exc:
+                    state["error"] = str(exc)
+            elif guid != end or not state["started"] or not state["size"]:
+                state["error"] = "empty or out-of-order snapshot stream"
+            self._snap_draining = guid not in (end, terminate)
+            state["done"].set()
 
     def _frame_debugger_guid(self):
         return self.profile.message("frame_debugger", "editor_to_player")

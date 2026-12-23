@@ -1,0 +1,283 @@
+{% set cn = lan == 'cn' %}
+{% set memory = kind == 'memory' %}
+{% set title = ('内存快照' if cn else 'Memory snapshot') if memory else ('帧调试器' if cn else 'Frame Debugger') %}
+<!doctype html>
+<html lang="{{ 'zh-CN' if cn else 'en' }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ title }} · {{ name }} · PerfCattle</title>
+<style>
+:root{--ink:#162743;--muted:#586d89;--line:#dfe7f1;--blue:#255acb;--wash:#eff5ff}
+*{box-sizing:border-box}body{margin:0;background:#f3f6fb;color:var(--ink);font:14px/1.55 system-ui,'Microsoft YaHei',sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+main,nav{width:min(1440px,94%);margin:auto}main{padding:26px 0 64px}header{background:white;border-bottom:1px solid var(--line)}nav,.row,.tools{display:flex;align-items:center;gap:10px;flex-wrap:wrap}nav{padding:14px 0}.brand{margin-right:auto;font-size:18px;letter-spacing:-.6px}.brand:before{content:'';display:inline-block;width:12px;height:18px;vertical-align:-3px;margin:0 16px 0 4px;background:#235dea;box-shadow:6px -4px #26c8ba;transform:skew(-14deg);border-radius:3px}
+button,a,input,select{font:inherit;color:inherit;border:1px solid var(--line);background:white;border-radius:9px;padding:7px 12px;max-width:100%}button,a{cursor:pointer;text-decoration:none;font-weight:600}button:hover,a:hover,button[aria-pressed=true]{background:var(--wash);color:var(--blue);border-color:#afc8fa}button:disabled{opacity:.42;cursor:default}.primary{color:white;background:var(--blue)}:focus-visible{outline:3px solid #4ab9fa;outline-offset:2px}
+.hero{background:radial-gradient(ellipse at 90% 0,#19587a,transparent 55%),linear-gradient(115deg,#132441,#19376e);color:white;border-radius:20px;padding:clamp(18px,3vw,34px)}.eyebrow{letter-spacing:2px;color:#81e1dd;font-size:12px;font-weight:700}h1{margin:6px 0;font-size:clamp(24px,3vw,34px)}h2{font-size:18px;margin:0 auto 0 0}p{margin:7px 0;color:var(--muted);font-size:13px}.hero p{color:#ccdef5}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-top:20px}.metric{background:#ffffff0d;border:1px solid #ffffff26;padding:14px;border-radius:12px;color:#dcE8ff;font-size:13px}.metric b{display:block;font-size:clamp(18px,1.8vw,26px);color:white;margin-top:5px}
+section{background:white;box-shadow:0 4px 16px #24406906;padding:20px;border:1px solid var(--line);border-radius:16px;margin-top:18px;min-width:0;scroll-margin-top:15px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 18px}.clues{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}.clues button{flex:1 1 220px;text-align:left;color:var(--blue);background:#f6f9ff;padding:12px 15px}.clues button:hover{background:#e8f1ff}.clues small{display:block;color:var(--muted);font-weight:500;margin-bottom:4px}.clues small:after{content:'↗';float:right}.tools{margin:14px 0}.tools input{flex:1;min-width:120px}.scroll{max-height:410px;overflow:auto;scrollbar-width:thin;border:1px solid var(--line);border-radius:10px}table{width:100%;border-collapse:separate;border-spacing:0;font-size:13px}td,th{text-align:left;padding:10px 12px;border-bottom:1px solid #edf1f7;min-width:90px;max-width:400px}th{position:sticky;top:0;background:#f6f8fc;color:var(--muted);white-space:nowrap;z-index:1;font-weight:600}.number{text-align:right;white-space:nowrap;min-width:auto}tr:hover,tr.active{background:var(--wash)}.link{border:0;background:none;padding:0;color:var(--blue);text-align:left;overflow-wrap:anywhere}.empty{text-align:center;padding:24px;color:var(--muted)}.pie{position:relative;width:200px;margin:14px auto}.pie svg{display:block;width:100%;transform:rotate(-90deg)}circle{cursor:pointer;transition:opacity .12s}.center{position:absolute;inset:23%;display:grid;align-content:center;text-align:center;pointer-events:none;font-weight:700}.center small{color:var(--muted);overflow:hidden;max-height:3em}.dot{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:8px}.chart .scroll{height:282px}.chart tr,.events tbody tr{cursor:pointer}.chart th:first-child{width:50%}.chart tr.active{box-shadow:inset 3px 0 var(--blue)}.bar{height:4px;border-radius:4px;background:#65b8cb;margin-top:5px}.events{max-height:68vh}.events table{min-width:1080px;table-layout:fixed}.events td:first-child,.events th:first-child{width:74px}.events .number{width:95px}pre{font:12px/1.65 Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:350px;overflow:auto;background:#142540;color:#e2edff;padding:16px;border-radius:10px;margin:8px 0}summary{cursor:pointer;font-weight:600;color:var(--blue);padding:6px 0}.pill{background:#e3f7f4;color:#14675e;font-weight:600;border-radius:20px;padding:4px 10px;font-size:12px}.pager{margin-left:auto}.hint{color:var(--muted);font-size:13px}.tabs{margin-top:14px}.tabs button{font-size:13px}
+@media(max-width:1000px){.grid{grid-template-columns:100%}}@media(max-width:640px){section{padding:13px}.metrics{grid-template-columns:repeat(2,1fr)}.metric{padding:9px}.brand{width:100%}nav a,button{font-size:13px;padding:6px 9px}td,th{padding:9px 7px}.pager{margin:0}.chart td:first-child{min-width:105px}}
+</style>
+</head>
+<body>
+<header><nav><strong class="brand">PerfCattle</strong>
+{% if offline %}<span class="pill">{{ '离线报告' if cn else 'Offline report' }}</span>
+{% else %}
+{% set query = 'scene=' ~ (scene|urlencode) ~ '&file=' ~ (name|urlencode) %}
+<a href="/report?lan={{ lan }}&amp;tab={{ kind }}">← {{ '返回报告' if cn else 'Reports' }}</a>
+<a href="/apm/unity/download?{{ query }}">{{ '下载原件' if cn else 'Original' }}</a>
+<a href="/apm/unity/captures/data?{{ query }}">JSON</a>
+<a href="/apm/unity/captures/export?{{ query }}&amp;lan={{ lan }}" class="primary">{{ '导出离线 HTML' if cn else 'Export offline HTML' }}</a>
+{% endif %}</nav></header>
+<main>
+<div class="hero"><div class="eyebrow">UNITY / {{ 'MEMORY PROFILER' if memory else 'FRAME DEBUGGER' }}</div>
+<h1>{{ title }}</h1><p>{{ scene }} · {{ name }}</p><p id="meta"></p><div class="metrics" id="metrics"></div></div>
+<section id="leads"><h2>{{ '排查线索' if cn else 'Investigation leads' }}</h2><div class="clues" id="clues"></div></section>
+<div class="grid" id="grid"></div>
+<div id="detail"></div>
+<noscript>{{ '请启用 JavaScript 查看详情。' if cn else 'Enable JavaScript to explore this capture.' }}</noscript>
+</main>
+<script id="payload" type="application/json">{{ payload|tojson }}</script>
+<script>
+'use strict';
+// Unity shader constants can contain non-finite floats. Preserve them as
+// display strings without changing quoted names or evaluating capture code.
+const source=document.getElementById('payload').textContent;
+const data=JSON.parse(/Infinity|NaN/.test(source)
+    ? source.replace(/"(?:[^"\\]|\\.)*"|-?Infinity|NaN/g, token=>token.startsWith('"')?token:JSON.stringify(token))
+    : source) || {};
+const t=(zh,en)=>{{ cn|tojson }} ? zh : en;
+const $=id=>document.getElementById(id), dash='—', empty=t('暂无数据或无匹配项','No data or no matches');
+const rows=value=>Array.isArray(value)?value:[];
+const num=value=>Number.isFinite(value)?value.toLocaleString('en-US'):dash;
+const bytes=value=>{
+    if(!Number.isFinite(value)) return dash;
+    const n=Math.abs(value), unit=n>=1048576?2:n>=1024?1:0;
+    return num(Math.round(value/1024**unit*100)/100)+' '+['B','KiB','MiB'][unit];
+};
+const gap=(reserved,used)=>Number.isFinite(reserved)&&Number.isFinite(used)?reserved-used:null;
+const text=v=>v==null||v===''?dash:typeof v==='object'?JSON.stringify(v):String(v);
+function el(parent,tag,value,cls){
+    const node=document.createElement(tag);
+    if(cls) node.className=cls;
+    if(value!=null) node.textContent=value;
+    parent.append(node);
+    return node;
+}
+function button(parent,label,action,cls){
+    const b=el(parent,'button',label,cls); b.onclick=action; return b;
+}
+function panel(parent,title,note){
+    const box=el(parent,'section'); el(box,'h2',title); if(note) el(box,'p',note); return box;
+}
+function metric(label,value){el(el($('metrics'),'div',label,'metric'),'b',value)}
+function clue(label,value,action){
+    const b=button($('clues'),'',action); el(b,'small',label); el(b,'span',value);
+}
+function search(parent,label){
+    const input=el(parent,'input'); input.type='search'; input.placeholder=t('搜索','Search')+' · '+label;
+    input.setAttribute('aria-label',input.placeholder); return input;
+}
+function table(parent,columns,cls=''){
+    const wrap=el(parent,'div',null,'scroll '+cls), tab=el(wrap,'table');
+    const head=el(el(tab,'thead'),'tr');
+    columns.forEach(([label,,format])=>el(head,'th',label,format?'number':''));
+    return el(tab,'tbody');
+}
+function cell(tr,value,format){return el(tr,'td',format?format(value):text(value),format?'number':'')}
+function noRows(body,count){el(el(body,'tr'),'td',empty,'empty').colSpan=count}
+function raw(parent,title,obj){
+    const fold=el(parent,'details'); el(fold,'summary',title);
+    fold.ontoggle=()=>{if(fold.open&&!fold.querySelector('pre')) el(fold,'pre',JSON.stringify(obj,null,2))};
+}
+const count=t('数量','Count'),size=t('大小','Size'),type=t('类型','Type'),label=t('标签','Label'),object=t('对象','Object');
+// Each list keeps its own filter; searching never changes the totals.
+function listing(parent,title,source,columns,note,select){
+    const box=panel(parent,title,note), controls=el(box,'div',null,'tools');
+    const input=search(controls,title), hits=el(controls,'span',null,'hint');
+    const body=table(box,columns), items=rows(source).map(row=>[row,JSON.stringify(row).toLowerCase()]);
+    function draw(){
+        body.replaceChildren(); body.parentNode.parentNode.scrollTop=0;
+        const query=input.value.trim().toLowerCase();
+        for(const [row,index] of items){
+            if(!index.includes(query)) continue;
+            const tr=el(body,'tr');
+            columns.forEach(([,key,format],i)=>{
+                const td=cell(tr,row[key],format);
+                if(i===0&&select){
+                    td.replaceChildren(); button(td,text(row[key]),()=>select(row),'link');
+                    const bar=el(td,'div',null,'bar'); bar.style.width=(row.events/items[0][0].events*100)+'%';
+                }
+                if(key==='callstack'){
+                    td.replaceChildren();
+                    if(row[key]?.length){const fold=el(td,'details');el(fold,'summary',t('展开','Expand'));el(fold,'pre',rows(row[key]).map(text).join('\n'))}
+                    else td.textContent=dash;
+                }
+            });
+        }
+        hits.textContent=body.childElementCount+' / '+items.length;
+        if(!body.childElementCount) noRows(body,columns.length);
+    }
+    input.oninput=draw; draw();
+    return (query='')=>{input.value=query;draw();box.scrollIntoView();input.focus({preventScroll:true})};
+}
+function pie(title,parts,note,reported){
+    const box=panel($('grid'),title,note); box.className='chart';
+    const items=parts.filter(r=>Number.isFinite(r.value)&&r.value>=0).sort((a,b)=>b.value-a.value);
+    const total=items.reduce((sum,r)=>sum+r.value,0);
+    // Keep small categories searchable without turning the ring into hundreds of slivers.
+    const tail=items.length>9?items.splice(8):[];
+    if(tail.length) items.push({name:t('其他合计','Other combined'),value:tail.reduce((sum,r)=>sum+r.value,0),tail});
+    if(Number.isFinite(reported)&&total!==reported) el(box,'p',t('占比按分类合计计算；上报总量：','Shares use the category sum. Reported total: ')+bytes(reported));
+    const ring=el(box,'div',null,'pie'), svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+    svg.setAttribute('viewBox','0 0 100 100');ring.append(svg);
+    const center=el(ring,'div',null,'center');
+    const tools=el(box,'div',null,'tools'), input=search(tools,title);
+    button(tools,t('重置','Reset'),()=>{input.value='';input.oninput()});
+    const body=table(box,[[t('分类','Category')],[size,null,bytes],[t('占比','Share'),null,num]]);
+    let offset=0,selected=null;
+    function highlight(item){
+        center.replaceChildren();el(center,'small',item?item.name:t('分类合计','Category sum'));
+        el(center,'span',bytes(item?item.value:items.length?total:null));
+        if(item) el(center,'small',item.share);
+        items.forEach(r=>{
+            r.tr.classList.toggle('active',r===item);
+            r.slice.style.opacity=item&&r!==item?'.23':r.tr.hidden?'.12':'1';
+        });
+    }
+    function pick(r){
+        if(r.tr.hidden){input.value='';input.oninput()}
+        selected=selected===r?null:r;highlight(selected);
+        if(r.fold) r.fold.open=!!selected;
+        if(selected) r.tr.scrollIntoView({block:'nearest'});
+    }
+    items.forEach((r,i)=>{
+        const pct=total?r.value*100/total:0;
+        r.share=!total?dash:pct>0&&pct<.01?'<0.01%':pct.toFixed(2)+'%';
+        const color=['#3367e5','#0baf9e','#8661dc','#f19842','#df547f','#3a9bca'][i]||`hsl(${i*137.508%360} 64% 48%)`;
+        const slice=r.slice=document.createElementNS(svg.namespaceURI,'circle');
+        for(const [k,v] of Object.entries({cx:50,cy:50,r:39,fill:'none',stroke:color,'stroke-width':17,pathLength:100,'stroke-dasharray':`${pct} 100`,'stroke-dashoffset':-offset})) slice.setAttribute(k,v);
+        offset+=pct;svg.append(slice);
+        const tr=r.tr=el(body,'tr'),td=el(tr,'td');el(td,'span',null,'dot').style.background=color;
+        button(td,text(r.name),null,'link');
+        cell(tr,r.value,bytes).title=num(r.value)+' B';el(tr,'td',r.share,'number');
+        if(r.tail){
+            const fold=el(td,'details');el(fold,'summary',t('展开明细','Breakdown')+' ('+tail.length+')');
+            fold.onclick=event=>event.stopPropagation();
+            for(const sub of tail){
+                const share=total?sub.value*100/total:0;
+                sub.line=el(fold,'p',text(sub.name)+' · '+bytes(sub.value)+' · '+(share>0&&share<.01?'<0.01':share.toFixed(2))+'%');
+            }
+            r.fold=fold;
+        }
+        for(const target of [tr,slice]){
+            target.onmouseenter=()=>highlight(r);target.onmouseleave=()=>highlight(selected);target.onclick=()=>pick(r);
+        }
+    });
+    const none=el(box,'div',empty,'empty');
+    input.oninput=()=>{
+        const q=input.value.trim().toLowerCase();items.forEach(r=>{
+            const matches=text(r.name).toLowerCase().includes(q);
+            if(r.tail){
+                tail.forEach(sub=>sub.line.hidden=!matches&&!text(sub.name).toLowerCase().includes(q));
+                r.fold.open=!!q&&!matches;
+            }
+            r.tr.hidden=!matches&&!r.tail?.some(sub=>!sub.line.hidden);
+        });
+        none.hidden=items.some(r=>!r.tr.hidden);selected=null;highlight(null);
+    };input.oninput();
+    if(items[0]?.value) clue(title+' · '+t('最大分类','Largest category'),items[0].name+' · '+items[0].share,()=>{input.value='';input.oninput();box.scrollIntoView();pick(items[0])});
+}
+function memoryView(){
+    const m=data.memory_stats||{}, a=data.native_allocations||{}, o=data.native_objects||{}, sys=data.system_memory||{}, p=data.pss;
+    const labels=rows(data.memory_labels), allocated=!labels.some(r=>Number.isFinite(r.label_size_bytes));
+    const delta=gap(m.total_reserved_bytes,m.total_used_bytes);
+    metric(p?'App PSS':t('系统驻留','System resident'),bytes(p?p.total_kb*1024:sys.total_resident_bytes));
+    metric(t('Unity 已用','Unity used'),bytes(m.total_used_bytes));metric(t('Unity 预留','Unity reserved'),bytes(m.total_reserved_bytes));
+    metric(t('预留差额','Reserved − used'),bytes(delta));metric(t('图形','Graphics'),bytes(m.graphics_used_bytes));metric(t('原生对象','Native objects'),num(o.count));
+    el($('leads'),'p',t('系统与 Unity 的统计范围不同，不可相加。预留差额不等同于泄漏。','System and Unity measurements overlap. Reserved minus used does not imply a leak.'));
+    pie(p?t('系统 · App PSS','System · App PSS'):t('系统 · 驻留内存','System · Resident memory'),
+        p?Object.entries(p.parts_kb||{}).map(([name,kb])=>({name,value:Number.isFinite(kb)?kb*1024:null})):rows(sys.by_type).map(r=>({name:r.type,value:r.resident_bytes})),
+        p?t('系统采样时间：','Sampled at: ')+text(p.sampled_at):t('未采集 App PSS，改用快照系统区域的驻留量（非 PSS）。','App PSS unavailable. Showing snapshot resident bytes by region type, not PSS.'),p?p.total_kb*1024:sys.total_resident_bytes);
+    pie(t('Unity · 内存标签','Unity · Memory labels'),labels.map(r=>({name:r.name,value:allocated?r.allocated_bytes:r.label_size_bytes})),
+        allocated?t('缺少标签总量，改用按标签统计的分配量。','Label totals unavailable; using allocated bytes by label.'):t('以标签总量之和为分母，非 Unity 已用量。','Shares use the sum of label sizes, not Unity used memory.'));
+    const grid=$('grid'), area=t('区域','Area'), full=t('含开销','With overhead'),used=t('已用','Used'),reserved=t('预留','Reserved'),diff=t('差额','Difference');
+    const objects=listing(grid,t('大型原生对象','Largest native objects'),o.top,[[object,'name'],[type,'type'],[size,'size_bytes',bytes]]);
+    if(o.top?.length) clue(t('最大原生对象','Largest native object'),text(o.top[0].name)+' · '+bytes(o.top[0].size_bytes),()=>objects(o.top[0].name));
+    listing(grid,t('原生对象类型','Native object types'),data.native_object_types,[[type,'type'],[count,'count',num],[size,'size_bytes',bytes]]);
+    const allocators=rows(data.allocators).map(r=>({...r,gap:gap(r.reserved_bytes,r.used_bytes)})).sort((a,b)=>(b.gap??-Infinity)-(a.gap??-Infinity));
+    const reserve=listing(grid,t('分配器 · 预留差额','Allocator headroom'),allocators,[[t('分配器','Allocator'),'name'],[used,'used_bytes',bytes],[reserved,'reserved_bytes',bytes],[diff,'gap',bytes]],'GC · '+used+' '+bytes(m.gc_heap_used_bytes)+' / '+reserved+' '+bytes(m.gc_heap_reserved_bytes));
+    if(delta!=null) clue(t('检查预留与使用差额','Review reserved minus used'),bytes(delta),()=>reserve());
+    listing(grid,t('原生根引用','Native roots'),data.native_roots,[[object,'object'],[area,'area'],[t('累计','Cumulative'),'accumulated_size_bytes',bytes],[full,'allocation_full_bytes',bytes]]);
+    listing(grid,t('原生分配区域','Native allocations by area'),a.by_area,[[area,'area'],[count,'allocation_count',num],[size,'size_bytes',bytes],[full,'full_bytes',bytes]]);
+    listing(grid,t('系统区域','System regions'),sys.top_names,[[t('名称','Name'),'name'],[type,'type'],[t('驻留','Resident'),'resident_bytes',bytes],[size,'size_bytes',bytes]]);
+    listing($('detail'),t('大型分配','Largest allocations'),a.top_allocations,[[label,'memory_label'],[area,'area'],[object,'object'],[t('站点','Site'),'allocation_site_id'],[size,'size_bytes',bytes],[full,'full_bytes',bytes]]);
+    listing($('detail'),t('分配站点与调用栈','Allocation sites & call stacks'),a.top_allocation_sites,[[label,'memory_label'],[t('站点','Site'),'allocation_site_id'],[count,'allocation_count',num],[full,'full_bytes',bytes],[t('调用栈','Call stack'),'callstack']],a.stack_traces_captured?'':t('快照未提供调用栈。','No call stacks in this capture.'));
+    const info=panel($('detail'),t('统计范围','Coverage'),t('对象、根引用和分配等排行仅显示解析器返回的条目。','Rankings show only entries returned by the snapshot parser.'));
+    rows(data.warnings).forEach(w=>el(info,'p',text(w)));raw(info,t('快照元数据与限制','Snapshot metadata & limitations'),{capture:data.capture,limitations:data.limitations,memory_stats:m,gfx_resources:data.gfx_resources});
+}
+function frameView(){
+    const s=data.summary||{}, events=rows(data.events).map((event,i)=>{
+        const d=event.detail||{}, shader=d.real_shader_name||d.original_shader_name||d.compute_shader_name||d.ray_tracing_shader_name;
+        const pass=d.pass_name||d.pass_light_mode||d.compute_shader_kernel_name||d.ray_tracing_shader_pass_name||d.shader_pass_index;
+        const row={event,index:event.index??i,type:event.type_name??event.type,shader:shader?shader+' / '+text(pass):null,mesh:d.mesh?.name,target:d.render_target_name,cause:d.batch_break_cause,draws:d.draw_call_count,vertices:d.vertex_count,indices:d.index_count,instances:d.instance_count};
+        if(s.draw_types && !s.draw_types.includes(row.type)) {
+            row.draws=row.vertices=row.indices=row.instances=row.cause=null;
+        }
+        row.search=[row.index,row.type,event.name,row.shader,row.mesh,row.target,row.cause].join(' ').toLowerCase();return row;
+    });
+    const vertices=t('顶点','Vertices'), indices=t('索引','Indices'), instances=t('实例','Instances'), target=t('渲染目标','Render target'), cause=t('合批中断原因码','Batch break code'), eventTitle=t('渲染事件','Render events');
+    metric(eventTitle,num(events.length));metric('Draw Calls',num(s.draw_calls));metric(vertices,num(s.vertices));metric(indices,num(s.indices));metric(instances,num(s.instances));metric('SetPass',num(s.setpass));metric(t('Pass 切换','Pass switches'),num(s.pass_switches));
+    el($('leads'),'p',t('DC 汇总绘制事件中的 Draws，不含清屏。顶点按事件上报值合计。Pass 切换不是 SetPass，计数不代表 GPU 耗时。','Draws exclude clears. Vertex totals use reported counts. Pass switches are not SetPass calls. Counts do not measure GPU time.'));
+    const box=panel($('detail'),eventTitle,t('点击事件展开状态。搜索序号、路径、类型、Shader、Mesh、目标或原因码。','Expand a row for state. Search index, path, type, shader, mesh, target or batch code.'));
+    const tools=el(box,'div',null,'tools'), input=search(tools,eventTitle), filter=el(tools,'select');
+    filter.setAttribute('aria-label',type);el(filter,'option',t('全部类型','All types')).value='';
+    for(const value of new Set(events.map(r=>text(r.type)))) el(filter,'option',value).value=value;
+    const reset=button(tools,t('清空筛选','Clear filters'),()=>apply(null));
+    const status=el(box,'div',null,'tools'), hits=el(status,'span',null,'hint'),pager=el(status,'div',null,'row pager');
+    const prev=button(pager,t('上一页','Previous'),()=>{page--;draw()}),number=el(pager,'span'),next=button(pager,t('下一页','Next'),()=>{page++;draw()});
+    const columns=[['#','index'],[type,'type'],['Shader / Pass','shader'],['Mesh','mesh'],[target,'target'],[cause,'cause'],['Draws','draws',num],[vertices,'vertices',num],[indices,'indices',num],[instances,'instances',num]];
+    const body=table(box,columns,'events');let page=0,group=null;
+    function draw(){
+        const q=input.value.trim().toLowerCase(), matches=events.filter(r=>(!group||r[group.key]===group.name)&&(!filter.value||text(r.type)===filter.value)&&r.search.includes(q));
+        const pages=Math.max(1,Math.ceil(matches.length/50));prev.disabled=page===0;next.disabled=page>=pages-1;number.textContent=(page+1)+' / '+pages;
+        hits.textContent=(group?group.title+' = '+group.name+' · ':'')+matches.length+' / '+events.length;
+        body.replaceChildren();body.parentNode.parentNode.scrollTop=0;
+        for(const r of matches.slice(page*50,page*50+50)){
+            const tr=el(body,'tr'), toggle=button(el(tr,'td'),'▸ '+r.index,null,'link');toggle.setAttribute('aria-expanded','false');
+            columns.slice(1).forEach(([,key,format])=>cell(tr,r[key],format));
+            let extra;
+            tr.onclick=()=>{
+                if(!extra){
+                    extra=document.createElement('tr');tr.after(extra);const td=el(extra,'td');td.colSpan=columns.length;
+                    el(td,'strong',text(r.event.name));const d=r.event.detail||{};
+                    for(const key of ['render_target','mesh','blend_state','depth_state','stencil_state','raster_state','shader_info']) if(d[key]) raw(td,key,d[key]);
+                    raw(td,t('完整事件','Complete event'),r.event);
+                }else extra.hidden=!extra.hidden;
+                tr.classList.toggle('active',!extra.hidden);toggle.setAttribute('aria-expanded',String(!extra.hidden));toggle.textContent=(extra.hidden?'▸ ':'▾ ')+r.index;
+            };
+        }
+        if(!matches.length) noRows(body,columns.length);
+    }
+    function apply(value){group=value;input.value=filter.value='';page=0;draw();if(group) box.scrollIntoView()}
+    input.oninput=filter.onchange=()=>{page=0;draw()};draw();
+    for(const [key,title] of [['shader','Shader / Pass'],['mesh','Mesh'],['target',target],['cause',cause]]){
+        const groups=new Map();
+        for(const r of events){
+            const name=r[key]; if(name==null||name===''||name==='<NotAvailable>') continue;
+            if(!groups.has(name)) groups.set(name,{name,key,title,events:0});
+            const g=groups.get(name);g.events++;
+            for(const field of ['draws','vertices','indices','instances']) if(Number.isFinite(r[field])) g[field]=(g[field]??0)+r[field];
+        }
+        const sorted=[...groups.values()].sort((a,b)=>b.events-a.events||b.vertices-a.vertices);
+        listing($('grid'),title,sorted,[[title,'name'],[t('事件','Events'),'events',num],['Draws','draws',num],[vertices,'vertices',num],[indices,'indices',num],[instances,'instances',num]],t('点击名称精确筛选事件','Select a name to filter events'),apply);
+        const by=key==='mesh'?'vertices':key==='shader'?'draws':'events';
+        const peak=sorted.reduce((best,g)=>(g[by]??0)>(best?.[by]??0)?g:best,null);
+        if(peak) clue(title,peak.name+' · '+num(peak[by])+' '+(by==='vertices'?vertices:by==='draws'?'DC':t('个事件','events')),()=>apply(peak));
+    }
+}
+const meta=data.capture||data;
+$('meta').textContent=[meta.product_name,meta.unity_version&&'Unity '+meta.unity_version,meta.platform,meta.scripting_backend,meta.captured_at && (meta.captured_at+(data.capture?" UTC":""))].filter(Boolean).join('   /   ');
+if({{ memory|tojson }}) memoryView();else frameView();
+if(!$('clues').childElementCount) el($('clues'),'span',empty,'hint');
+</script>
+</body>
+</html>

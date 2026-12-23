@@ -4,9 +4,10 @@
 Profiler Modules 的实现方式、HTTP/UI 用法、真机实测结果，以及如何扩展新的
 Unity 版本或新的 Profiler 功能。
 
-> 结论先说：**原始 profiler / snapshot 文件仍按原样归档；PerfCattle 只额外解析
-> Protocol 流里的计数器（不做完整调用树/Callstack 解析）。**
-> 采集到的原始文件用 Unity Profiler / Memory Profiler 或对应解析工具打开。
+> 结论先说：**原始 profiler / snapshot 文件仍按原样归档；PerfCattle 另外解析
+> Protocol 流里的计数器和新格式 `.snap` 快照（Native Allocations / Memory Labels /
+> 调用栈 / 根引用 / 系统内存摘要），均不依赖 Unity。**
+> 采集到的原始文件也可以继续用 Unity Profiler / Memory Profiler 打开。
 > 另外，两种模式都会额外提供一组实时计数器（CPU/GPU 帧耗时、Draw Calls、
 > 三角面、顶点数等）：Helper 模式来自游戏内 `ProfilerRecorder`，Protocol
 > 模式直接解析原始 profiler 流。
@@ -20,7 +21,8 @@ Unity 版本或新的 Profiler 功能。
 | 功能 | Protocol 模式 | Helper 模式 | UI 入口 | HTTP 入口 |
 | --- | --- | --- | --- | --- |
 | Profiler 原始流 | 支持 | 支持 | Unity Profiler 开关 + **开始** | `/apm/unity/start` |
-| MemoryProfiler 快照 | 支持 | 支持 | Unity 菜单 → MemoryProfiler → 抓取 | `/apm/unity/snapshot` |
+| MemoryProfiler 快照 | 支持（Unity 2022.3 v16，无脚本） | 支持（新格式 `.snap`） | Unity 菜单 → MemoryProfiler → 抓取 | `/apm/unity/snapshot`（可选 `flags`） |
+| MemoryProfiler 快照解析 | 支持新格式 `.snap`（报告导出/HTTP） | 支持新格式 `.snap`（报告导出/HTTP） | 导出 ZIP 内置 `memory_*.snap.json` | `/apm/unity/snapshot/summary` |
 | Deep Profiler | 支持 | 不支持 | Unity 菜单 → Profiler 模块 → Deep Profiler | `start` / `options` 的 `deep_profiling` |
 | Profiler Modules 勾选 | 支持 | 不支持 | Unity 菜单 → Profiler 模块 | `start` / `options` 的 `areas` |
 | 采集中热切换 | 支持 | 不支持 | 模块弹窗 → 应用 | `/apm/unity/options` |
@@ -89,12 +91,14 @@ Unity 版本或新的 Profiler 功能。
    Unity 曲线、`unity_stats.log` 与 `profiler.raw` 和 CPU/内存/FPS 等系统
    指标同时开始；开始前面板只显示实时数字。
 
-6. 需要内存快照时，点击 **MemoryProfiler → 抓取**。
+6. 需要内存快照时，点击 **MemoryProfiler → 抓取**。Unity 2022.3 v16 的 Development Build 可直接走 Protocol，无需在工程添加脚本，也不需要安装 Editor。要同时抓帧，请使用 Protocol 模式。
+
+   **测试报告** 分为性能录制、内存数据和渲染抓帧三个分页。每个快照或帧单独列出，无需先生成性能录制报告。可从实时页保持连接，在新标签打开报告进行抓取；详情支持导出独立 HTML、JSON 及原件。系统饼图优先使用采集前的 Android App Summary PSS，缺失时使用快照的驻留区域，不与 Unity 标签统计相加。帧报告按绘制事件的 Draws 汇总，清屏不算绘制；Pass 切换不是 SetPass，事件数也不是 GPU 耗时。
 
 7. 停止监控并生成报告。分析页可以单独下载：
 
    - `unity/profiler.raw`
-   - `unity/memory_*.snapshot`
+   - `unity/memory_*.snap`（新格式）/ `unity/memory_*.snapshot`（协议原始流）
    - `unity/meta.json`
 
    在测试报告页点击 **导出** 时，如果该报告包含 Unity 采集，会生成一个 ZIP，
@@ -108,7 +112,8 @@ Unity 版本或新的 Profiler 功能。
            manifest.json             包内清单：路径（相对 ZIP 根）、大小
            unity/profiler.raw        Unity Profiler 原始二进制流
            unity/profiler.json       Unity Profiler 离线 JSON（不依赖 Unity）
-           unity/memory_*.snapshot   Memory Profiler 快照
+           unity/memory_*.snap       新格式 Memory Profiler 快照（含 Native Allocations）
+           unity/memory_*.snapshot   PlayerConnection 原始流
            unity/meta.json           Unity 采集元信息
            EXPORT_README.txt         包内文件说明
    ```
@@ -670,17 +675,30 @@ Player 在 attach 时 Category 注册表可能还是空的；第一帧 profiler 
 
 ### 5.8 MemoryProfiler 快照
 
-```text
-snapshot.request + uint32 CaptureFlags(31)
-    → snapshot.begin
-    → snapshot.chunk × N   （每个 64 KB）
-    → snapshot.end
+**新格式（Helper 模式）**
+
+要让 Unity Memory Profiler 1.1+ 的 Native Allocations / Memory Labels 生效，
+必须使用新格式 `.snap`。Helper 在 Unity 2022.2+ 上直接调用：
+
+```csharp
+Unity.Profiling.Memory.MemoryProfiler.TakeSnapshot(
+    path,
+    callback,
+    (Unity.Profiling.Memory.CaptureFlags)flags);
 ```
 
-把 `begin` 之后的所有 `chunk` payload 顺序拼接即为 `.snapshot` 文件
-（文件头以 `01 ed bc fa` 开始，内部包含 UTF-16 的 `Project name:` 等元数据）。
+- 默认 `flags = 31`：`ManagedObjects(1) | NativeObjects(2) | NativeAllocations(4) |
+  NativeAllocationSites(8) | NativeStackTraces(16)`
+- 只看 Memory Label、不需要 native callstack 时可用 `flags = 12`
+  （`NativeAllocations | NativeAllocationSites`），快照体积会小很多
+- 文件扩展名 `.snap`，首字节 `CD CD AB AE`（magic `0xAEABCDCD`）
+- 需要 Development Build 且工程包含 `com.unity.memoryprofiler` 1.1+
+- `meta.json` 的 `snapshots[]` 记录每个快照的 `name/format/flags`，格式按文件头校验
 
-要求包里包含 `com.unity.memoryprofiler`；测试工程快照约 160 MB。
+**免脚本路径（Protocol，Unity 2022.3 v16）**
+
+PlayerConnection 返回的是 `FABCED01` 序列化流，而不是最终文件。性能牛分块接收，在本机通过 `snapshot_stream.convert_snapshot(source, target)` 校验并重排为 `AEABCDCD` 容器。转换失败保留 `.snapshot` 和警告；历史 v16 文件也可以直接查看。其他流版本不做猜测性转换。转换期间需要额外内存和磁盘空间。请求 flags 不代表实际采集结果，报告以文件内的 flags 和章节为准。
+
 
 ---
 
@@ -769,7 +787,9 @@ snapshot.request + uint32 CaptureFlags(31)
 | `GET /apm/unity/wait` | 点击开始前调用：等待 Unity 连接，`timeout` 默认 15 秒；返回 `available` 与失败原因 |
 | `GET /apm/unity/disarm` | 取消轮询；`stop=1` 同时关闭采集，`discard=1` 丢弃未归档的暂存目录 |
 | `GET /apm/unity/options` | 采集中修改 `deep_profiling` / `areas`（不传的字段保持不变） |
-| `GET /apm/unity/snapshot` | 抓取 MemoryProfiler 快照 |
+| `GET /apm/unity/snapshot` | 抓取 MemoryProfiler 快照（Protocol v16 和 Helper；可选 `flags=15` 请求不带栈） |
+| `GET /apm/unity/captures?kind=memory` | 内存列表；`kind=frame` 为抓帧列表。子路径 `view`、`export`、`data` 传 `scene` 和 `file` 查看、导出或读取 JSON。 |
+| `GET /apm/unity/snapshot/summary` | 解析报告场景内的新格式 `.snap`：参数 `scene` / `file` / `top_n`（默认 50），返回 Native Allocations / Memory Labels / 调用栈等 JSON |
 | `GET /apm/unity/status` | 当前模式、版本、字节数、`recording` 状态、Deep Profiler / Module 状态 |
 | `GET /apm/unity/stop` | 停止采集并完成文件 |
 | `GET /apm/unity/files?scene=` | 列出场景下的 unity 文件 |
@@ -904,9 +924,11 @@ areas=CPU&areas=GPU     重复参数
 report/apm_<时间>/unity/
     profiler.raw              原始 profiler 流 / 二进制日志
     profiler.json             离线导出的 Profiler JSON（导出时生成）
-    memory_<时间>.snapshot    Memory Profiler 快照
+    memory_<时间>.snap        新格式 Memory Profiler 快照（Protocol v16 或 Helper）
+    memory_<时间>.snap.json   PerfCattle 解析的新格式快照 JSON（导出时生成）
+    memory_<时间>.snapshot    原始流（历史/转换失败）
     meta.json                 设备、包名、模式、Unity 版本、Deep Profiler、
-                              Profiler Modules、实际发送的 Category、字节数
+                              Profiler Modules、实际发送的 Category、快照格式、字节数
 ```
 
 ### 8.1 `profiler.json`
@@ -932,6 +954,42 @@ report/apm_<时间>/unity/
 默认值。对比导出会为该对比范围内的每份报告各生成一份 profiler JSON。
 JSON 不包含 Unity Counters、Callstack 和对象元数据，需要这些信息时请使用
 原始 `profiler.raw`。
+
+### 8.2 `memory_*.snap.json`
+
+PerfCattle 的 `perfcattle/unity/snapshot_parser.py` 直接读取新格式 `.snap`
+（`AEABCDCD` / `QueriedSnapshot` 容器，按文件记录的 chunk 大小定位，不会把 3 GB 快照整体读入内存），
+不依赖 Unity Editor / Memory Profiler。报告详情及导出缓存 JSON；`/apm/unity/snapshot/summary` 按指定 top_n 直接解析。
+
+核心字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `format` / `format_version` | 固定为 `perfcattle-unity-memory-snapshot` / `2` |
+| `source` | 文件名、大小、新格式版本（如 16）、entry 数 |
+| `capture` | Unity 版本、产品名、平台、CaptureFlags 及能力位、SessionGUID、抓取时间 |
+| `memory_stats` | ProfileTargetMemoryStats：TotalUsed/Reserved/Graphics/GC/Audio 等，bytes + MB |
+| `native_allocations` | 原生分配数量、Size / Overhead / Padding / Full 总量；`by_area` / `by_root` / `top_allocations`；`allocation_sites_captured` / `stack_traces_captured` |
+| `memory_labels` | 每个 Memory Label 的 `label_size_bytes`（NativeMemoryLabels_Size）；捕获了 NativeAllocationSites 时还有按分配聚合的 `allocation_count` / `allocated_bytes` / `full_bytes` |
+| `native_allocations.top_allocation_sites` | 按分配站点聚合的大小、次数、Memory Label 与解析后的可读调用栈（需 NativeStackTraces） |
+| `native_roots` / `native_areas` | Native Root References 的累计大小 + 关联分配量，`Unity Subsystems` / `Objects` / `FMOD` 等定位依赖这里 |
+| `native_objects` / `native_object_types` | Texture2D / Mesh / AudioClip 等原生对象数量与大小 |
+| `allocators` | NativeAllocatorInfo：Used / Reserved / Overhead / Peak / AllocationCount |
+| `memory_regions` | Native Memory Regions 名称、地址范围、分配数与分配总量 |
+| `system_memory` | SystemMemoryRegions 按 Type / Name 聚合的 Virtual / Resident（Android Native Heap / scudo 等） |
+| `gfx_resources` | NativeGfxResourceReferences 数量与总大小 |
+| `warnings` / `limitations` | 例如缺少 `NativeAllocationSites` 时的提示 |
+
+CaptureFlags 与解析结果的关系：
+
+- `flags=31`（Helper 默认）：ManagedObjects / NativeObjects / NativeAllocations /
+  NativeAllocationSites / NativeStackTraces，若玩家构建支持且实际包含相关章节，可得到按 Memory Label 的分配量、
+  分配站点和调用栈；
+- `flags=12`（NativeAllocations | NativeAllocationSites，可加 Managed/NativeObjects）：
+  保留 Memory Label 归属，省略 native 栈，快照更小，`top_allocation_sites` 无调用栈；
+- `flags=7`（仅 ManagedObjects | NativeObjects | NativeAllocations）：没有
+  NativeAllocationSites，`memory_labels` 只有 `label_size_bytes`，
+  按分配的 `allocated_bytes` / 调用栈为空，`warnings` 会明确提示。
 
 `meta.json` 示例：
 
@@ -1188,7 +1246,9 @@ snapshot: request, begin, chunk, end, terminate
 [ ] GET /apm/unity/versions 能看到新版本，verified 正确
 [ ] Start 后 status.bytes 持续增长
 [ ] Stop 后 unity/profiler.raw 大小正常，首字节是 PD3U
-[ ] CAPTURE 后 unity/memory_*.snapshot 大小正常，首字节 01 ED BC FA
+[ ] Helper 模式 CAPTURE 后 unity/memory_*.snap 大小正常，首字节 CD CD AB AE
+[ ] Memory Profiler 1.1 打开 .snap 后 Summary 无 "Native Allocations were not captured" 警告
+[ ] 协议模式 CAPTURE 生成可读 .snap，转换失败保留原始流并明确提示
 [ ] 生成报告后分析页能下载 unity/ 下的文件
 [ ] 游戏进程在采集/快照后仍然存活
 [ ] Deep Profiler 开关发送后流仍在增长（构建需开启 Deep Profiling Support）

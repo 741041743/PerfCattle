@@ -4496,8 +4496,12 @@ PerfCattle - Application Performance Monitoring
             success: function (data) {
                 swal.close();
                 if(data['status']==1){
-                    SwalFire('success', 'MemoryProfiler',
-                        data['name'] + ' (' + Math.round(data['size']/1024/1024*100)/100 + ' MB)', 4000);
+                    var text = data['name'] + ' (' + Math.round(data['size']/1024/1024*100)/100 + ' MB)';
+                    if(data['warning']){
+                        SwalFire('warning', 'MemoryProfiler', text + '\n' + data['warning'], 7000);
+                    }else{
+                        SwalFire('success', 'MemoryProfiler', text, 4000);
+                    }
                 }else{
                     SwalFire('error', 'MemoryProfiler', data['msg'] || 'snapshot failed', 6000);
                 }

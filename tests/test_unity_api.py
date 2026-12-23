@@ -3,7 +3,9 @@ from unittest.mock import patch
 
 from flask import Flask
 
+from perfcattle.view import unity_api as unity_api_module
 from perfcattle.view.unity_api import unity_api
+from tests.snapshot_fixture import build_snapshot
 
 
 def make_client():
@@ -25,6 +27,57 @@ def test_frame_debugger_capture_endpoint_passes_timeout():
 
     assert response.json["status"] == 1
     capture.assert_called_once_with(timeout=4.5)
+
+
+def test_snapshot_summary_endpoint_parses_new_format_snap(tmp_path):
+    scene_dir = tmp_path / "apm_scene" / "unity"
+    scene_dir.mkdir(parents=True)
+    build_snapshot(str(scene_dir / "memory_1.snap"))
+    client = make_client()
+
+    with patch.object(unity_api_module.f, "report_dir", str(tmp_path)):
+        response = client.get(
+            "/apm/unity/snapshot/summary",
+            query_string={"scene": "apm_scene", "file": "memory_1.snap", "top_n": "5"},
+        )
+        missing = client.get(
+            "/apm/unity/snapshot/summary",
+            query_string={"scene": "apm_scene", "file": "missing.snap"},
+        )
+        legacy = client.get(
+            "/apm/unity/snapshot/summary",
+            query_string={"scene": "apm_scene", "file": "memory_1.snapshot"},
+        )
+
+    assert response.status_code == 200
+    assert response.json["status"] == 1
+    assert response.json["format"] == "perfcattle-unity-memory-snapshot"
+    assert response.json["native_allocations"]["count"] == 4
+    assert response.json["options"]["top_n"] == 5
+    assert missing.status_code == 404
+    assert legacy.json["status"] == 0
+
+
+def test_snapshot_endpoint_passes_optional_flags():
+    client = make_client()
+
+    with patch(
+        "perfcattle.view.unity_api.unity_capture.snapshot",
+        return_value={"status": 1, "name": "memory.snap", "format": "new"},
+    ) as capture:
+        response = client.get(
+            "/apm/unity/snapshot", query_string={"flags": "12"}
+        )
+
+    assert response.json["format"] == "new"
+    capture.assert_called_once_with(flags="12")
+
+    with patch(
+        "perfcattle.view.unity_api.unity_capture.snapshot",
+        return_value={"status": 1, "name": "memory.snap", "format": "new"},
+    ) as capture:
+        client.get("/apm/unity/snapshot")
+    capture.assert_called_once_with()
 
 
 def test_wait_endpoint_arms_then_waits():

@@ -25,8 +25,53 @@
 </ul>
 {% endblock %}
 
+{% set tab = request.args.get('tab') if request is defined else none %}
+{% set capture = tab in ('memory', 'frame') %}
+{% set cn = lan == 'cn' %}
 {% block page_body %}
-{% if apm_data_len > 0 %}
+<nav class="nav nav-tabs mb-3" aria-label="{{ '报告类型' if cn else 'Report type' }}">
+    {% for kind, title in [('', '性能录制报告' if cn else 'Performance recordings'),
+                           ('memory', '内存数据报告' if cn else 'Memory reports'),
+                           ('frame', '渲染抓帧报告' if cn else 'Frame captures')] %}
+    <a href="/report?lan={{ lan|urlencode }}{% if kind %}&amp;tab={{ kind }}{% endif %}"
+       {% if tab == kind or (not kind and not capture) %}class="nav-link active" aria-current="page"{% else %}class="nav-link"{% endif %}>{{ title }}</a>
+    {% endfor %}
+</nav>
+{% if capture %}
+<section class="card" id="capture-list" data-kind="{{ tab }}">
+    <div class="card-header flex-wrap gap-2">
+        {% set search = '搜索场景、文件、应用或设备' if cn else 'Search scene, file, app or device' %}
+        <input id="capture-search" type="search" class="form-control me-auto" style="max-width:22rem" placeholder="{{ search }}" aria-label="{{ search }}">
+        <button id="capture-refresh" class="btn">{{ '刷新' if cn else 'Refresh' }}</button>
+        <button id="capture-start" class="btn btn-primary">
+            {% if tab == 'memory' %}{{ '抓取内存快照' if cn else 'Take memory snapshot' }}{% else %}{{ '抓取当前帧' if cn else 'Capture frame' }}{% endif %}
+        </button>
+    </div>
+    <div class="px-3 py-2 text-muted" role="status">
+        <span id="capture-status"></span>
+        <a id="capture-connect" href="/?platform=Android&amp;lan={{ lan|urlencode }}" target="_blank" rel="noopener" hidden>{{ '打开实时采集，连接 Unity 后保持该页开启' if cn else 'Connect Unity in Live Capture and keep that tab open' }}</a>
+    </div>
+    <div class="table-responsive">
+        <table class="table card-table table-vcenter text-nowrap">
+            <thead><tr>
+                <th>{{ '场景 / 文件' if cn else 'Scene / File' }}</th>
+                <th>{{ '应用 / 设备' if cn else 'App / Device' }}</th>
+                <th>{{ '抓取时间' if cn else 'Captured' }}</th>
+                <th>{{ '大小' if cn else 'Size' }}</th>
+                <th>{{ '摘要' if cn else 'Summary' }}</th>
+                <th>{{ '操作' if cn else 'Actions' }}</th>
+            </tr></thead>
+            <tbody id="capture-rows"></tbody>
+        </table>
+    </div>
+    <div id="capture-message" class="text-center text-muted py-4" role="status"></div>
+    <div class="card-footer d-flex align-items-center gap-2">
+        <span id="capture-count" class="text-muted me-auto" aria-live="polite"></span>
+        <button class="btn btn-sm" id="capture-prev" disabled>{{ '上一页' if cn else 'Previous' }}</button>
+        <button class="btn btn-sm" id="capture-next" disabled>{{ '下一页' if cn else 'Next' }}</button>
+    </div>
+</section>
+{% elif apm_data_len > 0 %}
 <div class="card">
     <div class="card-header">
         <h3 class="card-title"></h3>
@@ -90,20 +135,20 @@
                         </a>
                         {% endif %}
                         {% if apm.video == 1 %}
-                        <a  class="btn btn-default" onclick="play('{{ apm.scene }}')">
+                        <a  class="btn btn-default" onclick="play(this.closest('tr').dataset.scene)">
                             <svg t="1690246528706" class="icon" viewBox="0 0 1024 1024" version="1.1" xmlns="http://www.w3.org/2000/svg" p-id="21542" width="320" height="320"><path d="M514.816 515.3792m-460.8 0a460.8 460.8 0 1 0 921.6 0 460.8 460.8 0 1 0-921.6 0Z" fill="#434341" p-id="21543"></path><path d="M514.816 201.7792a313.6 313.6 0 1 0 313.6 313.6 313.6 313.6 0 0 0-313.6-313.6zM634.88 539.2896l-156.928 90.7264a27.5968 27.5968 0 0 1-41.3696-23.9104V424.6528a27.5456 27.5456 0 0 1 41.3696-23.8592L634.88 491.52a27.648 27.648 0 0 1 0 47.7696z" fill="#FBD180" p-id="21544"></path></svg>
                             {% if lan == 'cn' %} 播放 {% else %} Play {% endif %} 
                         </a>
                         {% endif %}
-                        <a onclick="exportData('{{ apm.platform }}','{{ apm.scene }}')" class="btn btn-default">
+                        <a onclick="exportData(this.closest('tr').dataset.platform,this.closest('tr').dataset.scene)" class="btn btn-default">
                             <svg t="1678356494310" class="icon" viewBox="0 0 1024 1024" version="1.1" xmlns="http://www.w3.org/2000/svg" p-id="2849" width="50" height="50"><path d="M781.9 224.6H959v730.9c0 37.8-28.7 66.5-66.5 66.5H184c-37.8 0-66.5-28.7-66.5-66.5V69.8c0-37.8 28.7-66.5 66.5-66.5h553.7v177.1h44.4v44.1l-0.2 0.1z m-66.5-22.1V25.4H184c-24.5 0-44.4 19.9-44.4 44.4v885.6c0 24.5 19.9 44.4 44.4 44.4h708.5c24.5 0 44.4-19.9 44.4-44.4V246.6H759.8v-44.4h-44.4v0.3z" fill="#9FA0A6" p-id="2850"></path><path d="M95.5 113.9h354.2c24.5 0 44.4 19.9 44.4 44.4v354.2c0 24.5-19.9 44.4-44.4 44.4H95.5C71 557 51 537.1 51 512.6V158.1c0-24.2 20-44.2 44.5-44.2z" fill="#09CC6E" p-id="2851"></path><path d="M381.4 476.6H317c-4.5 0-8.5-2.4-10.6-6.3L259 382.9c-1.8-3.3-3.6-9.7-5.7-18.4h-0.6c-0.9 4.2-3 10.3-6.3 18.4-0.3 0.3-0.3 0.9-0.6 1.2l-47.2 86.4c-2.1 3.9-6 6.3-10.6 6.3h-43c-9.4 0-15.1-10.6-10-18.4l75-116.7c2.4-3.9 2.4-8.8 0.3-12.4l-68.6-116.7c-4.5-7.9 1.2-18.1 10.3-18.1h44.7c4.5 0 8.8 2.7 10.9 6.6l39 79.8c3.3 7 6.3 14.8 8.8 23.3h0.6c2.4-7.6 5.4-15.4 9.1-23.6 0.3-0.3 0.3-0.6 0.6-1.2l42.9-78.9c2.1-3.9 6-6.3 10.6-6.3h38.7c9.4 0 15.1 10.3 10.3 18.1l-70.4 115.5c-2.4 3.9-2.4 8.8 0 12.4l83.6 136.4z" fill="#FFFFFF" p-id="2852"></path><path d="M203.1 888.9h664.4v44.4H203.1v-44.4z m0-110.6h664.4v44.4H203.1v-44.4z m0-110.9h664.4v44.4H203.1v-44.4z" fill="#9FA0A6" p-id="2853"></path></svg>
                             {% if lan == 'cn' %} 导出 {% else %} Export {% endif %} 
                         </a>
-                        <a onclick="editOneData('{{ apm.scene }}')" class="btn btn-default" data-bs-toggle="modal" data-bs-target="#modal-edit">
+                        <a onclick="editOneData(this.closest('tr').dataset.scene)" class="btn btn-default" data-bs-toggle="modal" data-bs-target="#modal-edit">
                             <svg t="1638686685621" class="icon" viewBox="0 0 1024 1024" version="1.1" xmlns="http://www.w3.org/2000/svg" p-id="7671" width="200" height="200"><path d="M512 512m-512 0a512 512 0 1 0 1024 0 512 512 0 1 0-1024 0Z" fill="#5866C7" p-id="7672"></path><path d="M466.304 192l-0.064 64H320a64 64 0 0 0-63.552 56.512L256 320v384a64 64 0 0 0 56.512 63.552L320 768h384a64 64 0 0 0 63.552-56.512L768 704V557.696h64v-239.36V704a128 128 0 0 1-128 128H320a128 128 0 0 1-128-128V320a128 128 0 0 1 128-128h146.304z" fill="#FFFFFF" p-id="7673"></path><path d="M788.992 267.008a32 32 0 0 1 0 45.248l-316.8 316.8a32 32 0 0 1-45.184-45.312l316.8-316.8a32 32 0 0 1 45.184 0z" fill="#FFFFFF" p-id="7674"></path></svg>
                             {% if lan == 'cn' %} 重命名 {% else %} Edit {% endif %}
                         </a>
-                        <a onclick="removeOneData('{{ apm.scene }}')" class="btn btn-default" data-bs-toggle="modal" data-bs-target="#modal-danger">
+                        <a onclick="removeOneData(this.closest('tr').dataset.scene)" class="btn btn-default" data-bs-toggle="modal" data-bs-target="#modal-danger">
                             <svg t="1635400029781" class="icon" viewBox="0 0 1024 1024" version="1.1" xmlns="http://www.w3.org/2000/svg" p-id="17941" width="200" height="200"><path d="M877.79 217.23H624.22c0-36.02-29.2-65.23-65.23-65.23H465c-36.02 0-65.23 29.2-65.23 65.23H146.21c-18.01 0-32.61 14.6-32.61 32.61 0 18.01 14.6 32.61 32.61 32.61h49.75l14.43 528.79c1.06 33.91 25.21 60.76 54.64 60.76h493.93c29.43 0 53.58-26.86 54.64-60.76l14.48-528.79h49.7c18.01 0 32.61-14.6 32.61-32.61 0.01-18.01-14.59-32.61-32.6-32.61zM364.24 748.41c-17.98 0.82-33.4-10.01-34.44-24.19L308 427.56c-1.04-14.18 12.69-26.34 30.67-27.16 17.98-0.82 33.4 10.01 34.45 24.19l21.8 296.67c1.04 14.17-12.7 26.33-30.68 27.15z m180.37-25.42c0 14.2-14.6 25.72-32.61 25.72-18.01 0-32.61-11.51-32.61-25.72V425.83c0-14.2 14.6-25.72 32.61-25.72 18.01 0 32.61 11.51 32.61 25.72v297.16zM716 427.56l-21.8 296.67c-1.04 14.18-16.46 25.01-34.44 24.19-17.98-0.82-31.71-12.98-30.67-27.16l21.8-296.67c1.04-14.18 16.46-25.01 34.44-24.19 17.98 0.82 31.72 12.98 30.67 27.16z" fill="#FF5D5D" p-id="17942"></path></svg>
                             {% if lan == 'cn' %} 删除 {% else %} Delete {% endif %} 
                         </a>
@@ -242,24 +287,159 @@
 {% block js %}
 <script>
 
+    // Unity 连接由实时采集页管理；浏览报告不能释放其他标签页的空闲连接。
+    {% if capture %}
+    (() => {
+        const el = id => document.getElementById('capture-' + id);
+        const kind = el('list').dataset.kind;
+        const memory = kind === 'memory';
+        const metrics = memory ? [
+            ['total_pss_kb', 'PSS', ' KB'],
+            ['unity_used_mb', uiText('Unity 已用', 'Unity used'), ' MB'],
+            ['allocation_count', uiText('分配数', 'Allocations'), '']
+        ] : [
+            ['event_count', uiText('事件数', 'Events'), ''],
+            ['draw_calls', 'Draw calls', ''],
+            ['vertices', uiText('顶点数', 'Vertices'), '']
+        ];
+        const pageSize = 10;
+        let items = [], page = 1, revision = 0;
+
+        function line(cell, value, muted = false) {
+            const div = document.createElement('div');
+            if (muted) div.className = 'small text-muted';
+            div.textContent = value || '—';
+            cell.append(div);
+        }
+
+        function addRow(item) {
+            const row = el('rows').insertRow();
+            const file = row.insertCell(), app = row.insertCell();
+            line(file, item.scene);
+            line(file, item.name, true);
+            line(app, item.app);
+            line(app, item.device, true);
+            line(row.insertCell(), item.captured_at);
+            const size = item.size;
+            line(row.insertCell(), !Number.isFinite(size) ? '—' : size < 1024 ? size + ' B' :
+                size < 1048576 ? (size / 1024).toFixed(1) + ' KB' : (size / 1048576).toFixed(1) + ' MB');
+            const summary = row.insertCell();
+            for (const [key, label, unit] of metrics) {
+                const value = item.summary?.[key];
+                if (Number.isFinite(value)) line(summary, label + ': ' + value.toLocaleString() + unit);
+            }
+            if (!summary.childElementCount) summary.textContent = '—';
+
+            const actions = row.insertCell();
+            const params = new URLSearchParams({scene: item.scene, file: item.name});
+            const report = params + '&lan=' + encodeURIComponent(lan);
+            for (const [label, path] of [
+                [uiText('查看', 'View'), 'captures/view?' + report],
+                [uiText('导出', 'Export'), 'captures/export?' + report],
+                [uiText('原件', 'Original'), 'download?' + params]
+            ]) {
+                const link = document.createElement('a');
+                link.className = 'btn btn-sm me-1';
+                link.textContent = label;
+                link.href = '/apm/unity/' + path;
+                actions.append(link);
+            }
+        }
+
+        function render(message = '') {
+            const query = el('search').value.trim().toLowerCase();
+            const matches = items.filter(item => [item.scene, item.name, item.app, item.device]
+                .some(value => String(value ?? '').toLowerCase().includes(query)));
+            const pages = Math.ceil(matches.length / pageSize);
+            page = Math.max(1, Math.min(page, pages));
+            el('rows').replaceChildren();
+            matches.slice((page - 1) * pageSize, page * pageSize).forEach(addRow);
+            el('message').hidden = matches.length > 0;
+            el('message').textContent = message || (query ? uiText('无匹配结果', 'No matches') : uiText('暂无报告', 'No reports yet'));
+            el('count').textContent = pages ? `${matches.length} ${uiText('条', 'reports')} · ${page} / ${pages}` : '';
+            el('prev').disabled = page <= 1;
+            el('next').disabled = page >= pages;
+        }
+
+        async function request(path, method = 'GET') {
+            const response = await fetch('/apm/unity/' + path, {method, cache: 'no-store'});
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            const data = await response.json();
+            if (data.status !== 1) throw new Error(data.msg || uiText('请求失败', 'Request failed'));
+            return data;
+        }
+
+        async function refresh() {
+            const current = ++revision;
+            el('refresh').disabled = el('search').disabled = true;
+            items = [];
+            render(uiText('加载中…', 'Loading…'));
+            try {
+                const data = await request('captures?kind=' + kind);
+                if (revision !== current) return;
+                items = data.items.filter(item => item?.name && item.scene);
+                render();
+            } catch (error) {
+                if (revision === current) render(uiText('加载失败：', 'Load failed: ') + error.message);
+            } finally {
+                if (revision === current) {
+                    el('refresh').disabled = false;
+                    el('search').disabled = !items.length && !el('search').value;
+                }
+            }
+        }
+
+        function showConnection(data) {
+            el('connect').hidden = !!data.available;
+            el('status').textContent = data.available ? uiText('Unity 已连接', 'Unity connected') +
+                (data.product_name ? ' · ' + data.product_name : '') : uiText('Unity 未连接。', 'Unity disconnected.');
+        }
+
+        async function checkConnection() {
+            el('start').disabled = true;
+            try {
+                showConnection(await request('status'));
+            } catch (error) {
+                el('status').textContent = uiText('无法检查连接：', 'Connection check failed: ') + error.message;
+                el('connect').hidden = false;
+            } finally {
+                el('start').disabled = false;
+            }
+        }
+
+        el('start').onclick = async () => {
+            el('start').disabled = true;
+            try {
+                const data = await request('status');
+                showConnection(data);
+                if (!data.available) return;
+                el('status').textContent = uiText('正在抓取，请保持连接…', 'Capturing, keep Unity connected…');
+                const result = await request(memory ? 'snapshot' : 'frame-debugger/capture', 'POST');
+                el('status').textContent = uiText('抓取完成 ', 'Captured ') + (result.name || '');
+                el('search').value = '';
+                await refresh();
+            } catch (error) {
+                el('status').textContent = uiText('抓取失败：', 'Capture failed: ') + error.message;
+                el('connect').hidden = false;
+            } finally {
+                el('start').disabled = false;
+            }
+        };
+        el('search').oninput = () => { page = 1; render(); };
+        el('prev').onclick = () => { page--; render(); };
+        el('next').onclick = () => { page++; render(); };
+        el('refresh').onclick = () => {
+            refresh();
+            if (!el('start').disabled) checkConnection();
+        };
+        refresh();
+        checkConnection();
+    })();
+    {% endif %}
     $(document).ready(function() {
         checkboxHandle()
         updateSelectionActions()
-        releaseIdleUnitySession()
     });
-
-    // 报告页不需要实时 Unity 面板：兜底释放上一页残留的空闲会话（离开采集页
-    // 时 pagehide 已经发过一次，这里防浏览器丢弃信标）。idle_only 保证不会
-    // 停掉其它页面正在进行的录制。
-    function releaseIdleUnitySession(){
-        $.ajax({
-            url: "/apm/unity/disarm",
-            type: "GET",
-            async: true,
-            cache: false,
-            data: {stop: 1, discard: 1, idle_only: 1}
-        });
-    }
 
     function play(scene){
         var url = '/apm/video/' + encodeURIComponent(scene);
@@ -288,7 +468,8 @@
     function checkboxHandle(){
         try{
             var cekall = document.getElementById('cekall');
-            var inp = document.querySelector('tbody').getElementsByTagName('input');
+            if (!cekall) return;
+            var inp = document.querySelectorAll('#file_table tbody input[name=checksId]');
             cekall.onclick = function(){
                 for(var i=0; i< inp.length; i++){
                     inp[i].checked = this.checked;

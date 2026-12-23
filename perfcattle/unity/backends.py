@@ -19,12 +19,55 @@ import time
 from logzero import logger
 
 from perfcattle.core.adb_client import adb
-from perfcattle.unity.protocol import UnityProtocolSession
+from perfcattle.unity.protocol import DEFAULT_CAPTURE_FLAGS, UnityProtocolSession
+from perfcattle.unity.snapshot_parser import NewSnapshotReader, SnapshotParseError
 
 DEVICE_DIR_TEMPLATE = "/sdcard/Android/data/{pkg}/files/perfcattle"
 PROFILER_FILE = "profiler.raw"
 PORT_FILE = "port.txt"
 COMMAND_PORT = 39777
+
+# Snapshot file headers (little-endian magic at byte 0).
+#   .snap      CD CD AB AE (0xAEABCDCD) new snapshot format written by
+#              Unity.Profiling.Memory.MemoryProfiler.TakeSnapshot; required for
+#              Native Allocations / Memory Labels in Memory Profiler 1.1+
+#   .snapshot  01 ED BC FA (0xFABCED01) legacy PlayerConnection snapshot
+SNAPSHOT_MAGIC_NEW = b"\xcd\xcd\xab\xae"
+SNAPSHOT_MAGIC_LEGACY = b"\x01\xed\xbc\xfa"
+SNAPSHOT_FORMAT_NEW = "new"
+SNAPSHOT_FORMAT_LEGACY = "legacy"
+SNAPSHOT_FORMAT_UNKNOWN = "unknown"
+
+# CaptureFlags used by the helper's TakeSnapshot call when the caller does not
+# override them. Bits: ManagedObjects=1, NativeObjects=2, NativeAllocations=4,
+# NativeAllocationSites=8, NativeStackTraces=16.
+DEFAULT_SNAPSHOT_FLAGS = DEFAULT_CAPTURE_FLAGS
+
+
+def _capture_flags(path, requested):
+    # Development players can silently strip unsupported sites and call stacks.
+    try:
+        with NewSnapshotReader(path) as reader:
+            actual, = reader._entry_single_typed('Metadata_CaptureFlags', 'I')
+    except (OSError, SnapshotParseError):
+        return requested, None
+    if actual != requested:
+        return actual, 'Requested flags {}, captured {}. Check snapshot coverage.'.format(requested, actual)
+    return actual, None
+
+
+def detect_snapshot_format(path):
+    """Classify a snapshot file by its header magic."""
+    try:
+        with open(path, "rb") as fp:
+            head = fp.read(4)
+    except OSError:
+        return SNAPSHOT_FORMAT_UNKNOWN
+    if head.startswith(SNAPSHOT_MAGIC_NEW):
+        return SNAPSHOT_FORMAT_NEW
+    if head.startswith(SNAPSHOT_MAGIC_LEGACY):
+        return SNAPSHOT_FORMAT_LEGACY
+    return SNAPSHOT_FORMAT_UNKNOWN
 
 
 def _run(args, timeout=None):
@@ -316,12 +359,15 @@ class HelperBackend(object):
         logger.info("[Unity] recording started: {}".format(self.remote_log))
         return self.remote_log
 
-    def snapshot(self, name):
+    def snapshot(self, name, flags=None):
         self._ensure_channel()
+        command = "snapshot {}".format(name)
+        if flags is not None:
+            command += " {}".format(int(flags))
         sock = None
         try:
             sock = self._connect()
-            sock.sendall(("snapshot {}\n".format(name)).encode("utf-8"))
+            sock.sendall((command + "\n").encode("utf-8"))
             first = self._readline(sock)
             if not first.startswith("started"):
                 if first.startswith("ok"):
@@ -337,13 +383,33 @@ class HelperBackend(object):
             raise RuntimeError(final or "snapshot failed")
         parts = final.split()
         remote = parts[1] if len(parts) > 1 else posixpath.join(
-            self.device_dir, "{}.snapshot".format(name)
+            self.device_dir, "{}.snap".format(name)
         )
         local = os.path.join(self.staging_dir, posixpath.basename(remote))
         size = self._pull(remote, local)
         self._shell('rm -f "{}"'.format(remote))
+        fmt = detect_snapshot_format(local)
+        effective_flags = DEFAULT_SNAPSHOT_FLAGS if flags is None else int(flags)
+        warning = None
+        if fmt == SNAPSHOT_FORMAT_NEW:
+            effective_flags, warning = _capture_flags(local, effective_flags)
+        elif fmt == SNAPSHOT_FORMAT_LEGACY:
+            warning = (
+                "helper returned a legacy-format snapshot; update "
+                "PerfCattleCapture.cs and use a Unity 2022.2+ Development Build "
+                "to capture Native Allocations / Memory Labels"
+            )
+        elif fmt == SNAPSHOT_FORMAT_UNKNOWN:
+            warning = "unrecognized snapshot header; verify it opens in Memory Profiler"
         self.files.append({"name": os.path.basename(local), "size": size})
-        return {"file": local, "name": os.path.basename(local), "size": size}
+        return {
+            "file": local,
+            "name": os.path.basename(local),
+            "size": size,
+            "format": fmt,
+            "flags": effective_flags,
+            "warning": warning,
+        }
 
     def stop(self, discard=False):
         result = {"status": 1, "files": []}
@@ -490,14 +556,39 @@ class ProtocolBackend(object):
             "enabled_categories": self.enabled_categories,
         }
 
-    def snapshot(self, name):
-        path = os.path.join(self.staging_dir, name + ".snapshot")
-        data = self.session.take_snapshot(path)
-        self.files.append({"name": os.path.basename(path), "size": data["size"]})
+    def snapshot(self, name, flags=None, timeout=300):
+        flags = DEFAULT_SNAPSHOT_FLAGS if flags is None else int(flags)
+        source = os.path.join(self.staging_dir, name + ".snapshot")
+        target = os.path.join(self.staging_dir, name + ".snap")
+        self.session.take_snapshot(source, flags=flags, timeout=timeout)
+        fmt = detect_snapshot_format(source)
+        warning = None
+        if fmt == SNAPSHOT_FORMAT_NEW:
+            os.replace(source, target)
+        elif fmt == SNAPSHOT_FORMAT_LEGACY:
+            try:
+                from perfcattle.unity.snapshot_stream import convert_snapshot
+
+                convert_snapshot(source, target)
+            except Exception as exc:
+                if os.path.isfile(target):
+                    os.remove(target)
+                warning = "Snapshot conversion failed; kept .snapshot for report: {}".format(exc)
+                logger.warning("[Unity] %s", warning)
+            else:
+                fmt = SNAPSHOT_FORMAT_NEW
+                os.remove(source)
+        else:
+            warning = "Unrecognized snapshot header; kept raw .snapshot for inspection"
+        local = target if fmt == SNAPSHOT_FORMAT_NEW else source
+        if fmt == SNAPSHOT_FORMAT_NEW:
+            flags, warning = _capture_flags(local, flags)
+        size = os.path.getsize(local)
+        filename = os.path.basename(local)
+        self.files.append({"name": filename, "size": size})
         return {
-            "file": path,
-            "name": os.path.basename(path),
-            "size": data["size"],
+            "file": local, "name": filename, "size": size, "format": fmt,
+            "flags": flags, "warning": warning,
         }
 
     def frame_debugger(self, name, timeout=10):

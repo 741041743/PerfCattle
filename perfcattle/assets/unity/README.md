@@ -3,7 +3,7 @@
 > 完整技术文档（版本注册表、线协议、扩展新 Unity 版本/新功能的步骤）见仓库
 > `docs/UNITY_CAPTURE.md`；从界面下载的 ZIP 中也附带了一份 `UNITY_CAPTURE.md`。
 
-PerfCattle 不解析 Unity 的调用树与 snapshot；Protocol 模式会解析原始 profiler
+PerfCattle 可离线解析新格式快照；Protocol 模式会解析原始 profiler
 流中的计数器，脚本模式则通过 `ProfilerRecorder` 上报同一组计数器。支持两种接入方式，
 启动时按顺序自动尝试：
 
@@ -12,10 +12,10 @@ PerfCattle 不解析 Unity 的调用树与 snapshot；Protocol 模式会解析�
 PerfCattle 直接以 Unity Editor 的身份连接 Player 的 PlayerConnection 端口，完成握手后：
 
 * 发送 `kProfilerEnableCapture` 开启 profiler，接收原始 profiler 数据流
-* 发送 `kMessageSnapshotRequest` 触发 MemoryProfiler 快照，接收 Begin/Chunk/End 数据
+* 接收 `FABCED01` v16 协议流，由性能牛本机转换为 `.snap`。无需 Unity Editor 或 Helper。标签归属和调用栈取决于实际捕获的章节。
 
 当前已在 **Unity 2022.3.62f2（PlayerConnection version 1048832，Android IL2CPP）** 上实测通过：
-2 秒约 10 MB profiler 数据，一次快照约 160 MB / 3～4 秒。
+2 秒约 10 MB profiler 数据，协议快照约 160 MB / 3～4 秒（旧格式，仅作协议说明）。
 
 ### 前提
 
@@ -67,6 +67,26 @@ profiler 数据:  kProfilerDataMessage 的 payload 顺序拼接
 脚本模式下抓到的文件在 `persistentDataPath/perfcattle/`，PerfCattle 通过 `adb pull` 归档；
 协议模式下 PerfCattle 直接写本地文件，不需要设备侧目录。
 
+### 新格式 Memory Profiler 快照
+
+要让 Memory Profiler 的 **Native Allocations / Memory Labels** 生效，可选择免脚本协议模式或 Helper：
+Helper 会调用 Unity 2022.2+ 的
+`Unity.Profiling.Memory.MemoryProfiler.TakeSnapshot(path, callback, CaptureFlags)`
+生成新格式 `.snap`（文件头 `CD CD AB AE`），默认 flags 为 31：
+
+```text
+ManagedObjects(1) | NativeObjects(2) | NativeAllocations(4) |
+NativeAllocationSites(8) | NativeStackTraces(16) = 31
+```
+
+如果只需要 Memory Labels、不在意 native callstack，可以只传 12
+（`NativeAllocations | NativeAllocationSites`），快照体积会小很多。
+`/apm/unity/snapshot?flags=12` 或 helper 命令 `snapshot <name> 12` 可覆盖默认值。
+注意带 `NativeStackTraces` 的快照可能数 GB，确认设备存储空间。
+
+前提：**Development Build**，工程包含 `com.unity.memoryprofiler`（1.1+），
+且使用 Unity 2022.2 或更新版本。
+
 ### 游戏面板指标
 
 实时页的 **Unity 游戏面板** 在两种模式下都能工作：
@@ -91,9 +111,14 @@ profiler 数据:  kProfilerDataMessage 的 payload 顺序拼接
 ```text
 report/apm_<时间>/unity/
     profiler.raw              原始 profiler 数据（二进制日志流）
-    memory_<时间>.snapshot    Memory Profiler 快照
-    meta.json                 设备、包名、Unity 版本、模式、字节数
+    memory_<时间>.snap        新格式 Memory Profiler 快照（Protocol v16 或 Helper）
+    memory_<时间>.snap.json   PerfCattle 解析的快照 JSON（导出/解析接口生成）
+    memory_<时间>.snapshot    协议原始流（历史/转换失败）
+    meta.json                 设备、包名、Unity 版本、模式、快照格式、字节数
 ```
 
-`.snapshot` 用 Memory Profiler 打开。`.raw` 是 profiler 原始数据流/二进制日志，
-用对应的 profiler 二进制日志解析工具打开；PerfCattle 不做解析。
+`.snap` 用 Unity Memory Profiler 1.1+ 打开，包含 Native Allocations / Memory Labels；
+`.snap.json` 由 PerfCattle 自己解析（`perfcattle/unity/snapshot_parser.py`），
+包含 Memory Label 汇总、分配区域/根引用、调用栈、原生对象类型与系统内存摘要，不需要 Unity。
+`.snapshot` 是协议原始流，支持转换 v16。`.raw` 是 profiler 原始数据流/二进制日志，
+用对应的 profiler 二进制日志解析工具打开；PerfCattle 不做调用树解析。

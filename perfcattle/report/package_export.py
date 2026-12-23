@@ -15,7 +15,9 @@ ZIP 内固定有一层与包同名的根目录，解压时不会把文件散落�
             manifest.json           包内清单（路径相对 ZIP 根）
             unity/profiler.raw      Unity Profiler 原始二进制流
             unity/profiler.json     Unity Profiler 离线 JSON（不依赖 Unity）
-            unity/memory_*.snapshot MemoryProfiler 快照（二进制）
+            unity/memory_*.snap     MemoryProfiler 新格式快照（按实际采集内容提供 Native Allocations / Memory Labels）
+            unity/memory_*.snap.json PerfCattle 解析后的快照 JSON（不依赖 Unity）
+            unity/memory_*.snapshot MemoryProfiler 协议快照（二进制）
             unity/frame_debugger_*.frame-debugger.raw FrameDebugger 消息原始载荷（已省略重复预览像素）
             unity/frame_debugger_*.frame-debugger.json FrameDebugger 当前帧渲染事件与详情 JSON
             unity/meta.json         Unity 采集元信息
@@ -58,8 +60,9 @@ from perfcattle.unity.export import (
     write_profiler_json,
 )
 from perfcattle.unity.frame_counters import CACHE_FILE as UNITY_FRAME_CACHE
+from perfcattle.unity.snapshot_parser import write_snapshot_json
 
-BINARY_EXTENSIONS = {".raw", ".snapshot", ".mp4", ".data"}
+BINARY_EXTENSIONS = {".raw", ".snapshot", ".snap", ".mp4", ".data"}
 
 COMPARE_FORMAT = "perfcattle-compare-report"
 COMPARE_FORMAT_VERSION = 1
@@ -87,7 +90,9 @@ Unity 采集文件。下面按包内实际文件逐一说明。
 - .xls：用 Excel / WPS 打开，每列是一项性能指标。
 - unity/profiler.raw：用与采集时相同或更新的 Unity 版本打开 Unity Profiler，
   再导入该文件。
-- unity/memory_*.snapshot：用 Unity Memory Profiler 打开。
+- unity/memory_*.snap：新格式快照，用 Unity Memory Profiler 1.1+ 打开，可查看 Native Allocations / Memory Labels。
+- unity/memory_*.snap.json：PerfCattle 直接解析快照生成，含 Native Allocations、Memory Labels、调用栈、根引用与系统内存摘要，无需 Unity。
+- unity/memory_*.snapshot：PlayerConnection 原始流，v16 可由性能牛解析，不可直接作为 .snap 打开。
 - unity/frame_debugger_*.frame-debugger.raw：FrameDebugger Player 消息原始载荷（已省略每个事件重复的预览像素）。
 - unity/frame_debugger_*.frame-debugger.json：FrameDebugger 当前帧事件与渲染详情 JSON，可直接交给 AI 分析。
 - .json：用任意文本编辑器或脚本读取，不需要安装 Unity。
@@ -129,7 +134,9 @@ ZIP 内所有文件都位于 {root} 下，直接解压即可，不会散落到�
 - compare.json：需要脚本处理时读取这个文件。
 - scenes/<scene>/<scene>.xls：该报告的完整性能数据。
 - scenes/<scene>/unity/profiler.raw：Unity Profiler 原始流，用 Unity Profiler 打开。
-- scenes/<scene>/unity/memory_*.snapshot：用 Unity Memory Profiler 打开。
+- scenes/<scene>/unity/memory_*.snap：新格式快照，用 Unity Memory Profiler 1.1+ 打开（按实际采集内容提供 Native Allocations / Memory Labels）。
+- scenes/<scene>/unity/memory_*.snap.json：PerfCattle 解析后的快照 JSON，按实际采集内容提供 Native Allocations / Memory Labels / 调用栈 / 系统内存摘要。
+- scenes/<scene>/unity/memory_*.snapshot：PlayerConnection 原始流，v16 可由性能牛解析。
 - scenes/<scene>/unity/frame_debugger_*.frame-debugger.raw：FrameDebugger Player 消息原始载荷（预览像素已省略）。
 - scenes/<scene>/unity/frame_debugger_*.frame-debugger.json：FrameDebugger 当前帧事件与渲染详情 JSON。
 
@@ -177,8 +184,14 @@ def _describe_member(relative):
         return "Unity Profiler 原始流", "可用 Unity Profiler 打开，含 Counters / Callstack / 对象元数据"
     if lower.endswith(".frame-debugger.json"):
         return "FrameDebugger JSON", "当前帧事件顺序、Shader/Pass、网格、渲染目标与状态，可由 AI 直接分析"
+    if lower.endswith(".pss.json"):
+        return "Android 进程 PSS", "快照采集前的系统内存分布"
+    if lower.endswith((".snap.json", ".snapshot.json")):
+        return "Memory Profiler 快照 JSON", "PerfCattle 解析新格式 .snap 生成：Native Allocations / Memory Labels / 调用栈 / 根引用 / 系统内存摘要"
+    if lower.endswith(".snap"):
+        return "Memory Profiler 快照（新格式）", "按实际采集内容提供 Native Allocations / Memory Labels；用 Unity Memory Profiler 1.1+ 打开"
     if lower.endswith(".snapshot"):
-        return "Memory Profiler 快照", "可用 Unity Memory Profiler 打开"
+        return "Memory Profiler 快照", "PlayerConnection 原始流；支持 v16 转换"
     if lower.endswith(".json"):
         return "Unity Profiler 离线 JSON", "无需 Unity 即可分析帧耗时、线程耗时、热点 marker、GC"
     if lower.endswith(".log"):
@@ -331,6 +344,7 @@ class ReportPackageExporter(object):
             os.path.join(folder, name)
             for name in sorted(os.listdir(folder))
             if name.lower().endswith(suffix) and os.path.isfile(os.path.join(folder, name))
+            and not os.path.islink(os.path.join(folder, name))
         ]
 
     @staticmethod
@@ -405,7 +419,8 @@ class ReportPackageExporter(object):
         ]
         raw_files = [path for path in all_raw_files if path not in frame_debugger_raws]
         frame_debugger_jsons = self._files(unity_dir, ".frame-debugger.json")
-        snapshots = self._files(unity_dir, ".snapshot")
+        snapshots = self._files(unity_dir, ".snap") + self._files(unity_dir, ".snapshot")
+        snapshots = sorted(set(snapshots))
         has_unity = bool(
             raw_files or snapshots or frame_debugger_raws or frame_debugger_jsons
         )
@@ -421,6 +436,26 @@ class ReportPackageExporter(object):
                 )
                 if json_path:
                     json_files.append(json_path)
+        for snap_path in snapshots:
+            pss_path = snap_path + '.pss.json'
+            if os.path.isfile(pss_path) and not os.path.islink(pss_path):
+                json_files.append(pss_path)
+            if snap_path.lower().endswith('.snapshot'):
+                # Only v16 streams support conversion; preserve other historical files as-is.
+                with open(snap_path, 'rb') as fp:
+                    if fp.read(8) != bytes.fromhex('01 ed bc fa 10 00 00 00'):
+                        continue
+            try:
+                json_path = write_snapshot_json(snap_path)
+                if json_path:
+                    json_files.append(json_path)
+            except Exception as e:
+                logger.warning("parse memory snapshot failed: %s", e)
+                warnings.append(
+                    "{}: snapshot parse failed: {}".format(
+                        os.path.basename(snap_path), e
+                    )
+                )
 
         members = [xls_path]
         result_json = os.path.join(scene_dir, "result.json")

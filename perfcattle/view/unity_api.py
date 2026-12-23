@@ -6,7 +6,7 @@ import os
 import re
 import zipfile
 
-from flask import Blueprint, request, send_file
+from flask import Blueprint, request, send_file, render_template, Response
 from logzero import logger
 
 from perfcattle.core.platform import Platform
@@ -19,6 +19,8 @@ from perfcattle.unity.profiles import (
     supported_areas,
     supported_versions,
 )
+from perfcattle.unity.snapshot_parser import SnapshotParseError, parse_snapshot
+from perfcattle.report.captures import SUFFIXES, capture_path, capture_folder, capture_data, list_captures
 
 unity_api = Blueprint("unity_api", __name__)
 d = Devices()
@@ -246,10 +248,30 @@ def unityOptions():
 def unitySnapshot():
     """ask the Unity player for a MemoryProfiler snapshot and store it"""
     try:
-        result = unity_capture.snapshot()
+        flags = _arg("flags", "").strip()
+        kwargs = {}
+        if flags:
+            kwargs["flags"] = flags
+        result = unity_capture.snapshot(**kwargs)
     except Exception as e:
         logger.exception(e)
         result = {"status": 0, "msg": str(e)}
+    return result
+
+
+@unity_api.route("/apm/unity/snapshot/summary", methods=["post", "get"])
+def unitySnapshotSummary():
+    """Parse a new-format .snap in a report scene without Unity."""
+    path = capture_path(f.report_dir, _arg('scene'), _arg('file'))
+    if not path or not path.name.lower().endswith(SUFFIXES['memory']):
+        return {'status': 0, 'msg': 'file not found'}, 404
+    try:
+        top_n = int(_arg("top_n", "50") or 50)
+        result = parse_snapshot(path, top_n=top_n)
+    except Exception as e:
+        logger.exception(e)
+        return {"status": 0, "msg": str(e)}
+    result["status"] = 1
     return result
 
 
@@ -347,27 +369,53 @@ def unityFrame():
 @unity_api.route("/apm/unity/files", methods=["post", "get"])
 def unityFiles():
     """list raw files captured for a scene"""
-    scene = _arg("scene")
-    folder = os.path.join(f.report_dir, scene, "unity")
+    scene = _arg('scene')
+    folder = capture_folder(f.report_dir, scene)
     files = []
-    if scene and os.path.isdir(folder):
-        for name in sorted(os.listdir(folder)):
-            path = os.path.join(folder, name)
-            if os.path.isfile(path):
-                files.append({"name": name, "size": os.path.getsize(path)})
-    return {"status": 1, "files": files}
+    if folder:
+        for path in sorted(folder.iterdir()):
+            if capture_path(f.report_dir, scene, path.name):
+                files.append({'name': path.name, 'size': path.stat().st_size})
+    return {'status': 1, 'files': files}
 
 
-@unity_api.route("/apm/unity/download", methods=["post", "get"])
+@unity_api.route('/apm/unity/download', methods=['post', 'get'])
 def unityDownload():
-    """download one captured Unity file"""
-    scene = _arg("scene")
-    name = os.path.basename(_arg("file") or "")
-    folder = os.path.abspath(os.path.join(f.report_dir, scene or "", "unity"))
-    path = os.path.abspath(os.path.join(folder, name))
-    if not name or not path.startswith(folder + os.sep) or not os.path.isfile(path):
-        return {"status": 0, "msg": "file not found"}, 404
-    return send_file(path, as_attachment=True, download_name=name)
+    path = capture_path(f.report_dir, _arg('scene'), _arg('file'))
+    if not path:
+        return {'status': 0, 'msg': 'file not found'}, 404
+    return send_file(str(path), as_attachment=True, download_name=path.name)
+
+
+@unity_api.get('/apm/unity/captures')
+def unityCaptures():
+    kind = _arg('kind')
+    if kind not in SUFFIXES:
+        return {'status': 0, 'msg': 'Invalid capture kind'}, 400
+    return {'status': 1, 'items': list_captures(f.report_dir, kind)}
+
+
+@unity_api.get('/apm/unity/captures/<action>')
+def unityCaptureDetail(action):
+    scene = _arg('scene')
+    path = capture_path(f.report_dir, scene, _arg('file'))
+    if (action not in ('view', 'data', 'export') or not path or
+            not path.name.lower().endswith(SUFFIXES['memory'] + SUFFIXES['frame'])):
+        return {'status': 0, 'msg': 'file not found'}, 404
+    try:
+        kind, data = capture_data(path)
+    except (ValueError, OSError, IndexError, OverflowError, SnapshotParseError) as exc:
+        logger.warning('Cannot open capture %s: %s', path.name, exc)
+        return {'status': 0, 'msg': '无法解析采集文件，请检查版本或文件完整性 / Invalid capture'}, 422
+    if action == 'data':
+        return data
+    offline = action == 'export'
+    html = render_template('capture_detail.html', payload=data, name=path.name,
+                           scene=scene, kind=kind, offline=offline, lan=_arg('lan', 'cn'))
+    if offline:
+        return send_file(io.BytesIO(html.encode('utf-8')), mimetype='text/html',
+                         as_attachment=True, download_name=path.name + '.html')
+    return Response(html, mimetype='text/html')
 
 
 @unity_api.route("/apm/unity/helper", methods=["post", "get"])

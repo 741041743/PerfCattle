@@ -7,6 +7,7 @@ import zipfile
 from perfcattle.report import package_export as package_export_module
 from perfcattle.report.package_export import ReportPackageExporter
 from perfcattle.unity.export import build_profiler_json
+from tests.snapshot_fixture import build_snapshot
 from tests.test_unity_hotspots import _stream
 
 
@@ -77,6 +78,7 @@ def test_export_package_includes_unity_files(tmp_path):
     with open(raw_source, "rb") as src, open(unity_dir / "profiler.raw", "wb") as dst:
         dst.write(src.read())
     (unity_dir / "memory_20261023_120000.snapshot").write_bytes(b"\x01\xed\xbc\xfa")
+    build_snapshot(str(unity_dir / "memory_20261023_120001.snap"))
     (unity_dir / "frame_debugger_20261023_120001.frame-debugger.raw").write_bytes(
         b"\x07\x00\x00\x00events"
     )
@@ -107,6 +109,8 @@ def test_export_package_includes_unity_files(tmp_path):
         assert root + "unity/profiler.raw" in names
         assert root + "unity/profiler.json" in names
         assert root + "unity/memory_20261023_120000.snapshot" in names
+        assert root + "unity/memory_20261023_120001.snap" in names
+        assert root + "unity/memory_20261023_120001.snap.json" in names
         assert root + "unity/frame_debugger_20261023_120001.frame-debugger.raw" in names
         assert (
             root + "unity/frame_debugger_20261023_120001.frame-debugger.json" in names
@@ -130,6 +134,8 @@ def test_export_package_includes_unity_files(tmp_path):
             "unity/profiler.raw",
             "unity/profiler.json",
             "unity/memory_20261023_120000.snapshot",
+            "unity/memory_20261023_120001.snap",
+            "unity/memory_20261023_120001.snap.json",
             "unity/frame_debugger_20261023_120001.frame-debugger.raw",
             "unity/frame_debugger_20261023_120001.frame-debugger.json",
             "unity/meta.json",
@@ -137,6 +143,13 @@ def test_export_package_includes_unity_files(tmp_path):
             assert name in readme
         assert "Unity Profiler 原始流" in readme
         assert "Memory Profiler 快照" in readme
+        assert "Memory Profiler 快照（新格式）" in readme
+        assert "Memory Profiler 快照 JSON" in readme
+        payload = json.loads(
+            bundle.read(root + "unity/memory_20261023_120001.snap.json").decode("utf-8")
+        )
+        assert payload["format"] == "perfcattle-unity-memory-snapshot"
+        assert payload["native_allocations"]["count"] == 4
         assert "Unity 采集元信息" in readme
 
     # The generated JSON is also available next to the raw capture.
