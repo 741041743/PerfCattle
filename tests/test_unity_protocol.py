@@ -489,7 +489,7 @@ def test_frame_debugger_capture_collects_list_and_all_event_details(tmp_path):
     assert (tmp_path / "frame-debugger.raw").exists()
 
 
-def test_frame_debugger_capture_retries_when_another_frame_replaces_target(tmp_path):
+def test_frame_debugger_capture_follows_replaced_frame(tmp_path):
     session = _frame_debugger_session()
     sent = []
 
@@ -501,33 +501,72 @@ def test_frame_debugger_capture_retries_when_another_frame_replaces_target(tmp_p
                 _event_list_message(0x111, 1, 1, [("Target", 14)])
             )
         elif command == 2:
-            if sent.count(packet) == 1:
-                session._on_frame_debugger_frame(
-                    _event_list_message(0x222, 1, 1, [("Other", 15)])
-                )
-                session._on_frame_debugger_frame(_detail_message(index=0))
-                session._on_frame_debugger_frame(
-                    _event_list_message(0x111, 1, 1, [("Target", 14)])
-                )
-            else:
-                session._on_frame_debugger_frame(
-                    _detail_message(index=0, real_shader_name="TargetShader")
-                )
+            session._on_frame_debugger_frame(
+                _event_list_message(0x222, 1, 1, [("Other", 15)])
+            )
+            session._on_frame_debugger_frame(_detail_message(index=0))
+            session._on_frame_debugger_frame(
+                _event_list_message(0x111, 1, 1, [("Target", 14)])
+            )
 
     session._send = send
     result = session.capture_frame_debugger(
-        str(tmp_path / "retry.raw"), timeout=0.5
+        str(tmp_path / "replaced.raw"), timeout=0.5
     )
 
-    assert result["frame_hash"] == 0x111
-    assert result["events"][0]["name"] == "Target"
-    assert result["events"][0]["detail"]["real_shader_name"] == "TargetShader"
+    # The detail that actually arrived belongs to the live frame 0x222.
+    assert result["frame_hash"] == 0x222
+    assert result["events"][0]["name"] == "Other"
+    assert result["events"][0]["detail"]["frame_event_index"] == 0
+    assert result["details_complete"] is True
     assert [packet[24:] for packet in sent] == [
         bytes.fromhex("1500000000000000"),
         bytes.fromhex("150000000200000001000000"),
-        bytes.fromhex("150000000200000001000000"),
         bytes.fromhex("1500000001000000"),
     ]
+
+
+def test_frame_debugger_capture_waits_for_frame_to_stabilize(tmp_path):
+    import threading
+    import time
+
+    session = _frame_debugger_session()
+    sent = []
+
+    def send(packet):
+        sent.append(packet)
+        command = struct.unpack_from("<I", packet, 28)[0]
+        if command == 0:
+            session._on_frame_debugger_frame(
+                _event_list_message(0x111, 1, 1, [("Target", 14)])
+            )
+
+        elif command == 2:
+
+            def slide_then_stop():
+                for frame_hash in (0x201, 0x202, 0x203):
+                    time.sleep(0.05)
+                    session._on_frame_debugger_frame(
+                        _event_list_message(frame_hash, 1, 1, [("Moving", 14)])
+                    )
+                time.sleep(0.05)
+                session._on_frame_debugger_frame(
+                    _event_list_message(0x203, 1, 1, [("Moving", 14)])
+                )
+                session._on_frame_debugger_frame(
+                    _detail_message(index=0, real_shader_name="StableShader")
+                )
+
+            threading.Thread(target=slide_then_stop, daemon=True).start()
+
+    session._send = send
+    result = session.capture_frame_debugger(
+        str(tmp_path / "stabilized.raw"), timeout=1.0
+    )
+
+    assert result["frame_hash"] == 0x203
+    assert result["details_complete"] is True
+    assert result["events"][0]["detail"]["real_shader_name"] == "StableShader"
 
 
 def test_frame_debugger_capture_dedupes_repeated_event_lists_in_raw(tmp_path):

@@ -413,7 +413,7 @@
                 const data = await request('status');
                 showConnection(data);
                 if (!data.available) return;
-                el('status').textContent = uiText('正在抓取，请保持连接…', 'Capturing, keep Unity connected…');
+                el('status').textContent = uiText('正在抓取，请保持连接并停止滑动…', 'Capturing, keep Unity connected and the screen still…');
                 const result = await request(memory ? 'snapshot' : 'frame-debugger/capture', 'POST');
                 el('status').textContent = uiText('抓取完成 ', 'Captured ') + (result.name || '') +
                     (result.warning ? ' · ' + result.warning : '');

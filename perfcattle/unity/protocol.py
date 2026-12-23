@@ -1231,17 +1231,16 @@ class UnityProtocolSession(object):
         cursor = 0
         pending_details = {}
         event_list = None
-        target_hash = None
-        latest_hash = None
-        latest_event_list = None
+        details_hash = None
         stop_reason = None
 
-        # Unity Player only sends the selected event's detail when two
-        # consecutive frames have the same event-list hash. A changing frame
-        # (moving camera / animated scene) therefore never produces a detail;
-        # abort early instead of waiting for every event to time out.
+        # Unity only sends the selected event's detail when two consecutive
+        # frames have the same event-list hash. Keep listening for a short
+        # stable window (for example, while the user lifts their finger after
+        # scrolling) so details can still be captured; degrade to the event
+        # list only after the frame has kept changing for that whole window.
         unstable_hash_changes = 4
-        unstable_min_seconds = 0.3
+        stability_wait = min(max(timeout, 0.0), 3.0)
 
         def next_frame(deadline):
             nonlocal cursor
@@ -1255,16 +1254,6 @@ class UnityProtocolSession(object):
                 cursor += 1
                 return frame
 
-        def remember_detail(raw, expected_index=None):
-            detail = parse_frame_debugger_event_detail(raw)
-            if latest_hash != target_hash:
-                return False
-            index = detail["frame_event_index"]
-            if not 0 <= index < event_list["event_count"]:
-                return False
-            pending_details.setdefault(index, detail)
-            return index == expected_index
-
         try:
             self._send_frame_debugger_command(0)
             deadline = time.monotonic() + timeout
@@ -1277,83 +1266,75 @@ class UnityProtocolSession(object):
                 message = parse_frame_debugger_message(raw)
                 if message["kind"] == "event_list":
                     event_list = parse_frame_debugger_event_list(raw)
-                    target_hash = event_list["frame_hash"]
-                    latest_hash = target_hash
-                    latest_event_list = event_list
+                    details_hash = event_list["frame_hash"]
                 # Details before the first list have no frame identity and are
                 # discarded; the player will resend one after a limit change.
 
-            for event in event_list["events"]:
-                index = event["index"]
-                if index in pending_details:
-                    continue
+            index = 0
+            while True:
+                events = event_list["events"]
+                while index < len(events) and index in pending_details:
+                    index += 1
+                if index >= len(events):
+                    break
+                self._send_frame_debugger_command(2, index + 1)
                 request_deadline = time.monotonic() + timeout
                 request_started = time.monotonic()
                 hash_changes = 0
-                while index not in pending_details:
+                got_detail = False
+                resend = False
+                while not got_detail:
                     if time.monotonic() >= request_deadline:
                         stop_reason = "unstable" if hash_changes else "timeout"
                         break
-                    if latest_hash != target_hash:
-                        # If the original frame never comes back, do not burn
-                        # the whole per-event timeout waiting for it.
-                        drain_deadline = min(
-                            request_deadline, time.monotonic() + 1.0
-                        )
-                        raw = next_frame(drain_deadline)
-                        if raw is None:
-                            if drain_deadline < request_deadline:
-                                stop_reason = "unstable"
-                            else:
-                                stop_reason = "unstable" if hash_changes else "timeout"
-                            break
-                        message = parse_frame_debugger_message(raw)
-                        if message["kind"] == "event_list":
-                            info = parse_frame_debugger_event_list(raw)
-                            latest_event_list = info
-                            if info["frame_hash"] != target_hash:
-                                hash_changes += 1
-                            latest_hash = info["frame_hash"]
-                        elif message["kind"] == "event_detail":
-                            remember_detail(raw)
-                        if (
-                            latest_hash != target_hash
-                            and hash_changes >= unstable_hash_changes
-                            and time.monotonic() - request_started
-                            >= unstable_min_seconds
-                        ):
-                            stop_reason = "unstable"
-                            break
-                        continue
-
-                    self._send_frame_debugger_command(2, index + 1)
-                    while index not in pending_details and latest_hash == target_hash:
-                        raw = next_frame(request_deadline)
-                        if raw is None:
-                            stop_reason = "unstable" if hash_changes else "timeout"
-                            break
-                        message = parse_frame_debugger_message(raw)
-                        if message["kind"] == "event_list":
-                            info = parse_frame_debugger_event_list(raw)
-                            latest_event_list = info
-                            if info["frame_hash"] != target_hash:
-                                hash_changes += 1
-                            latest_hash = info["frame_hash"]
-                        elif message["kind"] == "event_detail":
-                            if remember_detail(raw, expected_index=index):
-                                hash_changes = 0
-                    if stop_reason:
+                    raw = next_frame(request_deadline)
+                    if raw is None:
+                        stop_reason = "unstable" if hash_changes else "timeout"
                         break
-                    if index not in pending_details and latest_hash != target_hash:
-                        if (
-                            hash_changes >= unstable_hash_changes
-                            and time.monotonic() - request_started
-                            >= unstable_min_seconds
-                        ):
-                            stop_reason = "unstable"
+                    message = parse_frame_debugger_message(raw)
+                    if message["kind"] == "event_list":
+                        info = parse_frame_debugger_event_list(raw)
+                        if info["frame_hash"] != event_list["frame_hash"]:
+                            hash_changes += 1
+                        event_list = info
+                        if index >= info["event_count"]:
+                            index = 0
+                            resend = True
                             break
+                    else:
+                        detail = parse_frame_debugger_event_detail(raw)
+                        current_hash = event_list["frame_hash"]
+                        detail_index = detail["frame_event_index"]
+                        if current_hash != details_hash:
+                            # The frame changed and is now stable; partial
+                            # details collected for the old frame are stale.
+                            pending_details = {}
+                            details_hash = current_hash
+                            index = 0
+                        if 0 <= detail_index < event_list["event_count"]:
+                            pending_details.setdefault(detail_index, detail)
+                            if detail_index == index:
+                                got_detail = True
+                                hash_changes = 0
+                            else:
+                                resend = True
+                                break
+                        else:
+                            resend = True
+                            break
+                    if (
+                        hash_changes >= unstable_hash_changes
+                        and time.monotonic() - request_started >= stability_wait
+                    ):
+                        stop_reason = "unstable"
+                        break
                 if stop_reason:
                     break
+                if got_detail:
+                    index += 1
+                    continue
+                if resend:
+                    continue
         finally:
             try:
                 self._send_frame_debugger_command(1)
@@ -1388,10 +1369,9 @@ class UnityProtocolSession(object):
                 written += 1
 
         chosen_list = event_list
-        if not pending_details and latest_event_list is not None:
-            # No details could be captured for the original frame; report the
-            # most recent event list instead of a stale one.
-            chosen_list = latest_event_list
+        if pending_details and details_hash != chosen_list["frame_hash"]:
+            # The frame changed after the last detail arrived; those details
+            # no longer describe the latest event list.
             pending_details = {}
 
         detail_count = sum(
@@ -1407,7 +1387,8 @@ class UnityProtocolSession(object):
                     "FrameDebugger details incomplete ({}/{}): Unity Player only sends "
                     "event details when the rendered frame's event list is unchanged "
                     "between consecutive frames. The frame kept changing (moving camera "
-                    "or animated scene), so pause the scene and capture again."
+                    "or animated scene), so keep the camera/scene still (stop sliding) "
+                    "and capture again."
                 ).format(detail_count, chosen_list["event_count"])
             else:
                 warning = (

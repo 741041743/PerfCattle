@@ -4485,8 +4485,8 @@ PerfCattle - Application Performance Monitoring
             timeout: Math.max(600000, frames * 180000),
             beforeSend: function(){
                 var message = frames > 1
-                    ? uiText('正在捕获 ' + frames + ' 帧渲染信息...（每帧事件较多时可能需要 1-3 分钟）', 'Capturing ' + frames + ' frames of rendering data... (each frame can take 1-3 minutes)')
-                    : uiText('正在捕获当前帧渲染信息...（事件较多时需要 1-3 分钟）', 'Capturing current frame rendering data... (can take 1-3 minutes)');
+                    ? uiText('正在捕获 ' + frames + ' 帧渲染信息...（请保持画面静止/停止滑动；每帧事件较多时可能需要 1-3 分钟）', 'Capturing ' + frames + ' frames of rendering data... (keep the screen still / stop sliding; each frame can take 1-3 minutes)')
+                    : uiText('正在捕获当前帧渲染信息...（请保持画面静止/停止滑动；事件较多时需要 1-3 分钟）', 'Capturing current frame rendering data... (keep the screen still / stop sliding; can take 1-3 minutes)');
                 SwalLoading('FrameDebugger', message);
             },
             success: function(data){
