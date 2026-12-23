@@ -1,6 +1,8 @@
 """FrameDebugger capture artifacts: raw payloads and AI-readable JSON."""
 import json
 
+import pytest
+
 
 def test_protocol_backend_frame_debugger_writes_raw_and_json(tmp_path):
     from perfcattle.unity.backends import ProtocolBackend
@@ -226,3 +228,150 @@ def test_manager_frame_debugger_rejects_invalid_frame_count():
     for frames in (0, -1, 11, "x"):
         result = capture.frame_debugger_capture(frames=frames)
         assert result["status"] == 0
+
+
+def test_manager_frame_debugger_pauses_steps_and_resumes():
+    from perfcattle.unity.manager import UnityCapture
+
+    class PauseBackend(object):
+        mode = "protocol"
+
+        def __init__(self):
+            self.files = []
+            self.calls = []
+
+        def status(self):
+            return {}
+
+        def pause(self, timeout=8):
+            self.calls.append("pause")
+            return True
+
+        def resume(self, timeout=8):
+            self.calls.append("resume")
+            return True
+
+        def step(self, frames=1, timeout=8):
+            self.calls.append(("step", frames))
+            return True
+
+        def frame_debugger(self, name, timeout=10):
+            self.calls.append("capture")
+            return {
+                "file": name + ".raw",
+                "name": name + ".raw",
+                "size": 10,
+                "json_file": name + ".json",
+                "json_name": name + ".json",
+                "json_size": 20,
+                "messages": 1,
+                "event_count": 2,
+            }
+
+    capture = UnityCapture()
+    backend = PauseBackend()
+    capture._adopt(backend, {"unity_version": "2022.3"})
+
+    result = capture.frame_debugger_capture(timeout=2.0, frames=3)
+
+    assert result["status"] == 1
+    assert result["paused"] is True
+    assert backend.calls == [
+        "pause",
+        "capture",
+        ("step", 1),
+        "capture",
+        ("step", 1),
+        "capture",
+        "resume",
+    ]
+
+
+def test_manager_frame_debugger_resumes_after_capture_error():
+    from perfcattle.unity.manager import UnityCapture
+
+    class FailBackend(object):
+        mode = "protocol"
+
+        def __init__(self):
+            self.files = []
+            self.calls = []
+            self.count = 0
+
+        def status(self):
+            return {}
+
+        def pause(self, timeout=8):
+            self.calls.append("pause")
+            return True
+
+        def resume(self, timeout=8):
+            self.calls.append("resume")
+            return True
+
+        def step(self, frames=1, timeout=8):
+            self.calls.append("step")
+
+        def frame_debugger(self, name, timeout=10):
+            self.count += 1
+            if self.count > 1:
+                raise RuntimeError("boom")
+            return {
+                "file": name + ".raw",
+                "name": name + ".raw",
+                "size": 10,
+                "messages": 1,
+                "event_count": 1,
+            }
+
+    capture = UnityCapture()
+    backend = FailBackend()
+    capture._adopt(backend, {"unity_version": "2022.3"})
+
+    result = capture.frame_debugger_capture(frames=2)
+
+    assert result["status"] == 0
+    assert result["frames"] == 1
+    assert backend.calls == ["pause", "step", "resume"]
+
+
+def test_protocol_backend_pause_uses_helper_channel():
+    from perfcattle.unity.backends import ProtocolBackend
+
+    backend = ProtocolBackend("device", "com.example.game", "1", "/unused")
+    commands = []
+
+    def fake_command(command, timeout=8):
+        commands.append(command)
+        return "ok " + command.split()[0]
+
+    backend._helper_command = fake_command
+
+    assert backend.pause() is True
+    assert backend.step(2) is True
+    assert backend.resume() is True
+    assert commands == ["pause", "step 2", "resume"]
+
+    backend._helper_command = lambda command, timeout=8: "err unknown_command"
+    with pytest.raises(RuntimeError, match="unknown_command"):
+        backend.pause()
+
+
+def test_helper_backend_pause_commands():
+    from perfcattle.unity.backends import HelperBackend
+
+    backend = HelperBackend(
+        "device", "com.example.game", "1",
+        "/sdcard/Android/data/com.example.game/files/perfcattle",
+        "/tmp",
+    )
+    commands = []
+    backend._ensure_channel = lambda: None
+    backend._command = lambda command, timeout=8: (
+        commands.append(command) or "ok " + command.split()[0]
+    )
+
+    assert backend.pause() is True
+    assert backend.step(3) is True
+    assert backend.resume() is True
+    assert commands == ["pause", "step 3", "resume"]

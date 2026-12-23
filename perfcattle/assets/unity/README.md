@@ -67,6 +67,24 @@ profiler 数据:  kProfilerDataMessage 的 payload 顺序拼接
 脚本模式下抓到的文件在 `persistentDataPath/perfcattle/`，PerfCattle 通过 `adb pull` 归档；
 协议模式下 PerfCattle 直接写本地文件，不需要设备侧目录。
 
+### 暂停 / 单步抓帧
+
+Helper 额外提供三个本机命令（Unity 2019.3+，通过 PlayerLoop 过滤游戏逻辑更新、保留渲染）：
+
+```text
+pause        -> ok paused     暂停游戏逻辑 / 动画，保留渲染
+resume       -> ok resumed    恢复原始 PlayerLoop
+step [count] -> ok step       暂停时推进 count 帧渲染，然后再次暂停
+```
+
+工程里放入 Helper 后，PerfCattle 的 FrameDebugger 抓取会自动调用：
+
+```text
+pause → 抓第 1 帧 → step 1 → 抓第 2 帧 → ... → resume
+```
+
+这样即使画面正在滑动，也是逐帧推进渲染后再抓取详情；未安装 Helper 时仍走纯协议模式，滑动期间只能返回事件列表 + warning。
+
 ### 新格式 Memory Profiler 快照
 
 要让 Memory Profiler 的 **Native Allocations / Memory Labels** 生效，可选择免脚本协议模式或 Helper：

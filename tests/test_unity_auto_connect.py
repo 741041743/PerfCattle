@@ -121,6 +121,116 @@ def test_failed_start_removes_staging_dir(tmp_path, monkeypatch):
     assert os.listdir(tmp_path / "report") == []
 
 
+def test_start_prefers_protocol_then_falls_back_to_helper(tmp_path, monkeypatch):
+    created = []
+
+    class FakeProtocol(object):
+        mode = "protocol"
+
+        def __init__(self, *args, **kwargs):
+            created.append("protocol")
+            self.files = []
+
+        def start(self, **kwargs):
+            return {
+                "unity_version": "2022.3",
+                "product_name": "Game",
+                "port": 55000,
+                "deep_profiling": False,
+                "areas": None,
+            }
+
+        def status(self):
+            return {}
+
+        def close(self):
+            pass
+
+    class FakeHelper(object):
+        mode = "helper"
+
+        def __init__(self, *args, **kwargs):
+            created.append("helper")
+            self.files = []
+
+        def start(self, **kwargs):
+            return {
+                "unity_version": "2022.3",
+                "product_name": "Game",
+                "port": 39777,
+                "deep_profiling": False,
+                "areas": None,
+                "ignored_options": [],
+            }
+
+        def status(self):
+            return {}
+
+        def close(self):
+            pass
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(manager_module, "ProtocolBackend", FakeProtocol)
+    monkeypatch.setattr(manager_module, "HelperBackend", FakeHelper)
+    monkeypatch.setattr(UnityCapture, "_target_running", lambda *a, **k: True)
+
+    capture = UnityCapture()
+    result = capture.start("device", "com.example.game")
+
+    assert result["mode"] == "protocol"
+    assert created == ["protocol"]
+
+
+def test_start_uses_helper_when_protocol_fails(tmp_path, monkeypatch):
+    created = []
+
+    class FailingProtocol(object):
+        mode = "protocol"
+
+        def __init__(self, *args, **kwargs):
+            created.append("protocol")
+
+        def start(self, **kwargs):
+            raise RuntimeError("protocol unsupported")
+
+        def close(self):
+            pass
+
+    class FakeHelper(object):
+        mode = "helper"
+
+        def __init__(self, *args, **kwargs):
+            created.append("helper")
+            self.files = []
+
+        def start(self, **kwargs):
+            return {
+                "unity_version": "2022.3",
+                "product_name": "Game",
+                "port": 39777,
+                "deep_profiling": False,
+                "areas": None,
+                "ignored_options": [],
+            }
+
+        def status(self):
+            return {}
+
+        def close(self):
+            pass
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(manager_module, "ProtocolBackend", FailingProtocol)
+    monkeypatch.setattr(manager_module, "HelperBackend", FakeHelper)
+    monkeypatch.setattr(UnityCapture, "_target_running", lambda *a, **k: True)
+
+    capture = UnityCapture()
+    result = capture.start("device", "com.example.game")
+
+    assert result["mode"] == "helper"
+    assert created == ["protocol", "helper"]
+
+
 def test_discard_stop_removes_unarchived_capture(tmp_path):
     staging = tmp_path / "report" / "unity_test"
     staging.mkdir(parents=True)

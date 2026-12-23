@@ -95,7 +95,7 @@ Unity 版本或新的 Profiler 功能。
 
    **测试报告** 分为性能录制、内存数据和渲染抓帧三个分页。每个快照或帧单独列出，无需先生成性能录制报告。可从实时页保持连接，在新标签打开报告进行抓取；详情支持导出独立 HTML、JSON 及原件。系统饼图优先使用采集前的 Android App Summary PSS，缺失时使用快照的驻留区域，不与 Unity 标签统计相加。帧报告按绘制事件的 Draws 汇总，清屏不算绘制；Pass 切换不是 SetPass，事件数也不是 GPU 耗时。
 
-   **FrameDebugger 抓取耗时与帧稳定性**：Unity Player 的 FrameDebugger 只在连续两帧的事件哈希一致时，才发送当前选中事件的详情；每条详情还携带整屏 RGBA 预览（2340×1080 约 10 MB/事件），因此完整抓取 200+ 事件通常需要 1–3 分钟。Unity Editor 原版窗口只拉取事件列表和当前选中事件的详情，所以看起来很快。镜头或场景持续变化时，Player 不会发送任何事件详情：PerfCattle 会等待最多约 3 秒让画面稳定（例如点击抓取后松开手指/停止滑动），稳定后自动继续抓取完整详情；超过等待时间仍持续变化时，返回最新事件列表并附带 `warning` / `details_complete=false`（不报错）。需要完整详情时请保持画面静止再抓取。
+   **FrameDebugger 抓取耗时与帧稳定性**：Unity Player 的 FrameDebugger 只在连续两帧的事件哈希一致时，才发送当前选中事件的详情；每条详情还携带整屏 RGBA 预览（2340×1080 约 10 MB/事件），因此完整抓取 200+ 事件通常需要 1–3 分钟。Unity Editor 原版窗口只拉取事件列表和当前选中事件的详情，所以看起来很快。抓取多帧时如果工程已放入 PerfCattle Helper，PerfCattle 会先 `pause` 游戏、每两帧之间 `step 1` 推进一帧、结束后 `resume`，所以滑动过程中的连续帧也能稳定拿到完整详情。未安装 Helper 时，Player 在镜头或场景持续变化期间不会发送任何详情：PerfCattle 会等待最多约 3 秒让画面稳定，超过等待时间仍持续变化时，返回最新事件列表并附带 `warning` / `details_complete=false`（不报错）。
 
 7. 停止监控并生成报告。分析页可以单独下载：
 
@@ -386,7 +386,17 @@ PROFILES = {
 | `protocol` | Development Build，Player 监听 55000+ | 不想改游戏；已适配的 Unity 版本 | 支持 |
 | `helper` | 工程内放入 `perfcattle/assets/unity/PerfCattleCapture.cs` | 其他 Unity 版本；最稳定的落盘方式 | 不支持 |
 
-管理器按 **helper → protocol** 顺序尝试，二者都不可用时只提示，不中断 APM 采集。
+管理器按 **protocol → helper** 顺序尝试：2022.3 等已适配版本优先走协议（完整支持 FrameDebugger / Deep / Modules）；协议不可用时回退到 Helper。安装 Helper 后，协议模式也会通过 Helper 控制通道调用 `pause` / `resume` / `step`，用于静止帧抓取和滑动过程逐帧抓取；二者都不可用时只提示，不中断 APM 采集。
+
+Helper 额外命令（`PerfCattleCapture.cs`）：
+
+```text
+pause        -> ok paused     暂停游戏逻辑/动画更新，保留渲染循环
+resume       -> ok resumed    恢复原始 PlayerLoop
+step [count] -> ok step       暂停状态下推进 count 帧渲染后再次暂停
+```
+
+抓 FrameDebugger 时：点击抓取会先 `pause`，抓完自动 `resume`；抓取多帧时每两帧之间 `step 1`，从而得到滑动过程中的连续渲染帧，并避免播放器只在相邻两帧事件哈希一致时才发送详情的限制。
 
 Helper 模式没有 PlayerConnection 通道，因此无法发送 `set_deep_profiler` /
 `set_enabled_categories`；接口会在 `ignored_options` 中列出被忽略的选项。
@@ -429,7 +439,7 @@ manager → backends → protocol → profiles
 | `protocol.py` | `set_areas()` | Area → Category 后发送 |
 | `protocol.py` | `start_profiler()` | 开流、启动 reader、第一帧后重发 Category |
 | `backends.py` | `ProtocolBackend.set_options()` | 采集中热更新 |
-| `manager.py` | `UnityCapture.start()` | 统一入口，helper → protocol |
+| `manager.py` | `UnityCapture.start()` | 统一入口，protocol → helper |
 | `manager.py` | `UnityCapture.apply_options()` | 采集中修改选项 |
 | `view/unity_api.py` | `/apm/unity/start` / `options` | HTTP 参数解析 |
 
@@ -1093,7 +1103,7 @@ meta.json 正确记录 deep_profiling / areas / enabled_categories
 
 | 现象 | 可能原因 | 处理 |
 | --- | --- | --- |
-| `helper unavailable ... protocol: cannot connect` | 非 Development Build / 端口未开 / 游戏未启动 | 使用 Development Build，启动游戏，检查 55000+ |
+| `helper` 不可用 / `protocol: cannot connect` | 非 Development Build / 端口未开 / 游戏未启动 | 使用 Development Build，启动游戏，检查 55000+；老 Unity 版本可放入 Helper 脚本 |
 | `no PlayerInfo received` / handshake timeout | Player 还在加载，或 PlayerConnection 监听队列被上一次大流量连接占满 | 等待几秒；必要时 `adb shell am force-stop <pkg>` 后重启游戏 |
 | `Unsupported Unity version` | `PROFILES` 没有该 `[Version]` | 按第 11 节新增 profile |
 | Deep 开关无效果 | 构建未开启 Deep Profiling Support | 重新构建 Player |

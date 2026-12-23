@@ -16,11 +16,16 @@
 //                          (ManagedObjects|NativeObjects|NativeAllocations|
 //                           NativeAllocationSites|NativeStackTraces)
 //   stats                -> ok <json>       live Unity counters (frame time, draw calls, ...)
+//   pause                -> ok paused       freeze gameplay/animation updates (rendering stays on)
+//   resume               -> ok resumed      restore the original player loop
+//   step [count]         -> ok <count>      while paused, run <count> rendered frames then pause again
 //   stop                 -> ok              flush and close the log
 //
 // Requirements: a Development Build (the Profiler API is inert otherwise) and,
-// for snapshots, the Memory Profiler package in the project.
+// for snapshots, the Memory Profiler package in the project. pause/resume/step
+// require Unity 2019.3+ and PlayerLoop APIs.
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -31,11 +36,16 @@ using System.Threading;
 using UnityEngine;
 using UnityEngine.Profiling;
 #if UNITY_2019_3_OR_NEWER
+using UnityEngine.LowLevel;
 using Unity.Profiling;
 #endif
 #if UNITY_2022_2_OR_NEWER
 using Unity.Profiling.Memory;
 #endif
+
+// Marker type used to keep PerfCattle's helper tick inside a filtered
+// (paused) PlayerLoop.
+public struct PerfCattlePlayerLoopTick { }
 
 public static class PerfCattleCapture
 {
@@ -54,6 +64,54 @@ public static class PerfCattleCapture
     static Thread acceptThread;
     static string captureDir;
     static volatile bool running;
+
+    // Pause/step state manipulated on the main thread (command handlers
+    // enqueue work and wait for the completion event).
+    static readonly object pauseLock = new object();
+    static bool loopTickInstalled;
+    static bool gamePaused;
+    static int stepFramesRemaining;
+    static bool stepJustStarted;
+    static ManualResetEventSlim stepWaiter;
+    static string stepWaiterResult;
+
+#if UNITY_2019_3_OR_NEWER
+    static PlayerLoopSystem baseLoop;
+    static PlayerLoopSystem pausedLoop;
+    static readonly HashSet<string> PausedBlockedPhases = new HashSet<string>
+    {
+        "UnityEngine.PlayerLoop.Update",
+        "UnityEngine.PlayerLoop.FixedUpdate",
+    };
+    static readonly HashSet<string> PausedBlockedSystems = new HashSet<string>
+    {
+        "ScriptRunDelayedStartupFrame",
+        "ScriptRunBehaviourLateUpdate",
+        "DirectorUpdateAnimationBegin",
+        "LegacyAnimationUpdate",
+        "DirectorUpdateAnimationEnd",
+        "DirectorDeferredEvaluate",
+        "ParticleSystemBeginUpdateAll",
+        "ConstraintManagerUpdate",
+        "AIUpdatePostScript",
+        "UIElementsUpdatePanels",
+        "PhysicsLateUpdate",
+        "Physics2DLateUpdate",
+        "DirectorLateUpdate",
+        "ScriptRunDelayedDynamicFrameRate",
+        "VFXUpdate",
+        "ParticleSystemEndUpdateAll",
+        "DirectorRenderImage",
+        "TriggerEndOfFrameCallbacks",
+        "UpdateVideo",
+        "UpdateVideoTextures",
+    };
+#endif
+
+    internal static bool PlayerLoopTickInstalled
+    {
+        get { return loopTickInstalled; }
+    }
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
     static void Bootstrap()
@@ -178,6 +236,15 @@ public static class PerfCattleCapture
                         case "stats":
                             writer.WriteLine("ok " + PerfCattleGameStats.Snapshot);
                             break;
+                        case "pause":
+                            writer.WriteLine(ExecuteMainThread(PauseInternal, 3000));
+                            break;
+                        case "resume":
+                            writer.WriteLine(ExecuteMainThread(ResumeInternal, 3000));
+                            break;
+                        case "step":
+                            writer.WriteLine(StepCommand(Argument(parts, "1")));
+                            break;
                         case "stop":
                             // keep listening: another PerfCattle session can start later
                             DisableProfilerOnMainThread();
@@ -194,6 +261,247 @@ public static class PerfCattleCapture
                 }
             }
         }
+    }
+
+    static string ExecuteMainThread(Func<string> action, int timeoutMs)
+    {
+        string result = null;
+        var done = new ManualResetEventSlim(false);
+        PerfCattleCaptureRunner.Enqueue(() =>
+        {
+            try { result = action(); }
+            catch (Exception e) { result = "err " + Token(e.GetType().Name); }
+            finally { done.Set(); }
+        });
+        if (!done.Wait(timeoutMs))
+        {
+            return "err pause_timeout";
+        }
+        return result;
+    }
+
+    static string PauseInternal()
+    {
+#if UNITY_2019_3_OR_NEWER
+        if (!EnsurePlayerLoopInstalled()) return "err pause_unsupported";
+        lock (pauseLock)
+        {
+            gamePaused = true;
+            CancelStepLocked("err step_cancelled");
+            stepFramesRemaining = 0;
+            stepJustStarted = false;
+            PlayerLoop.SetPlayerLoop(pausedLoop);
+        }
+        return "ok paused";
+#else
+        return "err pause_unsupported";
+#endif
+    }
+
+    static string ResumeInternal()
+    {
+#if UNITY_2019_3_OR_NEWER
+        if (!loopTickInstalled)
+        {
+            gamePaused = false;
+            return "ok resumed";
+        }
+        lock (pauseLock)
+        {
+            gamePaused = false;
+            CancelStepLocked("err step_cancelled");
+            PlayerLoop.SetPlayerLoop(baseLoop);
+        }
+        return "ok resumed";
+#else
+        return "ok resumed";
+#endif
+    }
+
+    static void CancelStepLocked(string result)
+    {
+        if (stepWaiter != null)
+        {
+            stepWaiterResult = result;
+            var waiter = stepWaiter;
+            stepWaiter = null;
+            waiter.Set();
+        }
+    }
+
+    static string StepCommand(string raw)
+    {
+        int count;
+        if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out count)
+            || count < 1 || count > 600)
+        {
+            return "err invalid_step";
+        }
+#if UNITY_2019_3_OR_NEWER
+        var done = new ManualResetEventSlim(false);
+        PerfCattleCaptureRunner.Enqueue(() =>
+        {
+            lock (pauseLock)
+            {
+                if (!loopTickInstalled || !gamePaused)
+                {
+                    stepWaiterResult = "err not_paused";
+                    done.Set();
+                    return;
+                }
+                if (stepFramesRemaining > 0 || stepWaiter != null)
+                {
+                    stepWaiterResult = "err step_in_progress";
+                    done.Set();
+                    return;
+                }
+                stepFramesRemaining = count;
+                stepJustStarted = true;
+                stepWaiter = done;
+                PlayerLoop.SetPlayerLoop(baseLoop);
+            }
+        });
+        if (!done.Wait(10000))
+        {
+            PerfCattleCaptureRunner.Enqueue(() =>
+            {
+                lock (pauseLock)
+                {
+                    if (stepWaiter == done)
+                    {
+                        stepWaiter = null;
+                        stepWaiterResult = "err step_timeout";
+                        stepFramesRemaining = 0;
+                        stepJustStarted = false;
+                        PlayerLoop.SetPlayerLoop(pausedLoop);
+                    }
+                }
+            });
+            return "err step_timeout";
+        }
+        lock (pauseLock)
+        {
+            return stepWaiterResult ?? "ok " + count.ToString(CultureInfo.InvariantCulture);
+        }
+#else
+        return "err pause_unsupported";
+#endif
+    }
+
+    // Called from the custom end-of-frame PlayerLoop delegate. It keeps
+    // running while gameplay updates are filtered out, so resume/step commands
+    // and helper snapshots still work during a paused capture.
+    internal static void PlayerLoopTick()
+    {
+        PerfCattleCaptureRunner.Tick();
+        TickStepState();
+    }
+
+    static void TickStepState()
+    {
+#if UNITY_2019_3_OR_NEWER
+        ManualResetEventSlim waiter = null;
+        lock (pauseLock)
+        {
+            if (stepFramesRemaining <= 0) return;
+            if (stepJustStarted)
+            {
+                stepJustStarted = false;
+                return;
+            }
+            stepFramesRemaining--;
+            if (stepFramesRemaining > 0) return;
+            if (gamePaused)
+            {
+                PlayerLoop.SetPlayerLoop(pausedLoop);
+            }
+            stepWaiterResult = "ok step";
+            waiter = stepWaiter;
+            stepWaiter = null;
+        }
+        if (waiter != null) waiter.Set();
+#endif
+    }
+
+#if UNITY_2019_3_OR_NEWER
+    static bool EnsurePlayerLoopInstalled()
+    {
+        if (loopTickInstalled) return true;
+        try
+        {
+            PlayerLoopSystem loop = PlayerLoop.GetCurrentPlayerLoop();
+            if (loop.subSystemList == null) return false;
+            var systems = new List<PlayerLoopSystem>(loop.subSystemList);
+            bool present = false;
+            for (int i = 0; i < systems.Count; i++)
+            {
+                if (systems[i].type == typeof(PerfCattlePlayerLoopTick))
+                {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present)
+            {
+                systems.Add(new PlayerLoopSystem
+                {
+                    type = typeof(PerfCattlePlayerLoopTick),
+                    updateDelegate = PlayerLoopTick,
+                });
+                loop.subSystemList = systems.ToArray();
+            }
+            baseLoop = loop;
+            pausedLoop = FilterPausedLoop(loop);
+            loopTickInstalled = true;
+            PlayerLoop.SetPlayerLoop(baseLoop);
+            return true;
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning("[PerfCattle] PlayerLoop pause unavailable: " + e.Message);
+            return false;
+        }
+    }
+
+    static bool IsPausedBlocked(Type type)
+    {
+        if (type == null) return false;
+        string full = type.FullName ?? type.Name;
+        if (PausedBlockedPhases.Contains(full)) return true;
+        return PausedBlockedSystems.Contains(type.Name);
+    }
+
+    static PlayerLoopSystem FilterPausedLoop(PlayerLoopSystem system)
+    {
+        PlayerLoopSystem copy = system;
+        if (system.subSystemList != null)
+        {
+            var kept = new List<PlayerLoopSystem>();
+            for (int i = 0; i < system.subSystemList.Length; i++)
+            {
+                PlayerLoopSystem child = system.subSystemList[i];
+                if (IsPausedBlocked(child.type)) continue;
+                kept.Add(FilterPausedLoop(child));
+            }
+            copy.subSystemList = kept.ToArray();
+        }
+        return copy;
+    }
+#endif
+
+    internal static void RestorePlayerLoopOnQuit()
+    {
+#if UNITY_2019_3_OR_NEWER
+        try
+        {
+            if (loopTickInstalled)
+            {
+                PlayerLoop.SetPlayerLoop(baseLoop);
+                loopTickInstalled = false;
+            }
+        }
+        catch (Exception) { }
+#endif
     }
 
     static string Argument(string[] parts, string fallback)

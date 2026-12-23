@@ -304,49 +304,49 @@ class UnityCapture(object):
                     if not quiet:
                         logger.info("[Unity] {}".format(self.last_error))
                     return {"status": 1, "available": False, "msg": self.last_error}
-                helper = HelperBackend(
-                    deviceId, pkgName, pid, self.device_dir, self.staging_dir
+                protocol = ProtocolBackend(
+                    deviceId, pkgName, pid, self.staging_dir
                 )
-                helper_error = None
+                protocol_error = None
                 try:
-                    info = helper.start(
+                    info = protocol.start(
                         deep_profiling=deep_profiling, areas=areas
                     )
                     self.started_at = time.time()
-                    cancelled = self._attach_cancelled(owner, helper)
+                    cancelled = self._attach_cancelled(owner, protocol)
                     if cancelled:
                         return cancelled
-                    result = self._adopt(helper, info, owner=owner)
+                    result = self._adopt(protocol, info, owner=owner)
                 except Exception as e:
-                    helper_error = str(e)
+                    protocol_error = str(e)
                     try:
-                        helper.close()
+                        protocol.close()
                     except Exception:
                         pass
                     if not quiet:
                         logger.info(
-                            "[Unity] helper unavailable ({}), trying PlayerConnection protocol".format(e)
+                            "[Unity] protocol unavailable ({}), trying helper".format(e)
                         )
-                    protocol = ProtocolBackend(
-                        deviceId, pkgName, pid, self.staging_dir
+                    helper = HelperBackend(
+                        deviceId, pkgName, pid, self.device_dir, self.staging_dir
                     )
                     try:
-                        info = protocol.start(
+                        info = helper.start(
                             deep_profiling=deep_profiling, areas=areas
                         )
                         self.started_at = time.time()
-                        cancelled = self._attach_cancelled(owner, protocol)
+                        cancelled = self._attach_cancelled(owner, helper)
                         if cancelled:
                             return cancelled
-                        result = self._adopt(protocol, info, owner=owner)
+                        result = self._adopt(helper, info, owner=owner)
                     except Exception as e:
                         try:
-                            protocol.close()
+                            helper.close()
                         except Exception:
                             pass
                         self.last_error = (
-                            "{}; protocol: {}".format(helper_error, e)
-                            if helper_error
+                            "protocol: {}; helper: {}".format(protocol_error, e)
+                            if protocol_error
                             else str(e)
                         )
                         self.available = False
@@ -579,42 +579,78 @@ class UnityCapture(object):
                 }
             if self.mode != "protocol":
                 return {"status": 0, "msg": "FrameDebugger requires the protocol backend"}
-            captures = []
-            for index in range(frames):
-                if index:
-                    # Give the player a moment to flush messages from the
-                    # previous disable before enabling the next frame.
-                    time.sleep(0.05)
-                name = self._capture_name("frame_debugger")
+            paused = False
+            pause = getattr(self.backend, "pause", None)
+            resume = getattr(self.backend, "resume", None)
+            step = getattr(self.backend, "step", None)
+            if callable(pause):
                 try:
-                    data = self.backend.frame_debugger(name, timeout=timeout)
+                    paused = bool(pause())
+                    if paused:
+                        logger.info(
+                            "[Unity] FrameDebugger paused game via helper"
+                        )
                 except Exception as e:
-                    logger.exception(e)
-                    result = {"status": 0, "msg": str(e)}
-                    if captures:
-                        result["frames"] = len(captures)
-                        result["captures"] = captures
-                    return result
-                self.files.append({"name": data["name"], "size": data["size"]})
-                if data.get("json_name"):
-                    self.files.append(
-                        {"name": data["json_name"], "size": data["json_size"]}
+                    logger.info(
+                        "[Unity] FrameDebugger helper pause unavailable: {}".format(e)
                     )
-                captures.append(
-                    {
-                        "file": data["file"],
-                        "name": data["name"],
-                        "size": data["size"],
-                        "json_file": data.get("json_file"),
-                        "json_name": data.get("json_name"),
-                        "json_size": data.get("json_size"),
-                        "messages": data.get("messages", 0),
-                        "event_count": data.get("event_count", 0),
-                        "detail_count": data.get("detail_count"),
-                        "details_complete": data.get("details_complete"),
-                        "warning": data.get("warning"),
-                    }
-                )
+            captures = []
+            try:
+                for index in range(frames):
+                    if index:
+                        if paused and callable(step):
+                            try:
+                                step(1)
+                            except Exception as e:
+                                logger.warning(
+                                    "[Unity] FrameDebugger step failed: {}".format(e)
+                                )
+                                time.sleep(0.05)
+                        else:
+                            # Give the player a moment to flush messages from
+                            # the previous disable before enabling next time.
+                            time.sleep(0.05)
+                    name = self._capture_name("frame_debugger")
+                    try:
+                        data = self.backend.frame_debugger(name, timeout=timeout)
+                    except Exception as e:
+                        logger.exception(e)
+                        result = {"status": 0, "msg": str(e)}
+                        if captures:
+                            result["frames"] = len(captures)
+                            result["captures"] = captures
+                        return result
+                    self.files.append({"name": data["name"], "size": data["size"]})
+                    if data.get("json_name"):
+                        self.files.append(
+                            {"name": data["json_name"], "size": data["json_size"]}
+                        )
+                    captures.append(
+                        {
+                            "file": data["file"],
+                            "name": data["name"],
+                            "size": data["size"],
+                            "json_file": data.get("json_file"),
+                            "json_name": data.get("json_name"),
+                            "json_size": data.get("json_size"),
+                            "messages": data.get("messages", 0),
+                            "event_count": data.get("event_count", 0),
+                            "detail_count": data.get("detail_count"),
+                            "details_complete": data.get("details_complete"),
+                            "warning": data.get("warning"),
+                        }
+                    )
+            finally:
+                if paused and callable(resume):
+                    try:
+                        resume()
+                        logger.info(
+                            "[Unity] FrameDebugger resumed game via helper"
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            "[Unity] FrameDebugger helper resume failed: {}".format(e)
+                        )
             self._update_meta()
             total_events = sum(item["event_count"] for item in captures)
             total_messages = sum(item["messages"] for item in captures)
@@ -634,6 +670,7 @@ class UnityCapture(object):
                         "status": 1,
                         "frames": 1,
                         "captures": captures,
+                        "paused": paused,
                     }
                 )
                 return result
@@ -643,6 +680,7 @@ class UnityCapture(object):
                 "captures": captures,
                 "messages": total_messages,
                 "event_count": total_events,
+                "paused": paused,
             }
             if warnings:
                 result["warning"] = "; ".join(warnings)

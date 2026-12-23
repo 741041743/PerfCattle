@@ -14,6 +14,7 @@ import os
 import posixpath
 import socket
 import subprocess
+import threading
 import time
 
 from logzero import logger
@@ -470,6 +471,31 @@ class HelperBackend(object):
     def close(self):
         self._unforward()
 
+    def _pause_command(self, command, timeout=8):
+        self._ensure_channel()
+        reply = self._command(command, timeout=timeout)
+        if not (reply or "").startswith("ok"):
+            raise RuntimeError(reply or "helper pause command failed")
+        return reply
+
+    def pause(self, timeout=8):
+        self._pause_command("pause", timeout=timeout)
+        return True
+
+    def resume(self, timeout=8):
+        self._pause_command("resume", timeout=timeout)
+        return True
+
+    def step(self, frames=1, timeout=8):
+        try:
+            frames = int(frames)
+        except (TypeError, ValueError):
+            raise ValueError("frames must be an integer")
+        if frames < 1:
+            raise ValueError("frames must be positive")
+        self._pause_command("step {}".format(frames), timeout=timeout)
+        return True
+
     def status(self):
         return {
             "unity_version": self.unity_version,
@@ -507,6 +533,10 @@ class ProtocolBackend(object):
         self.ignored_options = []
         self.metrics_supported = True
         self.metrics_reason = None
+        self._helper_lock = threading.Lock()
+        self._helper_local_port = None
+        self._helper_remote_port = None
+        self._helper_missing = False
 
     def start(self, deep_profiling=False, areas=None):
         info = self.session.attach()
@@ -685,12 +715,124 @@ class ProtocolBackend(object):
             result["profiler_size"] = size
         finally:
             self.session.close()
+            self._helper_unforward()
             self.available = False
         result["files"] = self.files
         return result
 
+    # ------------------------------------------- helper pause/step channel
+
+    def _helper_device_dir(self):
+        return DEVICE_DIR_TEMPLATE.format(pkg=self.pkg)
+
+    def _helper_open_channel(self):
+        with self._helper_lock:
+            if self._helper_local_port is not None:
+                return True
+            if self._helper_missing:
+                return False
+            path = posixpath.join(self._helper_device_dir(), PORT_FILE)
+            code, out = _run(
+                [
+                    adb.adb_path,
+                    "-s",
+                    self.device,
+                    "shell",
+                    'cat "{}"'.format(path),
+                ],
+                timeout=5,
+            )
+            text = (out or "").strip()
+            if code != 0 or not text.isdigit():
+                self._helper_missing = True
+                return False
+            code, out = _run(
+                [
+                    adb.adb_path,
+                    "-s",
+                    self.device,
+                    "forward",
+                    "tcp:0",
+                    "tcp:{}".format(int(text)),
+                ],
+                timeout=10,
+            )
+            local = (out or "").strip()
+            if code != 0 or not local.isdigit():
+                self._helper_missing = True
+                return False
+            self._helper_local_port = int(local)
+            self._helper_remote_port = int(text)
+            return True
+
+    def _helper_unforward(self):
+        with self._helper_lock:
+            local = self._helper_local_port
+            self._helper_local_port = None
+            self._helper_remote_port = None
+        if local:
+            _run(
+                [
+                    adb.adb_path,
+                    "-s",
+                    self.device,
+                    "forward",
+                    "--remove",
+                    "tcp:{}".format(local),
+                ],
+                timeout=10,
+            )
+
+    def _helper_command(self, command, timeout=8):
+        if not self._helper_open_channel():
+            raise RuntimeError(
+                "PerfCattleCapture helper control channel is not available"
+            )
+        sock = socket.create_connection(
+            ("127.0.0.1", self._helper_local_port), timeout=min(timeout, 8)
+        )
+        try:
+            sock.settimeout(timeout)
+            sock.sendall((command + "\n").encode("utf-8"))
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            return buf.decode("utf-8", errors="replace").strip()
+        finally:
+            sock.close()
+
+    def pause(self, timeout=8):
+        reply = self._helper_command("pause", timeout=timeout)
+        if not (reply or "").startswith("ok"):
+            raise RuntimeError(reply or "helper pause failed")
+        return True
+
+    def resume(self, timeout=8):
+        reply = self._helper_command("resume", timeout=timeout)
+        if not (reply or "").startswith("ok"):
+            raise RuntimeError(reply or "helper resume failed")
+        return True
+
+    def step(self, frames=1, timeout=8):
+        try:
+            frames = int(frames)
+        except (TypeError, ValueError):
+            raise ValueError("frames must be an integer")
+        if frames < 1:
+            raise ValueError("frames must be positive")
+        reply = self._helper_command(
+            "step {}".format(frames), timeout=timeout
+        )
+        if not (reply or "").startswith("ok"):
+            raise RuntimeError(reply or "helper step failed")
+        return True
+
     def close(self):
         self.session.close()
+        self._helper_unforward()
 
     def status(self):
         return {
