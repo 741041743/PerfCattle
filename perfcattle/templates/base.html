@@ -23,6 +23,15 @@
     <link rel="stylesheet" href="./static/css/sweetalert2.min.css" />
     <!--highlight-->
     <link rel="stylesheet" href="./static/css/highlight.min.css">
+    <style>
+        /* Use 60% of the viewport width instead of Tabler's fixed 1320px boxed width. */
+        .layout-boxed .page {
+            max-width: 60%;
+        }
+        .container-xl {
+            max-width: none;
+        }
+    </style>
 
     {% block css %}
     {% endblock %}
