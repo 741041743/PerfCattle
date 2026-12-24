@@ -9,6 +9,7 @@ import zipfile
 from flask import Blueprint, request, send_file, render_template, Response
 from logzero import logger
 
+from perfcattle.application import PerfCattleService
 from perfcattle.core.platform import Platform
 from perfcattle.device.manager import Devices
 from perfcattle.report.manager import ReportStore
@@ -26,6 +27,14 @@ from perfcattle.report.captures import SUFFIXES, capture_path, capture_folder, c
 unity_api = Blueprint("unity_api", __name__)
 d = Devices()
 f = ReportStore()
+service = PerfCattleService(devices=d, store=f, unity=unity_capture)
+
+
+def _service():
+    service.devices = d
+    service.store = f
+    service.unity = unity_capture
+    return service
 
 
 def _arg(name, default=""):
@@ -281,13 +290,13 @@ def unityFrameDebuggerCapture():
     """Capture Unity FrameDebugger player messages into the current report."""
     try:
         timeout = float(_arg("timeout", 10))
-        kwargs = {"timeout": timeout}
+        frames = None
         if "frames" in request.values:
             try:
-                kwargs["frames"] = int(_arg("frames"))
+                frames = int(_arg("frames"))
             except ValueError:
                 return {"status": 0, "msg": "frames must be an integer"}
-        return unity_capture.frame_debugger_capture(**kwargs)
+        return _service().capture_unity_frame(frames=frames, timeout=timeout)
     except Exception as e:
         logger.exception(e)
         return {"status": 0, "msg": str(e)}
@@ -306,7 +315,7 @@ def unityStop():
 
 @unity_api.route("/apm/unity/status", methods=["post", "get"])
 def unityStatus():
-    return unity_capture.status()
+    return _service().unity_status()
 
 
 @unity_api.route("/apm/unity/stats", methods=["post", "get"])

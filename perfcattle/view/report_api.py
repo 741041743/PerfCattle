@@ -1,20 +1,20 @@
 import os
-import shutil
 from flask import Blueprint, request, send_file, jsonify
 from logzero import logger
+from perfcattle.application import PerfCattleService
+from perfcattle.application.service import (
+    build_log_compare_handlers,
+    build_log_data_handlers,
+    clear_collector_sessions as _clear_collector_sessions,
+    parse_process as _parse_process,
+    remove_report_scenes,
+    report_metadata,
+)
 from perfcattle.core.platform import Platform
 from perfcattle.device.manager import Devices
 from perfcattle.report.manager import ReportStore
 from perfcattle.tools.http_utils import Method
 from perfcattle.collector.network import Network
-from perfcattle.collector.battery import Battery
-from perfcattle.collector.disk import Disk
-from perfcattle.collector.file_io import FileIO
-from perfcattle.collector.thermal import ThermalSensor
-from perfcattle.collector.fps import FPS
-from perfcattle.collector.cpu import CPU
-from perfcattle.collector.memory import Memory
-from perfcattle.collector.gpu import GPU
 from perfcattle.collector.base import Target
 from perfcattle.collector.ios_perf import IOSPerformance
 from perfcattle.service.unity_capture import unity_capture
@@ -24,6 +24,14 @@ report_api = Blueprint("report_api", __name__)
 d = Devices()
 f = ReportStore()
 method = Method()
+service = PerfCattleService(devices=d, store=f, unity=unity_capture)
+
+
+def _service():
+    service.devices = d
+    service.store = f
+    service.unity = unity_capture
+    return service
 
 COMPARE_LOG_FILES = {
     "cpu_system": "cpu_sys.log",
@@ -40,76 +48,16 @@ COMPARE_LOG_FILES = {
 }
 
 
-def _clear_collector_sessions():
-    CPU.clear()
-    Memory.clear()
-    Network.clear()
-    FPS.clear()
-    Battery.clear()
-    Disk.clear()
-    FileIO.clear()
-    ThermalSensor.clear()
-    GPU.clear()
-
-
-def _parse_process(process):
-    if process and ":" in process:
-        return process.split(":", 1)
-    if process:
-        return process, None
-    return None, None
-
-
 def _log_data_handlers(platform, scene):
-    return {
-        "cpu": lambda: f.getCpuLog(platform, scene),
-        "mem": lambda: f.getMemLog(platform, scene),
-        "mem_detail": lambda: f.getMemDetailLog(platform, scene),
-        "thermal": lambda: f.getThermalLog(platform, scene),
-        "battery": lambda: f.getBatteryLog(platform, scene),
-        "flow": lambda: f.getFlowLog(platform, scene),
-        "file_io": lambda: f.getFileIOLog(platform, scene),
-        "fps": lambda: f.getFpsLog(platform, scene),
-        "gpu": lambda: f.getGpuLog(platform, scene),
-        "gpu_stats": lambda: f.getGpuStatsLog(platform, scene),
-        "unity_stats": lambda: f.getUnityStatsLog(platform, scene),
-        "unity_correlation": lambda: f.getUnityCorrelationLog(platform, scene),
-        "disk": lambda: f.getDiskLog(platform, scene),
-        "cpu_core": lambda: f.getCpuCoreLog(platform, scene),
-    }
+    return build_log_data_handlers(f, platform, scene)
 
 
 def _log_compare_handlers(platform, scene1, scene2):
-    return {
-        Target.CPU: lambda: f.getCpuLogCompare(platform, scene1, scene2),
-        Target.Memory: lambda: f.getMemLogCompare(platform, scene1, scene2),
-        "mem_detail": lambda: f.getMemDetailLogCompare(platform, scene1, scene2),
-        "thermal": lambda: f.getThermalLogCompare(platform, scene1, scene2),
-        Target.Battery: lambda: f.getBatteryLogCompare(platform, scene1, scene2),
-        Target.FPS: lambda: f.getFpsLogCompare(platform, scene1, scene2),
-        Target.GPU: lambda: f.getGpuLogCompare(platform, scene1, scene2),
-        "cpu_core": lambda: f.getCpuCoreLogCompare(platform, scene1, scene2),
-        "net_send": lambda: f.getFlowSendLogCompare(platform, scene1, scene2),
-        "net_recv": lambda: f.getFlowRecvLogCompare(platform, scene1, scene2),
-        "unity_stats": lambda: f.getUnityStatsLogCompare(platform, scene1, scene2),
-        Target.FileIO: lambda: f.getFileIOLogCompare(platform, scene1, scene2),
-    }
+    return build_log_compare_handlers(f, platform, scene1, scene2)
 
 
 def _report_metadata(scene):
-    result = f.read_result(scene)
-    metadata = {
-        "app": result.get("app"),
-        "platform": result.get("platform"),
-        "devices": result.get("devices"),
-        "ctime": result.get("ctime"),
-    }
-    if result.get("platform") == Platform.iOS:
-        metadata.update(process=result.get("process", ""),
-                        process_start=result.get("process_start", ""),
-                        network_process=result.get("network_process", ""),
-                        network_process_start=result.get("network_process_start", ""))
-    return metadata
+    return report_metadata(f, scene)
 
 
 def _request_scenes():
@@ -133,29 +81,7 @@ def _request_scenes():
 
 
 def _remove_report_scenes(scenes):
-    report_dir = os.path.abspath(f.report_dir)
-    removed = []
-    failed = []
-
-    for scene in scenes:
-        target = os.path.abspath(os.path.join(report_dir, scene))
-        try:
-            if (
-                target == report_dir
-                or os.path.dirname(target) != report_dir
-                or os.path.commonpath([report_dir, target]) != report_dir
-            ):
-                raise ValueError("invalid report scene")
-            if os.path.isdir(target):
-                shutil.rmtree(target)
-            elif os.path.exists(target):
-                raise ValueError("report path is not a directory")
-            removed.append(scene)
-        except Exception as exc:
-            logger.warning("remove report failed: %s: %s", scene, exc)
-            failed.append({"scene": scene, "msg": str(exc)})
-
-    return removed, failed
+    return remove_report_scenes(f, scenes)
 
 
 @report_api.route("/apm/create/report", methods=["post", "get"])
@@ -171,71 +97,28 @@ def makeReport():
     process = method._request(request, "process")
     cores = method._request(request, "cores")
     try:
-        video = 0
-        if platform == Platform.iOS:
-            IOSPerformance.stop_requests()
-        if platform == Platform.Android and model == "normal":
-            deviceId = d.getIdbyDevice(devices, platform)
-            battery_monitor = Battery.getObject(deviceId=deviceId)
-            battery_monitor.recoverBattery()
-            wifi = False if wifi_switch == "false" else True
-            if process and platform == Platform.Android:
-                pid, processName = _parse_process(process)
-            else:
-                pid, processName = None, None
-
-            # set current natwork
-            network = Network.getObject(
-                pkgName=app,
-                deviceId=deviceId,
-                platform=platform,
-                pid=pid,
-                processName=processName,
-            )
-            data = network.setAndroidNet(wifi=wifi)
-            if data[0] is not None and data[1] is not None:
-                f.record_net("end", data[0], data[1])
-
-            # set current disk
-            disk = Disk.getObject(deviceId=deviceId)
-            disk.setCurrentDisk()
-
-            file_io = FileIO.getObject(
-                pkgName=app,
-                deviceId=deviceId,
-                platform=platform,
-                pid=pid,
-                processName=processName,
-            )
-            file_io.stop()
-
-            # set current thermal
-            thermal_checked = False if thermal_switch == "false" else True
-            if thermal_checked:
-                thermal = ThermalSensor.getObject(deviceId=deviceId)
-                thermal.setCurrentThermalTemp()
-
-            record = False if record_switch == "false" else True
-            if record:
-                video = 1 if Scrcpy.stop_record() else 0
-            _clear_collector_sessions()
-        try:
-            unity_capture.stop()
-            unity_capture.finalize()
-        except Exception as e:
-            logger.warning("unity capture finalize failed: %s", e)
-        f.make_report(
-            app=app,
-            devices=devices,
-            video=video,
+        _service().finalize_report(
             platform=platform,
+            device=devices,
+            package=app,
+            process=process or "",
             model=model,
             cores=cores,
-            **({"process": process or "",
-                "process_start": method._request(request, "process_start") or "",
-                "network_process": request.values.get("network_process", ""),
-                "network_process_start": request.values.get("network_process_start", "")}
-               if platform == Platform.iOS else {}),
+            wifi=False if wifi_switch == "false" else True,
+            record=False if record_switch == "false" else True,
+            thermal=False if thermal_switch == "false" else True,
+            process_start=(
+                method._request(request, "process_start") or ""
+                if platform == Platform.iOS else ""
+            ),
+            network_process=(
+                request.values.get("network_process", "")
+                if platform == Platform.iOS else ""
+            ),
+            network_process_start=(
+                request.values.get("network_process_start", "")
+                if platform == Platform.iOS else ""
+            ),
         )
         result = {"status": 1}
     except Exception as e:
@@ -302,7 +185,7 @@ def exportReport():
     platform = method._request(request, "platform")
     scene = method._request(request, "scene")
     try:
-        result = f.export_report(
+        result = _service().package_report(
             platform=platform,
             scene=scene,
             max_frames=_optional_int_arg("unity_frames"),

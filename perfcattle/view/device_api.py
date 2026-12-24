@@ -1,55 +1,42 @@
 from flask import Blueprint, request
 from logzero import logger
+from perfcattle.application import PerfCattleService
 from perfcattle.core.platform import Platform
 from perfcattle.device.manager import Devices
+from perfcattle.report.manager import ReportStore
+from perfcattle.service.unity_capture import unity_capture
 from perfcattle.tools.http_utils import Method
 
 device_api = Blueprint("device_api", __name__)
 d = Devices()
 method = Method()
+service = PerfCattleService(devices=d, store=ReportStore(), unity=unity_capture)
+
+
+def _service():
+    service.devices = d
+    service.unity = unity_capture
+    return service
 
 
 @device_api.route("/device/info", methods=["post", "get"])
 def deviceinfo():
     """get devices info"""
     platform = method._request(request, "platform")
+    if platform not in (Platform.Android, Platform.iOS):
+        return {"status": 0, "msg": f"no this platform = {platform}"}
     try:
-        match platform:
-            case Platform.Android:
-                deviceids = d.getDeviceIds()
-                devices = d.getDevices()
-                if len(deviceids) > 0:
-                    pkgnames = d.getPkgname(deviceids[0])
-                    device_detail = d.getDeviceDetail(
-                        deviceId=deviceids[0], platform=platform
-                    )
-                    result = {
-                        "status": 1,
-                        "deviceids": deviceids,
-                        "devices": devices,
-                        "pkgnames": pkgnames,
-                        "device_detail": device_detail,
-                    }
-                else:
-                    result = {"status": 0, "msg": "no devices"}
-            case Platform.iOS:
-                deviceinfos = d.getDeviceInfoByiOS()
-                if len(deviceinfos) > 0:
-                    pkgnames = d.getPkgnameByiOS(deviceinfos[0])
-                    device_detail = d.getDeviceDetail(
-                        deviceId=deviceinfos[0], platform=platform
-                    )
-                    result = {
-                        "status": 1,
-                        "deviceids": deviceinfos,
-                        "devices": deviceinfos,
-                        "pkgnames": pkgnames,
-                        "device_detail": device_detail,
-                    }
-                else:
-                    result = {"status": 0, "msg": "no devices"}
-            case _:
-                result = {"status": 0, "msg": f"no this platform = {platform}"}
+        infos = _service().list_devices(platform)
+        if not infos:
+            return {"status": 0, "msg": "no devices"}
+        first = infos[0]
+        result = {
+            "status": 1,
+            "deviceids": [item.device_id for item in infos],
+            "devices": [item.display_name for item in infos],
+            "pkgnames": first.packages,
+            "device_detail": first.detail,
+        }
     except Exception as e:
         logger.exception(e)
         result = {"status": 0, "msg": "devices connect error!"}

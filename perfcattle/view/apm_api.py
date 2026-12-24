@@ -5,6 +5,13 @@ import requests
 from flask import Blueprint, request, g
 from logzero import logger
 from perfcattle import __version__
+from perfcattle.application import PerfCattleService
+from perfcattle.application.service import (
+    android_process as _android_process,
+    clear_collector_sessions as _clear_collector_sessions,
+    parse_process as _parse_process,
+    target_collector_kwargs as _target_collector_kwargs,
+)
 from perfcattle.core.platform import Platform
 from perfcattle.core.metrics import plottable_value
 from perfcattle.core.selection_cache import ApmSelectionCache
@@ -26,6 +33,7 @@ from perfcattle.collector.thermal import ThermalSensor
 from perfcattle.collector.base import Target
 from perfcattle.collector.ios_perf import IOSPerformance, IOSRecoveryExhausted
 from perfcattle.collector.pk import CPU_PK, MEM_PK, Flow_PK, FileIO_PK, FPS_PK
+from perfcattle.service.unity_capture import unity_capture
 
 apm_api = Blueprint("apm_api", __name__)
 _MEMORY_DETAIL_KEYS = (
@@ -36,6 +44,15 @@ _MEMORY_DETAIL_KEYS = (
 d = Devices()
 f = ReportStore()
 method = Method()
+service = PerfCattleService(devices=d, store=f, unity=unity_capture)
+
+
+def _service():
+    """Bind the shared facade to this module's (patchable) collaborators."""
+    service.devices = d
+    service.store = f
+    service.unity = unity_capture
+    return service
 
 # 采集失败的明细每秒都会重复一次（例如 GPU 节点无权限）。同一设备同一原因
 # 只在日志里展开一次，其余降到 debug，避免把运行日志刷爆。
@@ -80,27 +97,6 @@ def _end_ios_sample(error):
         IOSPerformance.end_request()
 
 
-def _clear_collector_sessions():
-    CPU.clear()
-    Memory.clear()
-    Network.clear()
-    FPS.clear()
-    Battery.clear()
-    GPU.clear()
-    Disk.clear()
-    FileIO.clear()
-    ThermalSensor.clear()
-    clear_gpu_stats()
-
-
-def _parse_process(process):
-    if process and ":" in process:
-        return process.split(":", 1)
-    if process:
-        return process, None
-    return None, None
-
-
 def _request_optional(name):
     if name in request.form:
         return request.form[name]
@@ -127,23 +123,6 @@ def _pk_context(model, pkgname, device):
     return pkg_names, device_id1, device_id2
 
 
-def _android_process(platform, process):
-    if process and platform == Platform.Android:
-        return _parse_process(process)
-    return None, None
-
-
-def _target_collector_kwargs(pkgname, device_id, platform, process):
-    pid, process_name = _android_process(platform, process)
-    return {
-        "pkgName": pkgname,
-        "deviceId": device_id,
-        "platform": platform,
-        "pid": pid,
-        "processName": process_name,
-    }
-
-
 @apm_api.route("/apm/settings", methods=["post", "get"])
 def setSettings():
     """Persist APM settings to local file."""
@@ -168,13 +147,14 @@ def apmSelection():
             return {"status": 1, "cache": ApmSelectionCache.load_all()}
         if package_name is not None and not str(package_name).strip():
             return {"status": 1, "cache": ApmSelectionCache.load_all()}
-        cache = ApmSelectionCache.save_selection(
+        cache = _service().save_selection(
             platform=platform,
             device=device,
             package_name=package_name,
             process_name=process_name,
-            **({"ios_targets": json.loads(request.values["iosTargets"])}
-               if platform == Platform.iOS and "iosTargets" in request.values else {}),
+            ios_targets=(json.loads(request.values["iosTargets"])
+                         if platform == Platform.iOS and "iosTargets" in request.values
+                         else None),
         )
         return {"status": 1, "cache": cache}
     except Exception as e:
@@ -207,11 +187,7 @@ def version():
 def initialize():
     """initialize apm env"""
     try:
-        IOSPerformance.stop_requests()
-        _clear_collector_sessions()
-        f.clear_file()
-        f.begin_session()
-        IOSPerformance.resume_requests()
+        _service().initialize()
         result = {"status": 1, "msg": "initialize env success"}
     except Exception as e:
         logger.exception(e)
