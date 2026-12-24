@@ -19,6 +19,7 @@ MSVC installation (`cl.exe` + `link.exe` via PATH or vswhere) when present.
 | Ninja | 1.13.2 | `D:\tools\pypi_tools\bin\ninja.exe` |
 | C++ compiler (zig c++) | zig 0.17.1 | `D:\tools\pypi_tools\ziglang\zig.exe` (invoked as `zig.exe c++`) |
 | Windows SDK | 10.0.22621.0 | Headers: `C:\Program Files (x86)\Windows Kits\10\Include\10.0.22621.0`; libs: `C:\Program Files (x86)\Windows Kits\10\Lib\10.0.22621.0\um\x64` |
+| Python (build environment) | 3.13.15 | `C:\Users\ASUS\AppData\Local\Programs\Python\Python313\python.exe` (minimum 3.10) |
 
 Notes:
 
@@ -28,9 +29,13 @@ Notes:
 - `zig c++` can compile and link Windows C++ programs and consumes the Windows
   SDK import libraries (`d3d11.lib`, `dxgi.lib`, `d3dcompiler.lib`) directly
   from the SDK x64 lib directory.
-- `native/toolchain/requirements.txt` pins the same versions for documentation /
-  optional PyPI bootstrap (`cmake==4.5.1`, `ninja==1.13.2`, `ziglang==0.17.1`).
-  It is not needed on this machine because the tools are already on `D:`.
+- `native/toolchain/requirements.txt` records the same verified portable-tool
+  versions as optional PyPI bootstrap documentation (`cmake==4.5.1`,
+  `ninja==1.13.2`, `ziglang==0.17.1`). It is not a required pip step and is not
+  needed on this machine because the tools are already on `D:`.
+- Every CMake/Ninja/Python/compiler candidate is executed and version-checked
+  before it is accepted; a candidate that fails to run or is too old is skipped
+  and the next candidate is tried.
 
 ## Check the toolchain
 
@@ -45,22 +50,36 @@ MSVC: unavailable (not found; fallback: zig c++ 0.17.1)
 Windows SDK: 10.0.22621.0
 CMake: 4.5.1
 Ninja: 1.13.2
+Python: 3.13.15
 Toolchain: PASS
 ```
 
 The script exits non-zero and prints `MISSING: ...` lines plus
-`Toolchain: FAIL` when CMake (< 3.25), Ninja (< 1.11), a C++ compiler, or the
-Windows SDK D3D11 headers/libs (`d3d11.h`, `d3d11.lib`) are missing. If MSVC is
-used, `link.exe` must be present; with zig/clang++/g++ it is not required, but
-the Windows SDK headers/libs still are.
+`Toolchain: FAIL` when CMake (< 3.25), Ninja (< 1.11), the Windows SDK D3D11
+headers/libs (`d3d11.h`, `d3d11.lib`), or Python (< 3.10, located via
+`python`/`python3`/`py -3`) is missing. If MSVC is used, `link.exe` must be
+present; with zig/clang++/g++ it is not required, but the Windows SDK
+headers/libs still are. Candidate resolution only reports `MISSING:` after all
+candidates have been tried and rejected (including the status of each tried
+location in the diagnostic).
+
+Automated positive/negative smoke test (normal PASS, broken candidates earlier
+on PATH still PASS, and forced-missing exits non-zero with `MISSING:` lines):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/test_check_native_toolchain.ps1
+```
 
 ## Compiler wrapper: `scripts/zig-cxx.cmd`
 
 `scripts/zig-cxx.cmd` forwards `%*` to `zig.exe c++` and resolves `zig.exe` from:
 
-1. `%PC_ZIG%` (a `zig.exe` path or a directory containing `zig.exe`),
+1. `%PC_ZIG%` (an existing `zig.exe` path, or a directory that contains `zig.exe`),
 2. `D:\tools\pypi_tools\ziglang\zig.exe`,
 3. `zig.exe` on `PATH`.
+
+If `%PC_ZIG%` is a directory that exists but does not contain `zig.exe`, the
+wrapper ignores it and falls through to steps 2 and 3.
 
 It is intended to be passed to CMake as `CMAKE_CXX_COMPILER`. Manual example:
 

@@ -8,15 +8,25 @@
 #   Windows SDK version
 #   CMake version (>= 3.25)
 #   Ninja version (>= 1.11)
+#   Python version (>= 3.10)
 # and exits non-zero with clear MISSING: diagnostics when a requirement fails.
+#
+# Every candidate discovered for CMake / Ninja / Python / compiler is executed
+# and version-checked before it is accepted; broken or too-old candidates (for
+# example the pip cmake console-script stub) are skipped in favour of the next
+# candidate instead of shadowing a working tool.
 #
 # Supported compiler setups:
 #   * MSVC (cl.exe + link.exe, discovered on PATH or via vswhere)
-#   * clang++ / g++ fallback (for example zig c++ invoked directly)
+#   * clang++ / g++ fallback (PATH or default LLVM install locations)
 #   * zig (portable ziglang at D:\tools\pypi_tools\ziglang\zig.exe or on PATH)
 #
 # When a non-MSVC compiler is used, cl.exe/link.exe are NOT required, but the
 # Windows SDK headers/libs (d3d11.h + d3d11.lib) are still required.
+#
+# Test hook: setting PC_TOOLCHAIN_FORCE_MISSING=1 makes all tool lookups report
+# missing (used by scripts/test_check_native_toolchain.ps1). It can only force
+# a FAIL, never bypass a check or turn a failure into a pass.
 
 $ErrorActionPreference = 'Continue'
 
@@ -25,11 +35,38 @@ function Add-Failure {
     [void]$script:Failures.Add($Message)
 }
 
+function Test-ForceMissingTools {
+    return ($env:PC_TOOLCHAIN_FORCE_MISSING -eq '1')
+}
+
 function Get-ProgramFilesX86 {
     $p = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
     if ([string]::IsNullOrEmpty($p)) { $p = ${env:ProgramFiles(x86)} }
     if ([string]::IsNullOrEmpty($p)) { $p = 'C:\Program Files (x86)' }
     return $p
+}
+
+function Add-Candidate {
+    param(
+        [System.Collections.Generic.List[string]]$List,
+        [string]$Path
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    foreach ($existing in $List) {
+        if ($existing.Equals($Path, [System.StringComparison]::OrdinalIgnoreCase)) { return }
+    }
+    [void]$List.Add($Path)
+}
+
+function Get-PathCandidates {
+    param([string]$Name)
+    $results = New-Object System.Collections.Generic.List[string]
+    $commands = @(Get-Command -Name $Name -CommandType Application -All -ErrorAction SilentlyContinue)
+    foreach ($cmd in $commands) {
+        if ($null -eq $cmd.Source) { continue }
+        Add-Candidate -List $results -Path $cmd.Source
+    }
+    return $results.ToArray()
 }
 
 function Find-OnPath {
@@ -81,31 +118,142 @@ function Test-MinimumVersion {
     }
 }
 
-function Resolve-CMake {
-    $candidates = New-Object System.Collections.Generic.List[string]
-    $onPath = Find-OnPath 'cmake.exe'
-    if ($null -ne $onPath) { [void]$candidates.Add($onPath) }
-    [void]$candidates.Add('D:\tools\pypi_tools\cmake\data\bin\cmake.exe')
-    [void]$candidates.Add('D:\tools\dist\cmake\bin\cmake.exe')
-    foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+function Format-TriedDetail {
+    param($Tried)
+    $items = @($Tried)
+    if ($items.Count -eq 0) { return '' }
+    return '; tried: ' + ($items -join '; ')
+}
+
+function Resolve-ToolCandidate {
+    param(
+        [string[]]$Candidates,
+        [string[]]$Arguments,
+        [string]$VersionPattern,
+        [string]$MinimumVersion
+    )
+    $tried = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $Candidates) { $Candidates = @() }
+    foreach ($candidate in $Candidates) {
+        if ([string]::IsNullOrEmpty($candidate)) { continue }
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            [void]$tried.Add("$candidate (not found)")
+            continue
+        }
+        $output = Invoke-ToolCapture -Path $candidate -Arguments $Arguments
+        $version = Get-VersionString -Text $output -Pattern $VersionPattern
+        if ($null -eq $version) {
+            [void]$tried.Add("$candidate (failed to run or no recognized version)")
+            continue
+        }
+        if (-not [string]::IsNullOrEmpty($MinimumVersion)) {
+            if (-not (Test-MinimumVersion -Actual $version -Minimum $MinimumVersion)) {
+                [void]$tried.Add("$candidate (version $version < $MinimumVersion)")
+                continue
+            }
+        }
+        return [pscustomobject]@{
+            Path    = $candidate
+            Version = $version
+            Tried   = $tried.ToArray()
+        }
     }
-    return $null
+    return [pscustomobject]@{
+        Path    = $null
+        Version = $null
+        Tried   = $tried.ToArray()
+    }
+}
+
+function Resolve-CMake {
+    if (Test-ForceMissingTools) {
+        return [pscustomobject]@{
+            Path    = $null
+            Version = $null
+            Tried   = @('forced missing by PC_TOOLCHAIN_FORCE_MISSING')
+        }
+    }
+    $candidates = New-Object System.Collections.Generic.List[string]
+    # Known-good portable CMake first: D:\tools\pypi_tools\bin\cmake.exe is a
+    # broken pip console-script stub that fails without PYTHONPATH, so the real
+    # data\bin executable must not be shadowed by PATH ordering.
+    Add-Candidate -List $candidates -Path 'D:\tools\pypi_tools\cmake\data\bin\cmake.exe'
+    foreach ($p in @(Get-PathCandidates 'cmake.exe')) { Add-Candidate -List $candidates -Path $p }
+    Add-Candidate -List $candidates -Path 'D:\tools\dist\cmake\bin\cmake.exe'
+    return Resolve-ToolCandidate -Candidates $candidates.ToArray() `
+        -Arguments @('--version') `
+        -VersionPattern '(?m)cmake version\s+(\d+\.\d+(?:\.\d+)?)' `
+        -MinimumVersion '3.25'
 }
 
 function Resolve-Ninja {
-    $candidates = New-Object System.Collections.Generic.List[string]
-    $onPath = Find-OnPath 'ninja.exe'
-    if ($null -ne $onPath) { [void]$candidates.Add($onPath) }
-    [void]$candidates.Add('D:\tools\pypi_tools\bin\ninja.exe')
-    [void]$candidates.Add('D:\tools\dist\ninja\ninja.exe')
-    foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    if (Test-ForceMissingTools) {
+        return [pscustomobject]@{
+            Path    = $null
+            Version = $null
+            Tried   = @('forced missing by PC_TOOLCHAIN_FORCE_MISSING')
+        }
     }
-    return $null
+    $candidates = New-Object System.Collections.Generic.List[string]
+    Add-Candidate -List $candidates -Path 'D:\tools\pypi_tools\bin\ninja.exe'
+    foreach ($p in @(Get-PathCandidates 'ninja.exe')) { Add-Candidate -List $candidates -Path $p }
+    Add-Candidate -List $candidates -Path 'D:\tools\dist\ninja\ninja.exe'
+    return Resolve-ToolCandidate -Candidates $candidates.ToArray() `
+        -Arguments @('--version') `
+        -VersionPattern '(?m)^\s*(\d+\.\d+(?:\.\d+)?)' `
+        -MinimumVersion '1.11'
+}
+
+function Find-Python {
+    if (Test-ForceMissingTools) {
+        return [pscustomobject]@{
+            Path    = $null
+            Version = $null
+            Tried   = @('forced missing by PC_TOOLCHAIN_FORCE_MISSING')
+        }
+    }
+    $candidates = New-Object System.Collections.Generic.List[object]
+    foreach ($p in @(Get-PathCandidates 'python.exe')) {
+        [void]$candidates.Add([pscustomobject]@{ Path = $p; Arguments = @('--version') })
+    }
+    foreach ($p in @(Get-PathCandidates 'python3.exe')) {
+        [void]$candidates.Add([pscustomobject]@{ Path = $p; Arguments = @('--version') })
+    }
+    foreach ($p in @(Get-PathCandidates 'py.exe')) {
+        [void]$candidates.Add([pscustomobject]@{ Path = $p; Arguments = @('-3', '--version') })
+    }
+
+    $tried = New-Object System.Collections.Generic.List[string]
+    foreach ($candidate in $candidates) {
+        if (-not (Test-Path -LiteralPath $candidate.Path -PathType Leaf)) {
+            [void]$tried.Add("$($candidate.Path) (not found)")
+            continue
+        }
+        $output = Invoke-ToolCapture -Path $candidate.Path -Arguments $candidate.Arguments
+        $version = Get-VersionString -Text $output -Pattern 'Python\s+(\d+\.\d+(?:\.\d+)?)'
+        if ($null -eq $version) {
+            [void]$tried.Add("$($candidate.Path) (failed to run or no Python version)")
+            continue
+        }
+        if (-not (Test-MinimumVersion -Actual $version -Minimum '3.10')) {
+            [void]$tried.Add("$($candidate.Path) (Python $version < 3.10)")
+            continue
+        }
+        return [pscustomobject]@{
+            Path    = $candidate.Path
+            Version = $version
+            Tried   = $tried.ToArray()
+        }
+    }
+    return [pscustomobject]@{
+        Path    = $null
+        Version = $null
+        Tried   = $tried.ToArray()
+    }
 }
 
 function Find-Msvc {
+    if (Test-ForceMissingTools) { return $null }
     $clPath = Find-OnPath 'cl.exe'
 
     if ($null -eq $clPath) {
@@ -123,13 +271,33 @@ function Find-Msvc {
                 if ([string]::IsNullOrWhiteSpace($install)) { continue }
                 $vcTools = Join-Path $install.Trim() 'VC\Tools\MSVC'
                 if (-not (Test-Path -LiteralPath $vcTools -PathType Container)) { continue }
-                $candidates = @(Get-ChildItem -LiteralPath $vcTools -Filter 'cl.exe' -Recurse -File -ErrorAction SilentlyContinue |
-                    Where-Object { $_.DirectoryName -match 'Hostx64\\x64$' } |
-                    Sort-Object FullName -Descending)
-                if ($candidates.Count -gt 0) {
-                    $clPath = $candidates[0].FullName
-                    break
+                $versionDirs = New-Object System.Collections.Generic.List[object]
+                foreach ($d in @(Get-ChildItem -LiteralPath $vcTools -Directory -ErrorAction SilentlyContinue)) {
+                    $parsed = New-Object System.Version(0, 0)
+                    if (-not [version]::TryParse($d.Name, [ref]$parsed)) {
+                        $parsed = New-Object System.Version(0, 0)
+                    }
+                    [void]$versionDirs.Add([pscustomobject]@{
+                        Name     = $d.Name
+                        FullName = $d.FullName
+                        Version  = $parsed
+                    })
                 }
+                foreach ($v in @($versionDirs | Sort-Object Version -Descending)) {
+                    $direct = Join-Path $v.FullName 'bin\Hostx64\x64\cl.exe'
+                    if (Test-Path -LiteralPath $direct -PathType Leaf) {
+                        $clPath = $direct
+                        break
+                    }
+                    $found = @(Get-ChildItem -LiteralPath $v.FullName -Filter 'cl.exe' -Recurse -File -ErrorAction SilentlyContinue |
+                        Where-Object { $_.DirectoryName -match 'Hostx64\\x64$' } |
+                        Select-Object -First 1)
+                    if ($found.Count -gt 0) {
+                        $clPath = $found[0].FullName
+                        break
+                    }
+                }
+                if ($null -ne $clPath) { break }
             }
         }
     }
@@ -168,18 +336,28 @@ function Find-Msvc {
 }
 
 function Find-ClangOrGcc {
-    $clang = Find-OnPath 'clang++.exe'
-    if ($null -ne $clang) {
+    if (Test-ForceMissingTools) { return $null }
+
+    $clangCandidates = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @(Get-PathCandidates 'clang++.exe')) { Add-Candidate -List $clangCandidates -Path $p }
+    Add-Candidate -List $clangCandidates -Path 'C:\Program Files\LLVM\bin\clang++.exe'
+    Add-Candidate -List $clangCandidates -Path (Join-Path (Get-ProgramFilesX86) 'LLVM\bin\clang++.exe')
+    foreach ($clang in $clangCandidates) {
+        if (-not (Test-Path -LiteralPath $clang -PathType Leaf)) { continue }
         $out = Invoke-ToolCapture -Path $clang -Arguments @('--version')
+        if ([string]::IsNullOrWhiteSpace($out)) { continue }
         $ver = Get-VersionString -Text $out -Pattern 'clang version\s+(\d+\.\d+(?:\.\d+)?)'
         if ($null -eq $ver) { $ver = Get-VersionString -Text $out -Pattern '(\d+\.\d+(?:\.\d+)?)' }
         if ($null -eq $ver) { $ver = 'unknown' }
         return [pscustomobject]@{ Kind = 'clang++'; Label = "clang++ $ver"; Version = $ver; Path = $clang }
     }
 
-    $gpp = Find-OnPath 'g++.exe'
-    if ($null -ne $gpp) {
+    $gppCandidates = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @(Get-PathCandidates 'g++.exe')) { Add-Candidate -List $gppCandidates -Path $p }
+    foreach ($gpp in $gppCandidates) {
+        if (-not (Test-Path -LiteralPath $gpp -PathType Leaf)) { continue }
         $out = Invoke-ToolCapture -Path $gpp -Arguments @('--version')
+        if ([string]::IsNullOrWhiteSpace($out)) { continue }
         $ver = Get-VersionString -Text $out -Pattern '(\d+\.\d+(?:\.\d+)?)'
         if ($null -eq $ver) { $ver = 'unknown' }
         return [pscustomobject]@{ Kind = 'g++'; Label = "g++ $ver"; Version = $ver; Path = $gpp }
@@ -189,22 +367,22 @@ function Find-ClangOrGcc {
 }
 
 function Find-Zig {
-    $zigPath = $null
-    $defaultZig = 'D:\tools\pypi_tools\ziglang\zig.exe'
-    if (Test-Path -LiteralPath $defaultZig -PathType Leaf) {
-        $zigPath = $defaultZig
-    } else {
-        $zigPath = Find-OnPath 'zig.exe'
+    if (Test-ForceMissingTools) { return $null }
+    $candidates = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @(Get-PathCandidates 'zig.exe')) { Add-Candidate -List $candidates -Path $p }
+    Add-Candidate -List $candidates -Path 'D:\tools\pypi_tools\ziglang\zig.exe'
+    foreach ($candidate in $candidates) {
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+        $out = Invoke-ToolCapture -Path $candidate -Arguments @('version')
+        $ver = Get-VersionString -Text $out -Pattern '(?m)^\s*(\d+\.\d+(?:\.\d+)?)'
+        if ($null -eq $ver) { continue }
+        return [pscustomobject]@{ Kind = 'zig'; Label = "zig c++ $ver"; Version = $ver; Path = $candidate }
     }
-    if ($null -eq $zigPath) { return $null }
-
-    $out = Invoke-ToolCapture -Path $zigPath -Arguments @('version')
-    $ver = Get-VersionString -Text $out -Pattern '(\d+\.\d+(?:\.\d+)?)'
-    if ($null -eq $ver) { $ver = 'unknown' }
-    return [pscustomobject]@{ Kind = 'zig'; Label = "zig c++ $ver"; Version = $ver; Path = $zigPath }
+    return $null
 }
 
 function Find-WindowsSdk {
+    if (Test-ForceMissingTools) { return $null }
     $pf86 = Get-ProgramFilesX86
     $root = Join-Path $pf86 'Windows Kits\10'
     $includeRoot = Join-Path $root 'Include'
@@ -242,33 +420,21 @@ function Find-WindowsSdk {
 $script:Failures = New-Object System.Collections.Generic.List[string]
 
 # CMake >= 3.25
-$cmakePath = Resolve-CMake
+$cmakeResult = Resolve-CMake
 $cmakeVersion = $null
-if ($null -eq $cmakePath) {
-    Add-Failure 'MISSING: CMake >= 3.25 (not on PATH, and not found at D:\tools\pypi_tools\cmake\data\bin\cmake.exe or D:\tools\dist\cmake\bin\cmake.exe)'
+if ($null -eq $cmakeResult.Path) {
+    Add-Failure ('MISSING: CMake >= 3.25 (no usable candidate' + (Format-TriedDetail $cmakeResult.Tried) + ')')
 } else {
-    $cmakeOutput = Invoke-ToolCapture -Path $cmakePath -Arguments @('--version')
-    $cmakeVersion = Get-VersionString -Text $cmakeOutput -Pattern '(?m)cmake version\s+(\d+\.\d+(?:\.\d+)?)'
-    if ($null -eq $cmakeVersion) {
-        Add-Failure "MISSING: CMake >= 3.25 (could not read version from $cmakePath)"
-    } elseif (-not (Test-MinimumVersion -Actual $cmakeVersion -Minimum '3.25')) {
-        Add-Failure "MISSING: CMake >= 3.25 (found $cmakeVersion at $cmakePath)"
-    }
+    $cmakeVersion = $cmakeResult.Version
 }
 
 # Ninja >= 1.11
-$ninjaPath = Resolve-Ninja
+$ninjaResult = Resolve-Ninja
 $ninjaVersion = $null
-if ($null -eq $ninjaPath) {
-    Add-Failure 'MISSING: Ninja >= 1.11 (not on PATH, and not found at D:\tools\pypi_tools\bin\ninja.exe or D:\tools\dist\ninja\ninja.exe)'
+if ($null -eq $ninjaResult.Path) {
+    Add-Failure ('MISSING: Ninja >= 1.11 (no usable candidate' + (Format-TriedDetail $ninjaResult.Tried) + ')')
 } else {
-    $ninjaOutput = Invoke-ToolCapture -Path $ninjaPath -Arguments @('--version')
-    $ninjaVersion = Get-VersionString -Text $ninjaOutput -Pattern '(\d+\.\d+(?:\.\d+)?)'
-    if ($null -eq $ninjaVersion) {
-        Add-Failure "MISSING: Ninja >= 1.11 (could not read version from $ninjaPath)"
-    } elseif (-not (Test-MinimumVersion -Actual $ninjaVersion -Minimum '1.11')) {
-        Add-Failure "MISSING: Ninja >= 1.11 (found $ninjaVersion at $ninjaPath)"
-    }
+    $ninjaVersion = $ninjaResult.Version
 }
 
 # C++ compiler: MSVC (cl.exe + link.exe), then clang++/g++, then zig.
@@ -301,6 +467,15 @@ if ($null -eq $sdkVersion) {
     Add-Failure "MISSING: Windows SDK 10 with D3D11 headers/libs (looked for $sdkRoot\Include\<ver>\um\d3d11.h and $sdkRoot\Lib\<ver>\um\x64\d3d11.lib)"
 }
 
+# Python >= 3.10 build environment.
+$pythonResult = Find-Python
+$pythonVersion = $null
+if ($null -eq $pythonResult.Path) {
+    Add-Failure ('MISSING: Python >= 3.10 (build environment; no usable candidate' + (Format-TriedDetail $pythonResult.Tried) + ')')
+} else {
+    $pythonVersion = $pythonResult.Version
+}
+
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
@@ -320,6 +495,11 @@ if ($null -ne $ninjaVersion) {
     Write-Output "Ninja: $ninjaVersion"
 } else {
     Write-Output 'Ninja: unavailable'
+}
+if ($null -ne $pythonVersion) {
+    Write-Output "Python: $pythonVersion"
+} else {
+    Write-Output 'Python: unavailable'
 }
 
 if ($script:Failures.Count -gt 0) {

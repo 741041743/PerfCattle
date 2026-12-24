@@ -2,7 +2,7 @@
 REM zig-cxx.cmd - C++ compiler wrapper for Zig (usable as CMAKE_CXX_COMPILER).
 REM
 REM Resolves zig.exe from:
-REM   1. %PC_ZIG% (either the zig.exe path or the directory containing zig.exe)
+REM   1. %PC_ZIG% (an existing zig.exe path, or a directory that contains zig.exe)
 REM   2. D:\tools\pypi_tools\ziglang\zig.exe
 REM   3. zig.exe on PATH
 REM
@@ -21,7 +21,9 @@ if defined PC_ZIG (
   if exist "%PC_ZIG%\zig.exe" (
     set "ZIG=%PC_ZIG%\zig.exe"
   ) else if exist "%PC_ZIG%" (
-    set "ZIG=%PC_ZIG%"
+    REM Only accept a file path here (e.g. PC_ZIG=...\zig.exe); a directory
+    REM without zig.exe must fall through to the D: and PATH lookups.
+    for %%I in ("%PC_ZIG%") do if /i "%%~xI"==".exe" set "ZIG=%PC_ZIG%"
   )
 )
 

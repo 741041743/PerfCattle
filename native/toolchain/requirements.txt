@@ -1,14 +1,19 @@
 # PerfCattle native toolchain pins (verified on the development machine).
 #
-# These PyPI packages are OPTIONAL bootstrap documentation: on this machine the
-# tools are already installed under D:\tools\pypi_tools (see native/README.md).
-# They are NOT required to pass scripts/check_native_toolchain.ps1.
+# These pins record the versions of the portable tools that were verified on
+# this machine (see native/README.md): cmake 4.5.1, ninja 1.13.2, ziglang
+# 0.17.1 under D:\tools\pypi_tools.
+#
+# This file is optional PyPI bootstrap documentation, NOT a required pip step.
+# scripts/check_native_toolchain.ps1 never runs pip and passes with the tools
+# already present under D:\tools\pypi_tools.
 #
 # Optional bootstrap on a fresh machine:
 #   python -m pip install -r native/toolchain/requirements.txt
 #
-# After installing with pip, use the real CMake executable (cmake/data/bin/cmake.exe
-# under the pip site-packages / --target prefix), not the pip console-script stub.
+# After installing with pip, use the real CMake executable
+# (cmake/data/bin/cmake.exe under the pip prefix / site-packages), not the pip
+# console-script stub.
 
 cmake==4.5.1
 ninja==1.13.2
