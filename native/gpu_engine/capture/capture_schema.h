@@ -81,8 +81,10 @@ struct CaptureDocument {
   bool complete = false;
 };
 
-/* JSON conversion helpers. Unknown JSON fields are ignored when reading, and
- * missing optional fields fall back to their struct defaults. */
+/* JSON conversion helpers. Required fields must be present and non-null and
+ * are type/range checked (u32/u64 bounds match the structs); unknown JSON
+ * fields are ignored when reading. Missing optional fields fall back to their
+ * struct defaults. */
 nlohmann::json to_json(const AdapterInfo& adapter);
 AdapterInfo adapter_from_json(const nlohmann::json& json);
 

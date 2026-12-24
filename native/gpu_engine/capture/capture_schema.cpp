@@ -1,40 +1,122 @@
 #include "capture_schema.h"
 
+#include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace perfcattle {
 namespace {
 
-uint32_t json_u32(const nlohmann::json& source, const char* key, uint32_t fallback) {
+constexpr uint64_t kU32Max = std::numeric_limits<uint32_t>::max();
+constexpr uint64_t kU64Max = std::numeric_limits<uint64_t>::max();
+
+uint64_t parse_unsigned_integer(const nlohmann::json& value,
+                                const std::string& path,
+                                uint64_t maximum) {
+  if (value.is_number_unsigned()) {
+    const uint64_t parsed = value.get<uint64_t>();
+    if (parsed > maximum) {
+      throw std::runtime_error(path + " is out of range: " +
+                               std::to_string(parsed));
+    }
+    return parsed;
+  }
+  if (value.is_number_integer()) {
+    const int64_t parsed = value.get<int64_t>();
+    if (parsed < 0) {
+      throw std::runtime_error(path + " must be >= 0, got " +
+                               std::to_string(parsed));
+    }
+    if (static_cast<uint64_t>(parsed) > maximum) {
+      throw std::runtime_error(path + " is out of range: " +
+                               std::to_string(parsed));
+    }
+    return static_cast<uint64_t>(parsed);
+  }
+  throw std::runtime_error(path + " must be an integer");
+}
+
+const nlohmann::json& require_field(const nlohmann::json& source,
+                                    const char* key, const std::string& path) {
+  const auto it = source.find(key);
+  if (it == source.end() || it->is_null()) {
+    throw std::runtime_error("missing required field: " + path);
+  }
+  return *it;
+}
+
+uint32_t required_u32(const nlohmann::json& source, const char* key,
+                      const std::string& path) {
+  return static_cast<uint32_t>(
+      parse_unsigned_integer(require_field(source, key, path), path, kU32Max));
+}
+
+uint64_t required_u64(const nlohmann::json& source, const char* key,
+                      const std::string& path) {
+  return parse_unsigned_integer(require_field(source, key, path), path, kU64Max);
+}
+
+std::string required_string(const nlohmann::json& source, const char* key,
+                            const std::string& path, bool allow_empty = true) {
+  const nlohmann::json& value = require_field(source, key, path);
+  if (!value.is_string()) {
+    throw std::runtime_error(path + " must be a string");
+  }
+  std::string parsed = value.get<std::string>();
+  if (!allow_empty && parsed.empty()) {
+    throw std::runtime_error(path + " must not be empty");
+  }
+  return parsed;
+}
+
+bool required_bool(const nlohmann::json& source, const char* key,
+                   const std::string& path) {
+  const nlohmann::json& value = require_field(source, key, path);
+  if (!value.is_boolean()) {
+    throw std::runtime_error(path + " must be a boolean");
+  }
+  return value.get<bool>();
+}
+
+uint32_t optional_u32(const nlohmann::json& source, const char* key,
+                      const std::string& path, uint32_t fallback) {
   const auto it = source.find(key);
   if (it == source.end() || it->is_null()) {
     return fallback;
   }
-  return it->get<uint32_t>();
+  return static_cast<uint32_t>(parse_unsigned_integer(*it, path, kU32Max));
 }
 
-uint64_t json_u64(const nlohmann::json& source, const char* key, uint64_t fallback) {
+uint64_t optional_u64(const nlohmann::json& source, const char* key,
+                      const std::string& path, uint64_t fallback) {
   const auto it = source.find(key);
   if (it == source.end() || it->is_null()) {
     return fallback;
   }
-  return it->get<uint64_t>();
+  return parse_unsigned_integer(*it, path, kU64Max);
 }
 
-std::string json_string(const nlohmann::json& source, const char* key,
-                        std::string fallback) {
+std::string optional_string(const nlohmann::json& source, const char* key,
+                            const std::string& path, std::string fallback) {
   const auto it = source.find(key);
   if (it == source.end() || it->is_null()) {
     return fallback;
+  }
+  if (!it->is_string()) {
+    throw std::runtime_error(path + " must be a string");
   }
   return it->get<std::string>();
 }
 
-nlohmann::json json_details(const nlohmann::json& source, const char* key) {
+nlohmann::json optional_details(const nlohmann::json& source, const char* key,
+                                const std::string& path) {
   const auto it = source.find(key);
   if (it == source.end() || it->is_null()) {
     return nlohmann::json::object();
+  }
+  if (!it->is_object()) {
+    throw std::runtime_error(path + " must be a JSON object");
   }
   return *it;
 }
@@ -113,9 +195,10 @@ AdapterInfo adapter_from_json(const nlohmann::json& source) {
     throw std::runtime_error("adapter must be a JSON object");
   }
   AdapterInfo adapter;
-  adapter.vendor_id = json_u32(source, "vendor_id", 0);
-  adapter.device_id = json_u32(source, "device_id", 0);
-  adapter.description = json_string(source, "description", "");
+  adapter.vendor_id = required_u32(source, "vendor_id", "adapter.vendor_id");
+  adapter.device_id = required_u32(source, "device_id", "adapter.device_id");
+  adapter.description =
+      required_string(source, "description", "adapter.description");
   return adapter;
 }
 
@@ -132,9 +215,9 @@ FrameInfo frame_from_json(const nlohmann::json& source) {
     throw std::runtime_error("frame must be a JSON object");
   }
   FrameInfo frame;
-  frame.index = json_u32(source, "index", 0);
-  frame.begin_ns = json_u64(source, "begin_ns", 0);
-  frame.end_ns = json_u64(source, "end_ns", 0);
+  frame.index = required_u32(source, "index", "frame.index");
+  frame.begin_ns = required_u64(source, "begin_ns", "frame.begin_ns");
+  frame.end_ns = required_u64(source, "end_ns", "frame.end_ns");
   return frame;
 }
 
@@ -158,16 +241,16 @@ ResourceRecord resource_from_json(const nlohmann::json& source) {
     throw std::runtime_error("resource record must be a JSON object");
   }
   ResourceRecord resource;
-  resource.id = json_u32(source, "id", 0);
-  resource.kind = json_string(source, "kind", "");
-  resource.name = json_string(source, "name", "");
-  resource.width = json_u32(source, "width", 0);
-  resource.height = json_u32(source, "height", 0);
-  resource.depth = json_u32(source, "depth", 0);
-  resource.format = json_string(source, "format", "");
-  resource.length = json_u64(source, "length", 0);
-  resource.stride = json_u32(source, "stride", 0);
-  resource.details = json_details(source, "details");
+  resource.id = required_u32(source, "id", "resource.id");
+  resource.kind = required_string(source, "kind", "resource.kind", false);
+  resource.name = optional_string(source, "name", "resource.name", "");
+  resource.width = optional_u32(source, "width", "resource.width", 0);
+  resource.height = optional_u32(source, "height", "resource.height", 0);
+  resource.depth = optional_u32(source, "depth", "resource.depth", 0);
+  resource.format = optional_string(source, "format", "resource.format", "");
+  resource.length = optional_u64(source, "length", "resource.length", 0);
+  resource.stride = optional_u32(source, "stride", "resource.stride", 0);
+  resource.details = optional_details(source, "details", "resource.details");
   return resource;
 }
 
@@ -186,11 +269,11 @@ EventRecord event_from_json(const nlohmann::json& source) {
     throw std::runtime_error("event record must be a JSON object");
   }
   EventRecord event;
-  event.index = json_u32(source, "index", 0);
-  event.kind = json_string(source, "kind", "");
-  event.name = json_string(source, "name", "");
-  event.timestamp_ns = json_u64(source, "timestamp_ns", 0);
-  event.details = json_details(source, "details");
+  event.index = required_u32(source, "index", "event.index");
+  event.kind = required_string(source, "kind", "event.kind", false);
+  event.name = optional_string(source, "name", "event.name", "");
+  event.timestamp_ns = required_u64(source, "timestamp_ns", "event.timestamp_ns");
+  event.details = optional_details(source, "details", "event.details");
   return event;
 }
 
@@ -220,79 +303,57 @@ CaptureDocument document_from_json(const nlohmann::json& source) {
   }
 
   CaptureDocument document;
-  if (const auto it = source.find("format"); it != source.end() && !it->is_null()) {
-    if (!it->is_string()) {
-      throw std::runtime_error("capture format must be a string");
-    }
-    document.format = it->get<std::string>();
-  }
+  document.format = required_string(source, "format", "format");
   if (document.format != kCaptureFormat) {
     throw std::runtime_error("unsupported capture format: " + document.format);
   }
 
-  if (const auto it = source.find("format_version");
-      it != source.end() && !it->is_null()) {
-    if (!it->is_number_integer() && !it->is_number_unsigned()) {
-      throw std::runtime_error("capture format_version must be an integer");
-    }
-    document.format_version = it->get<uint32_t>();
-  }
+  document.format_version = required_u32(source, "format_version",
+                                          "format_version");
   if (document.format_version != kCaptureFormatVersion) {
     throw std::runtime_error("unsupported capture format_version: " +
                              std::to_string(document.format_version));
   }
 
-  const auto api_it = source.find("api");
-  if (api_it == source.end() || !api_it->is_string()) {
-    throw std::runtime_error("capture document is missing a string api field");
-  }
-  const std::string api_name = api_it->get<std::string>();
+  const std::string api_name = required_string(source, "api", "api");
   Api api = Api::Unknown;
   if (!api_from_string(api_name, api)) {
     throw std::runtime_error("unsupported capture api: " + api_name);
   }
   document.api = api;
 
-  if (const auto it = source.find("adapter"); it != source.end() && !it->is_null()) {
-    document.adapter = adapter_from_json(*it);
+  document.adapter = adapter_from_json(require_field(source, "adapter", "adapter"));
+
+  document.frame = frame_from_json(require_field(source, "frame", "frame"));
+
+  const nlohmann::json& resources = require_field(source, "resources", "resources");
+  if (!resources.is_array()) {
+    throw std::runtime_error("capture resources must be an array");
   }
-  if (const auto it = source.find("frame"); it != source.end() && !it->is_null()) {
-    document.frame = frame_from_json(*it);
+  for (const auto& item : resources) {
+    document.resources.push_back(resource_from_json(item));
   }
 
-  if (const auto it = source.find("resources"); it != source.end() && !it->is_null()) {
-    if (!it->is_array()) {
-      throw std::runtime_error("capture resources must be an array");
-    }
-    for (const auto& item : *it) {
-      document.resources.push_back(resource_from_json(item));
-    }
+  const nlohmann::json& events = require_field(source, "events", "events");
+  if (!events.is_array()) {
+    throw std::runtime_error("capture events must be an array");
   }
-  if (const auto it = source.find("events"); it != source.end() && !it->is_null()) {
-    if (!it->is_array()) {
-      throw std::runtime_error("capture events must be an array");
-    }
-    for (const auto& item : *it) {
-      document.events.push_back(event_from_json(item));
-    }
+  for (const auto& item : events) {
+    document.events.push_back(event_from_json(item));
   }
-  if (const auto it = source.find("warnings"); it != source.end() && !it->is_null()) {
-    if (!it->is_array()) {
-      throw std::runtime_error("capture warnings must be an array");
-    }
-    for (const auto& item : *it) {
-      if (!item.is_string()) {
-        throw std::runtime_error("capture warnings must contain strings");
-      }
-      document.warnings.push_back(item.get<std::string>());
-    }
+
+  const nlohmann::json& warnings = require_field(source, "warnings", "warnings");
+  if (!warnings.is_array()) {
+    throw std::runtime_error("capture warnings must be an array");
   }
-  if (const auto it = source.find("complete"); it != source.end() && !it->is_null()) {
-    if (!it->is_boolean()) {
-      throw std::runtime_error("capture complete must be a boolean");
+  for (const auto& item : warnings) {
+    if (!item.is_string()) {
+      throw std::runtime_error("capture warnings must contain strings");
     }
-    document.complete = it->get<bool>();
+    document.warnings.push_back(item.get<std::string>());
   }
+
+  document.complete = required_bool(source, "complete", "complete");
   return document;
 }
 

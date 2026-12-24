@@ -6,7 +6,10 @@
 
 #include <nlohmann/json.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -29,8 +32,14 @@ namespace {
 class TempDir {
  public:
   explicit TempDir(const std::string& name) {
+    static std::atomic<uint64_t> counter{0};
+    const uint64_t sequence = counter.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t stamp = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
     std::error_code ec;
-    path_ = fs::temp_directory_path(ec) / ("perfcattle_task3_" + name);
+    path_ = fs::temp_directory_path(ec) /
+            ("perfcattle_task3_" + name + "_" + std::to_string(stamp) + "_" +
+             std::to_string(sequence));
     fs::remove_all(path_, ec);
     fs::create_directories(path_, ec);
     EXPECT_FALSE(ec) << "failed to create temp dir: " << ec.message();
@@ -372,7 +381,7 @@ TEST(CaptureReader, UnknownRecordTypeIsSkippedWithWarning) {
   write_file(dir.path() / "capture.pccap", binary);
 
   const CaptureDocument doc = CaptureReader::read(dir.path());
-  EXPECT_TRUE(doc.complete);
+  EXPECT_FALSE(doc.complete);
   ASSERT_EQ(doc.resources.size(), 1u);
   EXPECT_EQ(doc.resources[0].name, "albedo");
   ASSERT_EQ(doc.events.size(), 1u);
@@ -380,6 +389,7 @@ TEST(CaptureReader, UnknownRecordTypeIsSkippedWithWarning) {
   EXPECT_EQ(doc.events[0].details.at("vertices"), 3);
   EXPECT_TRUE(has_warning_containing(doc, "unknown record type") ||
               has_warning_containing(doc, "42"));
+  EXPECT_TRUE(has_warning_containing(doc, "adapter and frame metadata"));
 }
 
 TEST(CaptureReader, UnknownJsonFieldsInSidecarAreTolerated) {
@@ -424,12 +434,13 @@ TEST(CaptureReader, UnknownJsonFieldsInBinaryRecordsAreTolerated) {
   write_file(dir.path() / "capture.pccap", binary);
 
   const CaptureDocument doc = CaptureReader::read(dir.path());
-  EXPECT_TRUE(doc.complete);
+  EXPECT_FALSE(doc.complete);
   ASSERT_EQ(doc.resources.size(), 1u);
   EXPECT_EQ(doc.resources[0].kind, "texture2d");
   ASSERT_EQ(doc.events.size(), 1u);
   EXPECT_EQ(doc.events[0].kind, "dispatch");
   EXPECT_EQ(doc.events[0].details.at("groups_x"), 4);
+  EXPECT_TRUE(has_warning_containing(doc, "adapter and frame metadata"));
 }
 
 TEST(CaptureReader, InvalidMagicThrows) {
@@ -476,3 +487,298 @@ TEST(CaptureReader, UnsupportedSidecarVersionThrows) {
 
   EXPECT_THROW(CaptureReader::read(dir.path()), std::runtime_error);
 }
+
+TEST(CaptureWriter, OpenRejectsUnsupportedApi) {
+  TempDir dir("unsupported_writer_api");
+  CaptureWriter writer;
+  EXPECT_FALSE(writer.open(dir.path(), Api::Unknown));
+  EXPECT_FALSE(writer.last_error().empty());
+  EXPECT_FALSE(writer.open(dir.path(), static_cast<Api>(99)));
+  EXPECT_FALSE(writer.is_open());
+}
+
+TEST(CaptureReader, TruncatedHeaderIsReportedIncomplete) {
+  TempDir dir("truncated_header");
+  std::string binary = make_header(1, 1);
+  binary.resize(10);  // magic + partial format version
+  write_file(dir.path() / "capture.pccap", binary);
+
+  const CaptureDocument doc = CaptureReader::read(dir.path());
+  EXPECT_FALSE(doc.complete);
+  ASSERT_FALSE(doc.warnings.empty());
+  EXPECT_TRUE(has_warning_containing(doc, "truncated"));
+  EXPECT_TRUE(has_warning_containing(doc, "adapter and frame metadata"));
+}
+
+TEST(CaptureReader, TrailingBytesAfterEndAreReportedIncomplete) {
+  TempDir dir("trailing_bytes");
+  write_sample_capture(dir.path());
+
+  const fs::path binary_path = dir.path() / "capture.pccap";
+  std::string binary = read_file(binary_path);
+  binary.append("trailing-garbage");
+  write_file(binary_path, binary);
+
+  const CaptureDocument doc = CaptureReader::read(dir.path());
+  EXPECT_FALSE(doc.complete);
+  EXPECT_TRUE(has_warning_containing(doc, "trailing"));
+  EXPECT_EQ(doc.resources.size(), 1u);
+  EXPECT_EQ(doc.events.size(), 1u);
+}
+
+TEST(CaptureReader, MissingSidecarIsIncompleteAndWarns) {
+  TempDir dir("missing_sidecar");
+  write_sample_capture(dir.path());
+
+  const fs::path sidecar_path = dir.path() / "capture.json";
+  std::error_code ec;
+  fs::remove(sidecar_path, ec);
+  ASSERT_FALSE(fs::exists(sidecar_path));
+
+  const CaptureDocument doc = CaptureReader::read(dir.path());
+  EXPECT_FALSE(doc.complete);
+  EXPECT_TRUE(has_warning_containing(doc, "capture sidecar missing"));
+  EXPECT_TRUE(has_warning_containing(doc, "adapter and frame metadata"));
+  // Records read from the binary are preserved.
+  ASSERT_EQ(doc.resources.size(), 1u);
+  EXPECT_EQ(doc.resources[0].name, "albedo");
+  ASSERT_EQ(doc.events.size(), 1u);
+  EXPECT_EQ(doc.events[0].kind, "draw");
+  // Adapter/frame metadata is not available in the binary format.
+  EXPECT_EQ(doc.adapter.vendor_id, 0u);
+  EXPECT_EQ(doc.frame.index, 0u);
+}
+
+TEST(CaptureReader, SidecarApiMismatchWithBinaryThrows) {
+  TempDir dir("sidecar_api_mismatch");
+  write_sample_capture(dir.path());
+
+  const fs::path sidecar_path = dir.path() / "capture.json";
+  nlohmann::json sidecar = nlohmann::json::parse(read_file(sidecar_path));
+  sidecar["api"] = "vulkan";
+  {
+    std::ofstream out(sidecar_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.good());
+    out << sidecar.dump(2);
+  }
+
+  EXPECT_THROW(CaptureReader::read(dir.path()), std::runtime_error);
+}
+
+TEST(CaptureReader, RejectsRegularFileNotNamedCapturePccap) {
+  TempDir dir("regular_file");
+  const fs::path other = dir.path() / "other.bin";
+  write_file(other, "not a capture");
+
+  EXPECT_THROW(CaptureReader::read(other), std::runtime_error);
+}
+
+namespace {
+
+nlohmann::json make_valid_document_json() {
+  CaptureDocument document;
+  document.api = Api::D3D11;
+  document.adapter = AdapterInfo{1, 2, "Synthetic GPU"};
+  document.frame = FrameInfo{0, 10, 20};
+  document.resources.push_back(make_texture_resource());
+  EventRecord event;
+  event.index = 0;
+  event.kind = "draw";
+  event.name = "draw";
+  event.timestamp_ns = 15;
+  document.events.push_back(event);
+  document.complete = true;
+  return perfcattle::to_json(document);
+}
+
+}  // namespace
+
+TEST(CaptureSchema, DocumentFromJsonRequiresAllTopLevelFields) {
+  const char* fields[] = {"format",    "format_version", "api",
+                          "adapter",   "frame",          "resources",
+                          "events",    "warnings",       "complete"};
+  for (const char* field : fields) {
+    nlohmann::json missing = make_valid_document_json();
+    missing.erase(field);
+    EXPECT_THROW(perfcattle::document_from_json(missing), std::runtime_error)
+        << "missing field: " << field;
+
+    nlohmann::json nulled = make_valid_document_json();
+    nulled[field] = nullptr;
+    EXPECT_THROW(perfcattle::document_from_json(nulled), std::runtime_error)
+        << "null field: " << field;
+  }
+}
+
+TEST(CaptureSchema, DocumentFromJsonRejectsWrongTypesAndRanges) {
+  const auto rejects = [](void (*mutate)(nlohmann::json&), const char* label) {
+    nlohmann::json document = make_valid_document_json();
+    mutate(document);
+    EXPECT_THROW(perfcattle::document_from_json(document), std::runtime_error)
+        << label;
+  };
+  rejects([](nlohmann::json& d) { d["format"] = 123; }, "format int");
+  rejects([](nlohmann::json& d) { d["format"] = "other"; }, "format other");
+  rejects([](nlohmann::json& d) { d["format_version"] = "1"; },
+          "format_version string");
+  rejects([](nlohmann::json& d) { d["format_version"] = true; },
+          "format_version bool");
+  rejects([](nlohmann::json& d) { d["format_version"] = 2; },
+          "format_version 2");
+  rejects([](nlohmann::json& d) { d["api"] = 5; }, "api int");
+  rejects([](nlohmann::json& d) { d["api"] = "metal"; }, "api metal");
+  rejects([](nlohmann::json& d) { d["adapter"] = nlohmann::json::array(); },
+          "adapter array");
+  rejects([](nlohmann::json& d) { d["frame"] = "frame"; }, "frame string");
+  rejects([](nlohmann::json& d) { d["resources"] = nlohmann::json::object(); },
+          "resources object");
+  rejects([](nlohmann::json& d) { d["events"] = "events"; }, "events string");
+  rejects([](nlohmann::json& d) { d["warnings"] = "warnings"; },
+          "warnings string");
+  rejects([](nlohmann::json& d) { d["warnings"] = nlohmann::json::array({1}); },
+          "warnings item int");
+  rejects([](nlohmann::json& d) { d["complete"] = "true"; },
+          "complete string");
+  rejects([](nlohmann::json& d) { d["complete"] = 1; }, "complete int");
+}
+
+TEST(CaptureSchema, AdapterAndFrameRequireFieldsAndRanges) {
+  nlohmann::json adapter = {{"vendor_id", 1},
+                            {"device_id", 2},
+                            {"description", "gpu"}};
+  nlohmann::json missing_vendor = adapter;
+  missing_vendor.erase("vendor_id");
+  EXPECT_THROW(perfcattle::adapter_from_json(missing_vendor),
+               std::runtime_error);
+  nlohmann::json null_vendor = adapter;
+  null_vendor["vendor_id"] = nullptr;
+  EXPECT_THROW(perfcattle::adapter_from_json(null_vendor), std::runtime_error);
+  nlohmann::json negative_vendor = adapter;
+  negative_vendor["vendor_id"] = -1;
+  EXPECT_THROW(perfcattle::adapter_from_json(negative_vendor),
+               std::runtime_error);
+  nlohmann::json overflow_vendor = adapter;
+  overflow_vendor["vendor_id"] = 4294967296ULL;
+  EXPECT_THROW(perfcattle::adapter_from_json(overflow_vendor),
+               std::runtime_error);
+  nlohmann::json missing_description = adapter;
+  missing_description.erase("description");
+  EXPECT_THROW(perfcattle::adapter_from_json(missing_description),
+               std::runtime_error);
+
+  nlohmann::json frame = {{"index", 0}, {"begin_ns", 0}, {"end_ns", 0}};
+  nlohmann::json missing_begin = frame;
+  missing_begin.erase("begin_ns");
+  EXPECT_THROW(perfcattle::frame_from_json(missing_begin), std::runtime_error);
+  nlohmann::json negative_begin = frame;
+  negative_begin["begin_ns"] = -1;
+  EXPECT_THROW(perfcattle::frame_from_json(negative_begin), std::runtime_error);
+  nlohmann::json overflow_index = frame;
+  overflow_index["index"] = 4294967296ULL;
+  EXPECT_THROW(perfcattle::frame_from_json(overflow_index), std::runtime_error);
+  nlohmann::json string_end = frame;
+  string_end["end_ns"] = "10";
+  EXPECT_THROW(perfcattle::frame_from_json(string_end), std::runtime_error);
+}
+
+TEST(CaptureSchema, ResourceRecordRequiresIdAndKind) {
+  nlohmann::json resource = {{"id", 1}, {"kind", "texture2d"}};
+  EXPECT_NO_THROW(perfcattle::resource_from_json(resource));
+
+  nlohmann::json missing_id = resource;
+  missing_id.erase("id");
+  EXPECT_THROW(perfcattle::resource_from_json(missing_id), std::runtime_error);
+
+  nlohmann::json null_id = resource;
+  null_id["id"] = nullptr;
+  EXPECT_THROW(perfcattle::resource_from_json(null_id), std::runtime_error);
+
+  nlohmann::json missing_kind = resource;
+  missing_kind.erase("kind");
+  EXPECT_THROW(perfcattle::resource_from_json(missing_kind), std::runtime_error);
+
+  nlohmann::json empty_kind = resource;
+  empty_kind["kind"] = "";
+  EXPECT_THROW(perfcattle::resource_from_json(empty_kind), std::runtime_error);
+
+  for (const char* bad : {"\"1\"", "-1", "true"}) {
+    nlohmann::json value = resource;
+    value["id"] = nlohmann::json::parse(bad);
+    EXPECT_THROW(perfcattle::resource_from_json(value), std::runtime_error)
+        << bad;
+  }
+
+  nlohmann::json overflow = resource;
+  overflow["id"] = 4294967296ULL;
+  EXPECT_THROW(perfcattle::resource_from_json(overflow), std::runtime_error);
+
+  nlohmann::json bad_width = resource;
+  bad_width["width"] = "1920";
+  EXPECT_THROW(perfcattle::resource_from_json(bad_width), std::runtime_error);
+
+  nlohmann::json bad_length = resource;
+  bad_length["length"] = -1;
+  EXPECT_THROW(perfcattle::resource_from_json(bad_length), std::runtime_error);
+
+  nlohmann::json bad_details = resource;
+  bad_details["details"] = nlohmann::json::array();
+  EXPECT_THROW(perfcattle::resource_from_json(bad_details), std::runtime_error);
+}
+
+TEST(CaptureSchema, EventRecordRequiresIndexKindTimestamp) {
+  nlohmann::json event = {{"index", 0}, {"kind", "draw"},
+                          {"timestamp_ns", 5}};
+  EXPECT_NO_THROW(perfcattle::event_from_json(event));
+
+  for (const char* field : {"index", "kind", "timestamp_ns"}) {
+    nlohmann::json missing = event;
+    missing.erase(field);
+    EXPECT_THROW(perfcattle::event_from_json(missing), std::runtime_error)
+        << field;
+
+    nlohmann::json nulled = event;
+    nulled[field] = nullptr;
+    EXPECT_THROW(perfcattle::event_from_json(nulled), std::runtime_error)
+        << field;
+  }
+
+  nlohmann::json empty_kind = event;
+  empty_kind["kind"] = "";
+  EXPECT_THROW(perfcattle::event_from_json(empty_kind), std::runtime_error);
+
+  nlohmann::json string_index = event;
+  string_index["index"] = "0";
+  EXPECT_THROW(perfcattle::event_from_json(string_index), std::runtime_error);
+
+  nlohmann::json overflow_index = event;
+  overflow_index["index"] = 4294967296ULL;
+  EXPECT_THROW(perfcattle::event_from_json(overflow_index), std::runtime_error);
+
+  nlohmann::json negative_timestamp = event;
+  negative_timestamp["timestamp_ns"] = -5;
+  EXPECT_THROW(perfcattle::event_from_json(negative_timestamp),
+               std::runtime_error);
+
+  nlohmann::json bad_details = event;
+  bad_details["details"] = "details";
+  EXPECT_THROW(perfcattle::event_from_json(bad_details), std::runtime_error);
+}
+
+TEST(CaptureSchema, GeneratesCrossLanguageFixtureWhenRequested) {
+  TempDir dir("cross_language_fixture");
+  const CaptureDocument doc = write_sample_capture(dir.path());
+  ASSERT_TRUE(doc.complete);
+
+  const char* fixture_dir = std::getenv("PERFCATTLE_FIXTURE_DIR");
+  if (fixture_dir == nullptr || *fixture_dir == '\0') {
+    return;
+  }
+  std::error_code ec;
+  fs::create_directories(fixture_dir, ec);
+  ASSERT_FALSE(ec) << ec.message();
+  fs::copy_file(dir.path() / "capture.json",
+                fs::path(fixture_dir) / "gpu_capture_v1.json",
+                fs::copy_options::overwrite_existing, ec);
+  ASSERT_FALSE(ec) << ec.message();
+}
+

@@ -1,0 +1,47 @@
+{
+  "adapter": {
+    "description": "Synthetic GPU",
+    "device_id": 9348,
+    "vendor_id": 4318
+  },
+  "api": "d3d11",
+  "complete": true,
+  "events": [
+    {
+      "details": {
+        "indices": 36,
+        "instances": 1,
+        "topology": "triangle_list",
+        "vertices": 0
+      },
+      "index": 0,
+      "kind": "draw",
+      "name": "draw indexed",
+      "timestamp_ns": 3000
+    }
+  ],
+  "format": "perfcattle-gpu-capture",
+  "format_version": 1,
+  "frame": {
+    "begin_ns": 1000,
+    "end_ns": 26000,
+    "index": 7
+  },
+  "resources": [
+    {
+      "depth": 1,
+      "details": {
+        "bind_flags": 32
+      },
+      "format": "DXGI_FORMAT_R8G8B8A8_UNORM",
+      "height": 1080,
+      "id": 1,
+      "kind": "texture2d",
+      "length": 0,
+      "name": "albedo",
+      "stride": 0,
+      "width": 1920
+    }
+  ],
+  "warnings": []
+}

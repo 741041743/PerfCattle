@@ -2,6 +2,7 @@
 
 import copy
 import json
+from pathlib import Path
 
 import pytest
 
@@ -184,6 +185,19 @@ def test_missing_required_top_level_field_is_error(field):
         (lambda d: d["events"][0].update(timestamp_ns=-5), "events[0].timestamp_ns"),
         (lambda d: d["events"][0].update(details="details"), "events[0].details"),
         (lambda d: d["events"][0].update(name=1), "events[0].name"),
+        (lambda d: d["adapter"].update(vendor_id=2**32), "adapter.vendor_id"),
+        (lambda d: d["adapter"].update(device_id=2**32), "adapter.device_id"),
+        (lambda d: d["frame"].update(index=2**32), "frame.index"),
+        (lambda d: d["frame"].update(begin_ns=2**64), "frame.begin_ns"),
+        (lambda d: d["frame"].update(end_ns=2**64), "frame.end_ns"),
+        (lambda d: d["resources"][0].update(id=2**32), "resources[0].id"),
+        (lambda d: d["resources"][0].update(width=2**32), "resources[0].width"),
+        (lambda d: d["resources"][0].update(height=2**32), "resources[0].height"),
+        (lambda d: d["resources"][0].update(depth=2**32), "resources[0].depth"),
+        (lambda d: d["resources"][0].update(length=2**64), "resources[0].length"),
+        (lambda d: d["resources"][0].update(stride=2**32), "resources[0].stride"),
+        (lambda d: d["events"][0].update(index=2**32), "events[0].index"),
+        (lambda d: d["events"][0].update(timestamp_ns=2**64), "events[0].timestamp_ns"),
     ],
 )
 def test_wrong_type_or_invalid_field_is_error(mutator, token):
@@ -192,6 +206,31 @@ def test_wrong_type_or_invalid_field_is_error(mutator, token):
     errors = validate_capture(doc)
     assert errors
     assert any(token in error for error in errors), errors
+
+
+def test_numeric_field_upper_bounds_are_accepted():
+    doc = make_document()
+    doc["adapter"] = {
+        "vendor_id": 2**32 - 1,
+        "device_id": 2**32 - 1,
+        "description": "",
+    }
+    doc["frame"] = {"index": 2**32 - 1, "begin_ns": 0, "end_ns": 2**64 - 1}
+    doc["resources"] = [{
+        "id": 2**32 - 1,
+        "kind": "buffer",
+        "width": 2**32 - 1,
+        "height": 2**32 - 1,
+        "depth": 2**32 - 1,
+        "length": 2**64 - 1,
+        "stride": 2**32 - 1,
+    }]
+    doc["events"] = [{
+        "index": 2**32 - 1,
+        "kind": "draw",
+        "timestamp_ns": 2**64 - 1,
+    }]
+    assert validate_capture(doc) == []
 
 
 def test_unknown_fields_are_tolerated():
@@ -343,3 +382,35 @@ def test_loaded_fixture_validates_and_summarizes(tmp_path):
     summary = summarize_capture(loaded)
     assert summary["draw_count"] == 2
     assert summary["resource_count"] == 2
+
+
+def test_native_generated_fixture_validates_and_summarizes():
+    """Validate the capture.json produced by the C++ CaptureWriter.
+
+    Regenerate with:
+      PERFCATTLE_FIXTURE_DIR=tests/fixtures \\
+        native/build/test_capture_schema --gtest_filter=*GeneratesCrossLanguageFixture*
+    (writes tests/fixtures/gpu_capture_v1.json from the C++ CaptureWriter)
+    """
+    fixture_path = Path(__file__).resolve().parent / "fixtures" / "gpu_capture_v1.json"
+    loaded = load_capture_json(fixture_path)
+    assert validate_capture(loaded) == []
+    summary = summarize_capture(loaded)
+    assert summary["format"] == CAPTURE_FORMAT
+    assert summary["format_version"] == CAPTURE_FORMAT_VERSION
+    assert summary["api"] == "d3d11"
+    assert summary["complete"] is True
+    assert summary["frame_index"] == 7
+    assert summary["frame_duration_ns"] == 25000
+    assert summary["resource_count"] == 1
+    assert summary["resource_counts"] == {"texture2d": 1}
+    assert summary["event_count"] == 1
+    assert summary["event_counts"] == {"draw": 1}
+    assert summary["draw_count"] == 1
+    assert summary["warning_count"] == 0
+    assert loaded["warnings"] == []
+    assert loaded["adapter"] == {
+        "vendor_id": 0x10DE,
+        "device_id": 0x2484,
+        "description": "Synthetic GPU",
+    }

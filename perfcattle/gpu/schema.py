@@ -39,6 +39,9 @@ SUPPORTED_APIS = ("d3d11", "vulkan", "gles", "d3d12")
 CAPTURE_BINARY_FILENAME = "capture.pccap"
 CAPTURE_SIDECAR_FILENAME = "capture.json"
 
+UINT32_MAX = 0xFFFFFFFF
+UINT64_MAX = 0xFFFFFFFFFFFFFFFF
+
 _REQUIRED_TOP_LEVEL_FIELDS = (
     "format",
     "format_version",
@@ -68,6 +71,7 @@ def _check_int(
     *,
     required: bool = True,
     minimum: int = 0,
+    maximum: int = UINT64_MAX,
 ) -> None:
     if key not in obj:
         if required:
@@ -78,6 +82,8 @@ def _check_int(
         errors.append(f"{path} must be an integer, got {type(value).__name__}")
     elif value < minimum:
         errors.append(f"{path} must be >= {minimum}, got {value}")
+    elif value > maximum:
+        errors.append(f"{path} must be <= {maximum}, got {value}")
 
 
 def _check_str(
@@ -118,8 +124,12 @@ def _validate_adapter(document: dict, errors: list[str]) -> None:
             f"adapter must be a JSON object, got {type(adapter).__name__}"
         )
         return
-    _check_int(adapter, "vendor_id", "adapter.vendor_id", errors)
-    _check_int(adapter, "device_id", "adapter.device_id", errors)
+    _check_int(
+        adapter, "vendor_id", "adapter.vendor_id", errors, maximum=UINT32_MAX
+    )
+    _check_int(
+        adapter, "device_id", "adapter.device_id", errors, maximum=UINT32_MAX
+    )
     _check_str(adapter, "description", "adapter.description", errors)
 
 
@@ -130,9 +140,9 @@ def _validate_frame(document: dict, errors: list[str]) -> None:
     if not isinstance(frame, dict):
         errors.append(f"frame must be a JSON object, got {type(frame).__name__}")
         return
-    _check_int(frame, "index", "frame.index", errors)
-    _check_int(frame, "begin_ns", "frame.begin_ns", errors)
-    _check_int(frame, "end_ns", "frame.end_ns", errors)
+    _check_int(frame, "index", "frame.index", errors, maximum=UINT32_MAX)
+    _check_int(frame, "begin_ns", "frame.begin_ns", errors, maximum=UINT64_MAX)
+    _check_int(frame, "end_ns", "frame.end_ns", errors, maximum=UINT64_MAX)
 
 
 def _validate_resource(resource: Any, index: int, errors: list[str]) -> None:
@@ -140,12 +150,19 @@ def _validate_resource(resource: Any, index: int, errors: list[str]) -> None:
     if not isinstance(resource, dict):
         errors.append(f"{prefix} must be a JSON object")
         return
-    _check_int(resource, "id", f"{prefix}.id", errors)
+    _check_int(resource, "id", f"{prefix}.id", errors, maximum=UINT32_MAX)
     _check_str(resource, "kind", f"{prefix}.kind", errors, allow_empty=False)
     _check_str(resource, "name", f"{prefix}.name", errors, required=False)
     _check_str(resource, "format", f"{prefix}.format", errors, required=False)
-    for key in ("width", "height", "depth", "length", "stride"):
-        _check_int(resource, key, f"{prefix}.{key}", errors, required=False)
+    for key in ("width", "height", "depth", "stride"):
+        _check_int(
+            resource, key, f"{prefix}.{key}", errors, required=False,
+            maximum=UINT32_MAX,
+        )
+    _check_int(
+        resource, "length", f"{prefix}.length", errors, required=False,
+        maximum=UINT64_MAX,
+    )
     _check_optional_object(resource, "details", f"{prefix}.details", errors)
 
 
@@ -154,9 +171,12 @@ def _validate_event(event: Any, index: int, errors: list[str]) -> None:
     if not isinstance(event, dict):
         errors.append(f"{prefix} must be a JSON object")
         return
-    _check_int(event, "index", f"{prefix}.index", errors)
+    _check_int(event, "index", f"{prefix}.index", errors, maximum=UINT32_MAX)
     _check_str(event, "kind", f"{prefix}.kind", errors, allow_empty=False)
-    _check_int(event, "timestamp_ns", f"{prefix}.timestamp_ns", errors)
+    _check_int(
+        event, "timestamp_ns", f"{prefix}.timestamp_ns", errors,
+        maximum=UINT64_MAX,
+    )
     _check_str(event, "name", f"{prefix}.name", errors, required=False)
     _check_optional_object(event, "details", f"{prefix}.details", errors)
 

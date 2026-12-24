@@ -25,6 +25,7 @@ uint32_t read_u32(const char* data) {
 
 struct BinaryParseResult {
   CaptureDocument document;
+  bool saw_header = false;
   bool saw_end = false;
   bool end_complete = false;
   bool integrity_ok = true;
@@ -82,6 +83,7 @@ BinaryParseResult parse_binary(const std::filesystem::path& binary_path,
                              binary_path.string() + "'");
   }
   result.document.api = api;
+  result.saw_header = true;
 
   uint64_t offset = 16;
   while (true) {
@@ -218,11 +220,25 @@ CaptureDocument CaptureReader::read(const std::filesystem::path& path) {
   }
 
   std::filesystem::path directory = path;
-  if (std::filesystem::is_regular_file(directory, ec) && !ec &&
-      directory.filename() == kCaptureBinaryFilename) {
-    directory = directory.parent_path();
+  std::error_code dir_ec;
+  if (!std::filesystem::is_directory(directory, dir_ec) || dir_ec) {
+    std::error_code file_ec;
+    if (std::filesystem::is_regular_file(directory, file_ec) && !file_ec) {
+      if (directory.filename() != kCaptureBinaryFilename) {
+        throw std::runtime_error(
+            "capture path is a regular file that is not " +
+            std::string(kCaptureBinaryFilename) + ": " + directory.string());
+      }
+      directory = directory.parent_path();
+      if (directory.empty()) {
+        directory = ".";
+      }
+    } else {
+      throw std::runtime_error("capture path is not a directory: " +
+                               path.string());
+    }
   }
-  if (!std::filesystem::is_directory(directory, ec) || ec) {
+  if (!std::filesystem::is_directory(directory, dir_ec) || dir_ec) {
     throw std::runtime_error("capture path is not a directory: " +
                              directory.string());
   }
@@ -274,6 +290,14 @@ CaptureDocument CaptureReader::read(const std::filesystem::path& path) {
                                sidecar_path.string() + "': " + error.what());
     }
 
+    if (binary.saw_header && document.api != binary.document.api) {
+      throw std::runtime_error(
+          "capture sidecar api '" + std::string(api_to_string(document.api)) +
+          "' does not match capture binary api '" +
+          std::string(api_to_string(binary.document.api)) + "' in '" +
+          directory.string() + "'");
+    }
+
     for (const std::string& warning : binary.parse_warnings) {
       document.warnings.push_back(warning);
     }
@@ -287,13 +311,16 @@ CaptureDocument CaptureReader::read(const std::filesystem::path& path) {
     }
   } else {
     document = binary.document;
-    document.complete = binary_complete;
+    /* The binary format only stores the API and records; adapter and frame
+     * metadata live exclusively in the JSON sidecar, so a capture without the
+     * sidecar cannot be considered complete. */
+    document.complete = false;
     for (const std::string& warning : binary.parse_warnings) {
       document.warnings.push_back(warning);
     }
     document.warnings.push_back(
-        "capture sidecar missing: capture.json not found; document "
-        "reconstructed from binary records");
+        "capture sidecar missing: capture.json not found; adapter and frame "
+        "metadata is unavailable; document reconstructed from binary records");
   }
 
   return document;
