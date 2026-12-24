@@ -9,6 +9,8 @@ import threading
 
 from logzero import logger
 
+from perfcattle.core import runtime_paths
+
 # Flask 的请求线程可能同时写入（例如切换语言与勾选指标），
 # 串行化「读-改-写」，避免后一次保存覆盖前一次。
 _SAVE_LOCK = threading.Lock()
@@ -17,7 +19,7 @@ _SAVE_LOCK = threading.Lock()
 class ApmSettingsCache:
     """Persist settings panel values across PerfCattle restarts."""
 
-    CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".perfcattle")
+    CONFIG_DIR = str(runtime_paths.config_dir())
     CACHE_PATH = os.path.join(CONFIG_DIR, "apm_settings.json")
     DEFAULTS = {
         "language": "cn",

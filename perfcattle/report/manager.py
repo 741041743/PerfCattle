@@ -32,10 +32,12 @@ class ReportManager:
 
     def get_repordir(self):
         """获取报告目录路径，不存在时自动创建"""
-        report_dir = os.path.join(os.getcwd(), "report")
-        if not os.path.exists(report_dir):
-            os.mkdir(report_dir)
-        return report_dir
+        from perfcattle.core.runtime_paths import report_dir
+
+        report_path = str(report_dir())
+        if not os.path.exists(report_path):
+            os.makedirs(report_path, exist_ok=True)
+        return report_path
 
     def _is_report_artifact(self, path):
         filename = os.path.basename(path)

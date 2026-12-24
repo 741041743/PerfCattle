@@ -8,11 +8,13 @@ import tempfile
 
 from logzero import logger
 
+from perfcattle.core import runtime_paths
+
 
 class ApmSelectionCache:
     """Persist selected device, package and process names across PerfCattle restarts."""
 
-    CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".perfcattle")
+    CONFIG_DIR = str(runtime_paths.config_dir())
     CACHE_PATH = os.path.join(CONFIG_DIR, "apm_selection.json")
 
     @staticmethod

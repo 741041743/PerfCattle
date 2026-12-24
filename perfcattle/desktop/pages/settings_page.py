@@ -229,7 +229,9 @@ class SettingsPage(QWidget):
             if store is not None:
                 report_dir = getattr(store, "report_dir", None)
         if not report_dir:
-            report_dir = os.path.join(os.getcwd(), "report")
+            from perfcattle.core.runtime_paths import report_dir as runtime_report_dir
+
+            report_dir = str(runtime_report_dir())
         self.report_dir_label.setText("报告目录: {}".format(report_dir))
 
     def _defaults(self):

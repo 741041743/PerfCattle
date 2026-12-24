@@ -35,7 +35,9 @@ FRAME_DEBUGGER_MAX_FRAMES = 10
 
 
 def _report_dir():
-    path = os.path.join(os.getcwd(), "report")
+    from perfcattle.core.runtime_paths import report_dir
+
+    path = str(report_dir())
     os.makedirs(path, exist_ok=True)
     return path
 

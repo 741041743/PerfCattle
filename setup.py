@@ -30,6 +30,9 @@ setuptools.setup(
     ],
     version=__version__,
     long_description=long_description,
+    extras_require={
+        "build": ["pyinstaller>=6"],
+    },
     python_requires=">=3.10",
     long_description_content_type="text/markdown",
     description="PerfCattle - Real-time collection tool for Android/iOS performance data.",

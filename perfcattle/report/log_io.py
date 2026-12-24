@@ -46,10 +46,12 @@ class LogIO:
 
     def _get_report_dir(self):
         """获取报告目录路径"""
-        report_dir = os.path.join(os.getcwd(), "report")
-        if not os.path.exists(report_dir):
-            os.mkdir(report_dir)
-        return report_dir
+        from perfcattle.core.runtime_paths import report_dir
+
+        path = str(report_dir())
+        if not os.path.exists(path):
+            os.makedirs(path, exist_ok=True)
+        return path
 
     def open_file(self, path, mode):
         """以生成器方式逐行读取文件"""

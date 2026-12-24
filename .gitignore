@@ -31,9 +31,11 @@ MANIFEST
 
 # PyInstaller
 #  Usually these files are written by a python script from a template
-#  before PyInstaller builds the exe, so as to inject date/other infos into it.
+#  before PyInstaller builds the exe, as to inject right infos into it.
 *.manifest
 *.spec
+!packaging/windows/*.spec
+packaging/windows/build/
 
 # Installer logs
 pip-log.txt

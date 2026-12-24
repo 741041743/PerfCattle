@@ -372,6 +372,26 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _frozen_bin_dirs() -> list[Path]:
+    """Directories that hold the native engine in a PyInstaller bundle.
+
+    The portable build keeps the native binaries under
+    ``_internal/native/gpu_engine`` (PyInstaller 6 ``sys._MEIPASS``). Older
+    layouts and manual copies next to the executable are also searched.
+    """
+    meipass = getattr(sys, "_MEIPASS", None)
+    frozen = getattr(sys, "frozen", False)
+    if not frozen and not meipass:
+        return []
+    dirs: list[Path] = []
+    if meipass:
+        dirs.append(Path(meipass) / "native" / "gpu_engine")
+    exe_dir = Path(sys.executable).resolve().parent
+    dirs.append(exe_dir / "_internal" / "native" / "gpu_engine")
+    dirs.append(exe_dir / "native" / "gpu_engine")
+    return dirs
+
+
 def _dedupe_paths(paths: Sequence[Path]) -> list[Path]:
     result: list[Path] = []
     seen = set()
@@ -473,10 +493,9 @@ class NativeGpuBridge:
         env_dir = self._env.get(_ENV_BIN_DIR)
         if env_dir:
             candidates.append(Path(env_dir))
+        candidates.extend(_frozen_bin_dirs())
         candidates.append(_repo_root() / "native" / "build")
         candidates.append(Path(__file__).resolve().parent)
-        if getattr(sys, "frozen", False):
-            candidates.append(Path(sys.executable).resolve().parent)
         candidates.append(Path(sys.executable).resolve().parent)
         candidates.append(Path.cwd() / "native" / "build")
         return _dedupe_paths(candidates)
@@ -536,17 +555,7 @@ class NativeGpuBridge:
         if env_hook:
             candidate = Path(env_hook)
             return candidate if candidate.is_file() else None
-        dirs: list[Path] = []
-        if self._bin_dir is not None:
-            dirs.append(self._bin_dir)
-        else:
-            env_dir = self._env.get(_ENV_BIN_DIR)
-            if env_dir:
-                dirs.append(Path(env_dir))
-            dirs.append(_repo_root() / "native" / "build")
-            dirs.append(Path(__file__).resolve().parent)
-            dirs.append(Path(sys.executable).resolve().parent)
-            dirs.append(Path.cwd() / "native" / "build")
+        dirs: list[Path] = list(self._bin_dirs())
         if self._capture_exe is not None:
             dirs.append(self._capture_exe.parent)
         if self._capture_command:

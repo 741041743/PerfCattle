@@ -1,0 +1,275 @@
+# build.ps1
+#
+# Builds the portable Windows PerfCattle desktop application:
+#   1. (optional) checks the native toolchain and builds native/gpu_engine
+#   2. runs PyInstaller with packaging/windows/perfcattle.spec
+#   3. verifies the portable layout (exe, _internal native engine, Qt plugin)
+#   4. runs the packaged --self-test smoke (writable runtime dirs + D3D11 probe)
+#   5. creates dist/PerfCattle-<version>-windows-x64.zip
+#
+# Usage (Windows PowerShell 5.1+):
+#   powershell -ExecutionPolicy Bypass -File packaging/windows/build.ps1
+#
+# Parameters:
+#   -SkipNativeBuild   Reuse existing native/build binaries
+#   -SkipSmoke         Skip launching the packaged --self-test
+#   -Configuration     CMake build type (default: Release)
+#
+# This script never signs the executable. Signing with signtool is a release
+# prerequisite documented in packaging/windows/README.md.
+
+param(
+    [switch]$SkipNativeBuild,
+    [switch]$SkipSmoke,
+    [string]$Configuration = "Release"
+)
+
+$ErrorActionPreference = 'Stop'
+
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = (Resolve-Path (Join-Path $ScriptDir '..\..')).Path
+$DistDir = Join-Path $RepoRoot 'dist'
+$WorkDir = Join-Path $ScriptDir 'build'
+$NativeBuildDir = Join-Path $RepoRoot 'native\build'
+$NativeBinaries = @(
+    'perfcattle_gpu.dll',
+    'perfcattle_gpu_hook.dll',
+    'gpu_capture.exe',
+    'gpu_replay.exe'
+)
+
+function Fail {
+    param([string]$Message)
+    Write-Host "ERROR: $Message" -ForegroundColor Red
+    exit 1
+}
+
+function Resolve-CommandPath {
+    param([string[]]$Candidates, [string]$Label)
+    foreach ($candidate in $Candidates) {
+        if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+    }
+    Fail "$Label not found. Tried: $($Candidates -join ', ')"
+}
+
+function Find-CMake {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if ($env:PC_CMAKE) { [void]$candidates.Add($env:PC_CMAKE) }
+    $cmds = @(Get-Command -Name 'cmake.exe' -CommandType Application -All -ErrorAction SilentlyContinue)
+    foreach ($cmd in $cmds) { if ($cmd.Source) { [void]$candidates.Add($cmd.Source) } }
+    [void]$candidates.Add('D:\tools\pypi_tools\cmake\data\bin\cmake.exe')
+    if ($env:ProgramFiles) { [void]$candidates.Add((Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe')) }
+    if (${env:ProgramFiles(x86)}) { [void]$candidates.Add((Join-Path ${env:ProgramFiles(x86)} 'CMake\bin\cmake.exe')) }
+    foreach ($candidate in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+        $null = & $candidate --version 2>&1
+        if ($LASTEXITCODE -eq 0) { return (Resolve-Path -LiteralPath $candidate).Path }
+    }
+    Fail 'CMake not found (install CMake >= 3.25 or set PC_CMAKE)'
+}
+
+function Find-Ninja {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if ($env:PC_NINJA) { [void]$candidates.Add($env:PC_NINJA) }
+    $cmds = @(Get-Command -Name 'ninja.exe' -CommandType Application -All -ErrorAction SilentlyContinue)
+    foreach ($cmd in $cmds) { if ($cmd.Source) { [void]$candidates.Add($cmd.Source) } }
+    [void]$candidates.Add('D:\tools\pypi_tools\bin\ninja.exe')
+    foreach ($candidate in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+        $null = & $candidate --version 2>&1
+        if ($LASTEXITCODE -eq 0) { return (Resolve-Path -LiteralPath $candidate).Path }
+    }
+    return $null
+}
+
+function Find-Python {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if ($env:PC_PYTHON) { [void]$candidates.Add($env:PC_PYTHON) }
+    $cmds = @(Get-Command -Name 'python.exe' -CommandType Application -All -ErrorAction SilentlyContinue)
+    foreach ($cmd in $cmds) { if ($cmd.Source) { [void]$candidates.Add($cmd.Source) } }
+    foreach ($candidate in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+        $null = & $candidate --version 2>&1
+        if ($LASTEXITCODE -eq 0) { return (Resolve-Path -LiteralPath $candidate).Path }
+    }
+    Fail 'Python not found (install Python 3.13 or set PC_PYTHON)'
+}
+
+Push-Location $RepoRoot
+try {
+    Write-Host "== PerfCattle Windows package build =="
+    Write-Host "Repository: $RepoRoot"
+
+    # --------------------------------------------------------- native engine
+    if (-not $SkipNativeBuild) {
+        $toolchainCheck = Join-Path $RepoRoot 'scripts\check_native_toolchain.ps1'
+        if (Test-Path -LiteralPath $toolchainCheck -PathType Leaf) {
+            Write-Host "`n-- Checking native toolchain"
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $toolchainCheck
+            if ($LASTEXITCODE -ne 0) {
+                Fail "native toolchain check failed (exit $LASTEXITCODE)"
+            }
+        }
+
+        $cmake = Find-CMake
+        $ninja = Find-Ninja
+        $zigCxx = Join-Path $RepoRoot 'scripts\zig-cxx.cmd'
+        $nativeSource = Join-Path $RepoRoot 'native\gpu_engine'
+
+        New-Item -ItemType Directory -Force -Path $NativeBuildDir | Out-Null
+        Write-Host "`n-- Configuring native GPU engine ($Configuration)"
+        $configureArgs = @(
+            '-S', $nativeSource,
+            '-B', $NativeBuildDir,
+            '-G', 'Ninja',
+            "-DCMAKE_BUILD_TYPE=$Configuration"
+        )
+        $cacheFile = Join-Path $NativeBuildDir 'CMakeCache.txt'
+        if (-not (Test-Path -LiteralPath $cacheFile -PathType Leaf)) {
+            if (Test-Path -LiteralPath $zigCxx -PathType Leaf) {
+                $configureArgs += "-DCMAKE_CXX_COMPILER=$zigCxx"
+            }
+            if ($ninja) {
+                $configureArgs += "-DCMAKE_MAKE_PROGRAM=$ninja"
+            }
+        }
+        & $cmake @configureArgs
+        if ($LASTEXITCODE -ne 0) { Fail "CMake configure failed (exit $LASTEXITCODE)" }
+
+        Write-Host "`n-- Building native GPU engine"
+        & $cmake --build $NativeBuildDir --config $Configuration
+        if ($LASTEXITCODE -ne 0) { Fail "CMake build failed (exit $LASTEXITCODE)" }
+    }
+    else {
+        Write-Host "`n-- Skipping native build (-SkipNativeBuild)"
+    }
+
+    foreach ($binary in $NativeBinaries) {
+        $path = Join-Path $NativeBuildDir $binary
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            Fail "native binary missing: $path (run without -SkipNativeBuild)"
+        }
+    }
+
+    # ---------------------------------------------------------- Python / PyInstaller
+    $python = Find-Python
+    $pyInstallerVersion = & $python -m PyInstaller --version 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Fail "PyInstaller is not installed for $python (pip install 'pyinstaller>=6')"
+    }
+    Write-Host "`n-- Python: $python"
+    Write-Host "-- PyInstaller: $pyInstallerVersion"
+
+    New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+    $specPath = Join-Path $ScriptDir 'perfcattle.spec'
+    if (-not (Test-Path -LiteralPath $specPath -PathType Leaf)) {
+        Fail "spec file missing: $specPath"
+    }
+
+    Write-Host "`n-- Running PyInstaller"
+    & $python -m PyInstaller $specPath --noconfirm --clean --distpath $DistDir --workpath $WorkDir
+    if ($LASTEXITCODE -ne 0) { Fail "PyInstaller failed (exit $LASTEXITCODE)" }
+
+    # ---------------------------------------------------------- layout verification
+    $appDir = Join-Path $DistDir 'PerfCattle'
+    $appExe = Join-Path $appDir 'PerfCattle.exe'
+    $internalDir = Join-Path $appDir '_internal'
+    $requiredFiles = @(
+        $appExe,
+        (Join-Path $internalDir 'native\gpu_engine\perfcattle_gpu.dll'),
+        (Join-Path $internalDir 'native\gpu_engine\perfcattle_gpu_hook.dll'),
+        (Join-Path $internalDir 'native\gpu_engine\gpu_capture.exe'),
+        (Join-Path $internalDir 'native\gpu_engine\gpu_replay.exe'),
+        (Join-Path $internalDir 'perfcattle\assets\adb\windows\adb.exe'),
+        (Join-Path $internalDir 'perfcattle\assets\unity\PerfCattleCapture.cs'),
+        (Join-Path $internalDir 'perfcattle\assets\report_template\android.html'),
+        (Join-Path $internalDir 'perfcattle\core\config.json'),
+        (Join-Path $internalDir 'assets\adb\windows\adb.exe'),
+        (Join-Path $internalDir 'assets\unity\PerfCattleCapture.cs')
+    )
+    $missing = New-Object System.Collections.Generic.List[string]
+    foreach ($file in $requiredFiles) {
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+            [void]$missing.Add($file)
+        }
+    }
+    $qtPlatforms = @(Get-ChildItem -LiteralPath $internalDir -Recurse -Filter 'qwindows.dll' -File -ErrorAction SilentlyContinue)
+    if ($qtPlatforms.Count -eq 0) {
+        [void]$missing.Add("$internalDir\...\platforms\qwindows.dll (Qt Windows platform plugin)")
+    }
+    if ($missing.Count -gt 0) {
+        Fail ("packaged layout is incomplete; missing:`n  " + ($missing -join "`n  "))
+    }
+    Write-Host "`n-- Layout verified: $appDir"
+
+    # ---------------------------------------------------------------- smoke test
+    $smokeOutput = Join-Path $WorkDir 'smoke-result.json'
+    if (-not $SkipSmoke) {
+        Write-Host "`n-- Running packaged self-test"
+        if (Test-Path -LiteralPath $smokeOutput) { Remove-Item -LiteralPath $smokeOutput -Force }
+        # PerfCattle.exe is a GUI-subsystem executable; PowerShell's call
+        # operator does not wait for GUI processes, so use Start-Process -Wait.
+        $smokeArgs = @('--self-test', '--self-test-output', ('"' + $smokeOutput + '"'))
+        $smokeProcess = Start-Process -FilePath $appExe -ArgumentList $smokeArgs -Wait -PassThru -NoNewWindow
+        $smokeExit = $smokeProcess.ExitCode
+        if ($smokeExit -ne 0) {
+            if (Test-Path -LiteralPath $smokeOutput) {
+                Write-Host (Get-Content -LiteralPath $smokeOutput -Raw)
+            }
+            Fail "packaged self-test failed (exit $smokeExit)"
+        }
+        if (-not (Test-Path -LiteralPath $smokeOutput -PathType Leaf)) {
+            Fail "packaged self-test did not write $smokeOutput"
+        }
+        $smoke = Get-Content -LiteralPath $smokeOutput -Raw | ConvertFrom-Json
+        if (-not $smoke.ok) {
+            Fail "packaged self-test reported ok=false: $(Get-Content -LiteralPath $smokeOutput -Raw)"
+        }
+        if ($smoke.gpu_probe.available -eq $true) {
+            Write-Host "-- GPU probe: D3D11 available"
+        }
+        else {
+            Write-Warning "GPU probe reported available=false on this machine: $($smoke.gpu_probe.error)"
+        }
+        Write-Host "-- Self-test result: $(Get-Content -LiteralPath $smokeOutput -Raw)"
+    }
+    else {
+        Write-Host "`n-- Skipping packaged self-test (-SkipSmoke)"
+    }
+
+    # ------------------------------------------------------------- portable zip
+    $versionText = & $python -c "from perfcattle import __version__; print(__version__)" 2>&1
+    if ($LASTEXITCODE -ne 0) { Fail "could not read perfcattle version: $versionText" }
+    $version = ([string]$versionText).Trim()
+    if ([string]::IsNullOrWhiteSpace($version)) { Fail 'perfcattle version is empty' }
+
+    $zipPath = Join-Path $DistDir ("PerfCattle-{0}-windows-x64.zip" -f $version)
+    if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+    $stage = Join-Path $WorkDir 'zip-stage'
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    Copy-Item -LiteralPath $appDir -Destination $stage -Recurse -Force
+    Write-Host "`n-- Creating portable zip"
+    Compress-Archive -Path (Join-Path $stage 'PerfCattle') -DestinationPath $zipPath -CompressionLevel Optimal -Force
+    if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
+        Fail "zip artifact was not created: $zipPath"
+    }
+
+    $zipSize = [math]::Round(((Get-Item -LiteralPath $zipPath).Length / 1MB), 1)
+    Write-Host ""
+    Write-Host "== Build complete =="
+    Write-Host "App:  $appExe"
+    Write-Host "Zip:  $zipPath ($zipSize MB)"
+    Write-Host "Smoke: $(if ($SkipSmoke) { 'skipped' } else { $smokeOutput })"
+    Write-Host "Note:  unsigned development artifact; Authenticode signing is a release prerequisite."
+    exit 0
+}
+finally {
+    Pop-Location
+}

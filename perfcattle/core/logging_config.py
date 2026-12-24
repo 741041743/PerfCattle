@@ -156,6 +156,10 @@ class TeeStdout:
 
 
 def default_log_path():
+    from perfcattle.core import runtime_paths
+
+    if runtime_paths.uses_data_home():
+        return str(runtime_paths.data_dir() / DEFAULT_LOG_DIR / DEFAULT_LOG_FILE)
     return os.path.join(os.getcwd(), DEFAULT_LOG_DIR, DEFAULT_LOG_FILE)
 
 
