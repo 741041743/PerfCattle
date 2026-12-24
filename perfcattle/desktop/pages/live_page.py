@@ -5,15 +5,19 @@ from logzero import logger
 from PySide6.QtCore import QThreadPool
 from PySide6.QtWidgets import (
     QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
     QGridLayout,
     QLabel,
     QLineEdit,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from perfcattle.application.models import CaptureOptions
+from perfcattle.desktop.widgets.gpu_capture_detail import GpuCaptureDetail
 from perfcattle.desktop.widgets.log_panel import LogPanel
 from perfcattle.desktop.widgets.metric_grid import MetricGrid
 from perfcattle.desktop.workers import ServiceWorker, format_exception
@@ -49,6 +53,8 @@ class LivePage(QWidget):
         self._unity_started_logged = False
         self._unity_terminal = False
         self._unity_failure_logged = False
+        self._gpu_in_flight = False
+        self._gpu_failure_logged = False
 
         self._build_ui()
         self._connect_controls()
@@ -126,6 +132,54 @@ class LivePage(QWidget):
 
         root.addWidget(controls)
 
+        gpu_panel = QWidget(self)
+        gpu_panel.setObjectName("liveGpuPanel")
+        gpu_grid = QGridLayout(gpu_panel)
+        gpu_grid.setContentsMargins(0, 0, 0, 0)
+        gpu_grid.setHorizontalSpacing(8)
+        gpu_grid.setVerticalSpacing(6)
+
+        self.gpu_exe_edit = QLineEdit(gpu_panel)
+        self.gpu_exe_edit.setObjectName("gpuExeEdit")
+        self.gpu_exe_edit.setPlaceholderText("目标程序路径 (.exe)")
+        self.gpu_browse_button = QPushButton("浏览…", gpu_panel)
+        self.gpu_browse_button.setObjectName("gpuBrowseButton")
+        self.gpu_args_edit = QLineEdit(gpu_panel)
+        self.gpu_args_edit.setObjectName("gpuArgsEdit")
+        self.gpu_args_edit.setPlaceholderText("参数 (可选)")
+        self.gpu_frames_spin = QSpinBox(gpu_panel)
+        self.gpu_frames_spin.setObjectName("gpuFramesSpin")
+        self.gpu_frames_spin.setRange(1, 120)
+        self.gpu_frames_spin.setValue(1)
+        self.gpu_timeout_spin = QDoubleSpinBox(gpu_panel)
+        self.gpu_timeout_spin.setObjectName("gpuTimeoutSpin")
+        self.gpu_timeout_spin.setRange(0.1, 300.0)
+        self.gpu_timeout_spin.setDecimals(1)
+        self.gpu_timeout_spin.setSingleStep(0.5)
+        self.gpu_timeout_spin.setValue(10.0)
+        self.gpu_timeout_spin.setSuffix(" s")
+        self.gpu_capture_button = QPushButton("GPU 抓帧", gpu_panel)
+        self.gpu_capture_button.setObjectName("gpuCaptureButton")
+
+        gpu_grid.addWidget(QLabel("GPU 目标", gpu_panel), 0, 0)
+        gpu_grid.addWidget(self.gpu_exe_edit, 0, 1)
+        gpu_grid.addWidget(self.gpu_browse_button, 0, 2)
+        gpu_grid.addWidget(QLabel("参数", gpu_panel), 0, 3)
+        gpu_grid.addWidget(self.gpu_args_edit, 0, 4)
+        gpu_grid.addWidget(QLabel("帧数", gpu_panel), 0, 5)
+        gpu_grid.addWidget(self.gpu_frames_spin, 0, 6)
+        gpu_grid.addWidget(QLabel("超时", gpu_panel), 0, 7)
+        gpu_grid.addWidget(self.gpu_timeout_spin, 0, 8)
+        gpu_grid.addWidget(self.gpu_capture_button, 0, 9)
+        gpu_grid.setColumnStretch(1, 2)
+        gpu_grid.setColumnStretch(4, 1)
+        root.addWidget(gpu_panel)
+
+        self.gpu_detail = GpuCaptureDetail(self)
+        self.gpu_detail.setObjectName("liveGpuDetail")
+        self.gpu_detail.setHidden(True)
+        root.addWidget(self.gpu_detail, 2)
+
         self.metric_grid = MetricGrid(self)
         root.addWidget(self.metric_grid, 3)
 
@@ -139,6 +193,8 @@ class LivePage(QWidget):
         self.start_button.clicked.connect(self.start_capture)
         self.stop_button.clicked.connect(self.stop_capture)
         self.unity_button.clicked.connect(self.capture_unity_frame)
+        self.gpu_browse_button.clicked.connect(self.browse_gpu_exe)
+        self.gpu_capture_button.clicked.connect(self.gpu_capture)
         self.device_combo.currentIndexChanged.connect(self._on_device_changed)
         self.platform_combo.currentTextChanged.connect(self._on_platform_changed)
 
@@ -627,6 +683,115 @@ class LivePage(QWidget):
             self._log("[错误] FrameDebugger 抓帧失败: {}".format(message))
             self._set_status("抓帧失败")
 
+    # -------------------------------------------------------- gpu frame capture
+
+    def browse_gpu_exe(self):
+        """Choose the GPU target executable (QFileDialog is monkeypatchable)."""
+        if self._reject_if_closed():
+            return ""
+        path, _selected = QFileDialog.getOpenFileName(
+            self,
+            "选择 GPU 目标程序",
+            "",
+            "可执行文件 (*.exe);;所有文件 (*)",
+        )
+        if path:
+            self.gpu_exe_edit.setText(str(path))
+        return str(path or "")
+
+    def gpu_capture(self):
+        """Run the desktop GPU capture flow in a worker thread."""
+        if self._reject_if_closed():
+            return
+        if self._gpu_in_flight:
+            return
+        exe = self.gpu_exe_edit.text().strip()
+        if not exe:
+            self._log("请选择 GPU 目标程序")
+            self._set_status("请选择 GPU 目标程序")
+            return
+        args = self.gpu_args_edit.text().strip()
+        frames = int(self.gpu_frames_spin.value())
+        timeout = float(self.gpu_timeout_spin.value())
+        self._gpu_in_flight = True
+        self._gpu_failure_logged = False
+        self.gpu_capture_button.setEnabled(False)
+        self._set_status("正在执行 GPU 抓帧…")
+        self._log("GPU 抓帧开始: {}".format(exe))
+        service = self._service
+
+        def task():
+            if self._closed or getattr(service, "is_closed", False):
+                raise RuntimeError("DesktopService is closed")
+            call = getattr(service, "gpu_capture_desktop_frame", None)
+            if callable(call):
+                return call(exe, args=args, frames=frames, timeout=timeout)
+            core = getattr(service, "core", None)
+            core_call = getattr(core, "gpu_capture_desktop_frame", None)
+            if not callable(core_call):
+                raise RuntimeError("GPU capture is unavailable")
+            return core_call(exe, args=args, frames=frames, timeout=timeout)
+
+        worker = self._run_worker(
+            task,
+            on_result=self._on_gpu_capture_result,
+            on_error=self._on_gpu_capture_error,
+        )
+        if worker is None:
+            self._gpu_in_flight = False
+            self.gpu_capture_button.setEnabled(True)
+
+    def _on_gpu_capture_result(self, capture):
+        if self._closed:
+            return
+        self._gpu_in_flight = False
+        self.gpu_capture_button.setEnabled(True)
+        if capture is None:
+            self._log("GPU 抓帧结果为空")
+            self._set_status("GPU 抓帧无结果")
+            return
+        capture_dir = self._field(capture, "capture_dir", "")
+        api = self._field(capture, "api", "")
+        summary = self._field(capture, "summary", {})
+        scene = self._field(capture, "scene", "")
+        archive_dir = self._field(capture, "archive_dir", "")
+        parts = ["GPU 抓帧完成"]
+        if capture_dir:
+            parts.append("目录: {}".format(capture_dir))
+        if scene:
+            parts.append("报告: {}".format(scene))
+        if api:
+            parts.append("API: {}".format(api))
+        if isinstance(summary, dict):
+            if summary.get("event_count") is not None:
+                parts.append("事件: {}".format(summary.get("event_count")))
+            if summary.get("draw_count") is not None:
+                parts.append("Draw: {}".format(summary.get("draw_count")))
+        if archive_dir:
+            parts.append("归档: {}".format(archive_dir))
+        self._log(" · ".join(parts))
+        self._set_status("GPU 抓帧完成")
+        try:
+            self.gpu_detail.set_capture(capture)
+            self.gpu_detail.setHidden(False)
+        except Exception:
+            logger.exception("failed to display GPU capture result")
+
+    def _on_gpu_capture_error(self, message):
+        if self._closed:
+            return
+        self._gpu_in_flight = False
+        self.gpu_capture_button.setEnabled(True)
+        if not self._gpu_failure_logged:
+            self._gpu_failure_logged = True
+            self._log("[错误] GPU 抓帧失败: {}".format(message))
+        self._set_status("GPU 抓帧失败")
+        try:
+            self.gpu_detail.show_error(str(message))
+            self.gpu_detail.setHidden(False)
+        except Exception:
+            logger.exception("failed to display GPU capture error")
+
     # ----------------------------------------------------------------- events
 
     @staticmethod
@@ -668,6 +833,8 @@ class LivePage(QWidget):
                 and self._unity_failure_logged
             ):
                 return
+            if payload.get("scope") == "gpu" and self._gpu_failure_logged:
+                return
             scope = payload.get("scope")
             message = (
                 payload.get("message")
@@ -677,7 +844,10 @@ class LivePage(QWidget):
             prefix = "[错误]" if not scope else "[错误:{}]".format(scope)
             self._log("{} {}".format(prefix, message))
         elif kind == "capture_progress":
-            self._on_capture_progress(payload)
+            if payload.get("scope") == "gpu":
+                self._on_gpu_capture_progress(payload)
+            else:
+                self._on_capture_progress(payload)
         elif kind == "unity_status":
             self._log("Unity 状态: {}".format(self._format_payload(payload)))
         elif kind == "report_complete":
@@ -693,6 +863,36 @@ class LivePage(QWidget):
             self._set_status(text)
         else:
             self._log("事件 {}: {}".format(kind, self._format_payload(payload)))
+
+    def _on_gpu_capture_progress(self, payload):
+        phase = str(payload.get("phase") or "")
+        label = payload.get("action") or "gpu_capture"
+        if phase == "started":
+            self._set_status("GPU 抓帧中…")
+        elif phase == "triggered":
+            frames = payload.get("frames", 1)
+            self._log("GPU 抓帧已触发 (frames={})".format(frames))
+            self._set_status("GPU 抓帧中…")
+        elif phase == "completed":
+            self._set_status("GPU 抓帧完成")
+        elif phase == "archived":
+            scene = payload.get("scene")
+            name = payload.get("name")
+            detail = str(scene or "")
+            if name:
+                detail = "{} / {}".format(detail, name) if detail else str(name)
+            self._log("GPU 抓帧已归档: {}".format(detail))
+            if scene:
+                self._set_status("GPU 抓帧完成 · {}".format(scene))
+        elif phase == "failed":
+            error = payload.get("error") or payload.get("message") or ""
+            if not self._gpu_failure_logged:
+                self._gpu_failure_logged = True
+                self._log("[错误] GPU 抓帧失败: {}".format(error))
+            self._set_status("GPU 抓帧失败")
+        else:
+            self._log("{}: {}".format(label, self._format_payload(payload)))
+            self._set_status("GPU 抓帧")
 
     def _on_capture_progress(self, payload):
         phase = str(payload.get("phase") or "")

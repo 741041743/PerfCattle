@@ -34,6 +34,7 @@ from perfcattle.desktop.workers import ServiceWorker, format_exception
 _CAPTURE_KIND_TITLES = {
     "frame": "帧调试器",
     "memory": "内存快照",
+    "gpu": "GPU 抓帧",
     "other": "其他",
 }
 

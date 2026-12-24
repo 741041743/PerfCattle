@@ -86,6 +86,9 @@ target_include_directories(perfcattle_gpu PUBLIC
 target_include_directories(perfcattle_gpu PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/common
   ${CMAKE_CURRENT_SOURCE_DIR}/control
+  ${CMAKE_CURRENT_SOURCE_DIR}/capture
+  ${CMAKE_CURRENT_SOURCE_DIR}/replay
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party
 )
 target_link_libraries(perfcattle_gpu PRIVATE
   perfcattle_gpu_common

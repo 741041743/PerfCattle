@@ -2,6 +2,7 @@
 
 #include "perfcattle_gpu.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -163,9 +164,9 @@ TEST(ReplayToJson, NonexistentCapturePathReturnsErrorWithLastError) {
   EXPECT_NE(std::string(error).find("not found"), std::string::npos);
 }
 
-TEST(ReplayToJson, ExistingRegularFileReturnsNotImplementedWithoutWritingOutput) {
-  const auto capture = temp_path("perfcattle_task2_existing_capture.pcgpu");
-  const auto output = temp_path("perfcattle_task2_replay_output.json");
+TEST(ReplayToJson, ExistingInvalidFileReturnsErrorWithoutWritingOutput) {
+  const auto capture = temp_path("perfcattle_task10_existing_capture.pcgpu");
+  const auto output = temp_path("perfcattle_task10_replay_output.json");
   std::error_code ec;
   std::filesystem::remove(capture, ec);
   std::filesystem::remove(output, ec);
@@ -180,9 +181,9 @@ TEST(ReplayToJson, ExistingRegularFileReturnsNotImplementedWithoutWritingOutput)
   const std::string output_str = output.string();
 
   EXPECT_EQ(pc_gpu_replay_to_json(capture_str.c_str(), output_str.c_str(), nullptr),
-            PC_ERR_NOT_IMPLEMENTED);
+            PC_ERR_INVALID_ARGUMENT);
   const char* error = non_empty_error();
-  EXPECT_NE(std::string(error).find("not implemented"), std::string::npos);
+  EXPECT_NE(std::string(error).find("invalid capture"), std::string::npos);
   EXPECT_FALSE(std::filesystem::exists(output));
 
   {
@@ -192,7 +193,7 @@ TEST(ReplayToJson, ExistingRegularFileReturnsNotImplementedWithoutWritingOutput)
   }
 
   EXPECT_EQ(pc_gpu_replay_to_json(capture_str.c_str(), output_str.c_str(), nullptr),
-            PC_ERR_NOT_IMPLEMENTED);
+            PC_ERR_INVALID_ARGUMENT);
 
   std::ifstream input(output, std::ios::binary);
   const std::string contents((std::istreambuf_iterator<char>(input)),
@@ -200,6 +201,65 @@ TEST(ReplayToJson, ExistingRegularFileReturnsNotImplementedWithoutWritingOutput)
   EXPECT_EQ(contents, "sentinel");
 
   std::filesystem::remove(capture, ec);
+  std::filesystem::remove(output, ec);
+}
+
+TEST(ReplayToJson, ValidCaptureExportsJsonWithReplaySection) {
+  const auto directory = temp_path("perfcattle_task10_valid_capture");
+  const auto output = temp_path("perfcattle_task10_valid_replay.json");
+  std::error_code ec;
+  std::filesystem::remove_all(directory, ec);
+  std::filesystem::remove(output, ec);
+  std::filesystem::create_directories(directory);
+
+  std::string pccap;
+  pccap.append("PCGPUCAP", 8);
+  auto append_u32 = [&pccap](uint32_t value) {
+    for (int shift = 0; shift < 32; shift += 8) {
+      pccap.push_back(static_cast<char>((value >> shift) & 0xFFu));
+    }
+  };
+  append_u32(1u);  // format version
+  append_u32(1u);  // api code: d3d11
+  const std::string end_payload = "{\"complete\":true}";
+  append_u32(4u);  // end record
+  append_u32(static_cast<uint32_t>(end_payload.size()));
+  pccap += end_payload;
+  {
+    std::ofstream file(directory / "capture.pccap",
+                       std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(file.good());
+    file.write(pccap.data(), static_cast<std::streamsize>(pccap.size()));
+  }
+  const std::string sidecar =
+      "{\"format\":\"perfcattle-gpu-capture\",\"format_version\":1,"
+      "\"api\":\"d3d11\",\"adapter\":{\"vendor_id\":0,\"device_id\":0,"
+      "\"description\":\"\"},\"frame\":{\"index\":0,\"begin_ns\":0,"
+      "\"end_ns\":10},\"resources\":[],\"events\":[],\"warnings\":[],"
+      "\"complete\":true}";
+  {
+    std::ofstream file(directory / "capture.json",
+                       std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(file.good());
+    file << sidecar;
+  }
+
+  const std::string directory_str = directory.string();
+  const std::string output_str = output.string();
+  ASSERT_EQ(pc_gpu_replay_to_json(directory_str.c_str(), output_str.c_str(),
+                                  nullptr),
+            PC_OK)
+      << pc_gpu_last_error();
+  EXPECT_STREQ(pc_gpu_last_error(), "");
+  ASSERT_TRUE(std::filesystem::exists(output));
+
+  std::ifstream input(output, std::ios::binary);
+  const std::string contents((std::istreambuf_iterator<char>(input)),
+                             std::istreambuf_iterator<char>());
+  EXPECT_NE(contents.find("\"replay\""), std::string::npos) << contents;
+  EXPECT_NE(contents.find("\"format\""), std::string::npos) << contents;
+
+  std::filesystem::remove_all(directory, ec);
   std::filesystem::remove(output, ec);
 }
 

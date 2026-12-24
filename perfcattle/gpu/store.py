@@ -1,0 +1,545 @@
+# -*- encoding: utf-8 -*-
+"""Archive layout and manifest helpers for GPU captures inside report scenes.
+
+Layout::
+
+    <report_dir>/<scene>/
+        result.json
+        gpu/
+            manifest.json
+            <capture_name>/
+                capture.pccap
+                capture.json
+                replay.json          (optional)
+
+Manifest entries are relative to the scene directory and validated again on
+read so a hand-edited manifest cannot escape ``gpu/``.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import time
+from pathlib import Path
+
+from logzero import logger
+
+from perfcattle.gpu.schema import (
+    CAPTURE_BINARY_FILENAME,
+    CAPTURE_FORMAT,
+    CAPTURE_FORMAT_VERSION,
+    CAPTURE_SIDECAR_FILENAME,
+    load_capture_json,
+    summarize_capture,
+)
+
+GPU_DIRNAME = "gpu"
+MANIFEST_FILENAME = "manifest.json"
+MANIFEST_VERSION = 1
+REPLAY_FILENAME = "replay.json"
+
+_SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def sanitize_component(value, fallback="capture") -> str:
+    """Return a path-safe single path component derived from ``value``."""
+    text = str(value or "").strip()
+    text = _SAFE_COMPONENT_RE.sub("_", text)
+    text = text.strip("._-")
+    if not text or text in (".", ".."):
+        return fallback
+    return text[:80]
+
+
+def is_safe_component(name) -> bool:
+    if not isinstance(name, str):
+        return False
+    if not name or name in (".", ".."):
+        return False
+    if any(char in name for char in "/\\:\0"):
+        return False
+    return True
+
+
+def scene_path(scene_dir) -> Path:
+    return Path(os.path.abspath(str(scene_dir)))
+
+
+def gpu_root(scene_dir) -> Path:
+    return scene_path(scene_dir) / GPU_DIRNAME
+
+
+def manifest_path(scene_dir) -> Path:
+    return gpu_root(scene_dir) / MANIFEST_FILENAME
+
+
+def _is_link(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    checker = getattr(os.path, "isjunction", None)
+    if checker is not None:
+        try:
+            return bool(checker(str(path)))
+        except OSError:
+            return True
+    return False
+
+
+def load_manifest(scene_dir) -> dict:
+    path = manifest_path(scene_dir)
+    try:
+        if not path.is_file() or path.is_symlink():
+            return {"version": MANIFEST_VERSION, "captures": []}
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {"version": MANIFEST_VERSION, "captures": []}
+    if not isinstance(data, dict):
+        return {"version": MANIFEST_VERSION, "captures": []}
+    captures = data.get("captures")
+    if not isinstance(captures, list):
+        captures = []
+    manifest = dict(data)
+    manifest["version"] = manifest.get("version", MANIFEST_VERSION)
+    manifest["captures"] = [entry for entry in captures if isinstance(entry, dict)]
+    return manifest
+
+
+def write_manifest(scene_dir, manifest: dict) -> Path:
+    root = gpu_root(scene_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / MANIFEST_FILENAME
+    payload = dict(manifest or {})
+    payload["version"] = payload.get("version", MANIFEST_VERSION)
+    payload["captures"] = list(payload.get("captures") or [])
+    temp = root / (MANIFEST_FILENAME + ".tmp")
+    try:
+        temp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temp, path)
+    except Exception:
+        try:
+            if temp.exists():
+                temp.unlink()
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def unique_capture_name(scene_dir, base: str) -> str:
+    stem = sanitize_component(base)
+    root = gpu_root(scene_dir)
+    candidate = stem
+    counter = 2
+    while True:
+        target = root / candidate
+        if not target.exists() and not target.is_symlink():
+            return candidate
+        candidate = "{}_{}".format(stem, counter)
+        counter += 1
+
+
+def capture_dir_path(scene_dir, name) -> Path | None:
+    if not is_safe_component(name):
+        return None
+    root = gpu_root(scene_dir)
+    candidate = root / name
+    try:
+        root_real = os.path.realpath(str(root))
+        candidate_real = os.path.realpath(str(candidate))
+    except OSError:
+        return None
+    if os.path.normcase(os.path.dirname(candidate_real)) != os.path.normcase(root_real):
+        return None
+    if _is_link(candidate):
+        return None
+    return candidate
+
+
+def resolve_capture_file(scene_dir, name) -> Path | None:
+    """Return the GPU capture JSON file for ``name`` inside ``gpu/`` or None.
+
+    ``replay.json`` is preferred when present because it carries both the
+    capture schema fields and the replay summary/warnings/thumbnail metadata.
+    """
+    directory = capture_dir_path(scene_dir, name)
+    if directory is None or not directory.is_dir():
+        return None
+    for filename in (REPLAY_FILENAME, CAPTURE_SIDECAR_FILENAME):
+        candidate = directory / filename
+        try:
+            if not candidate.is_file() or candidate.is_symlink():
+                continue
+            root_real = os.path.realpath(str(gpu_root(scene_dir)))
+            candidate_real = os.path.realpath(str(candidate))
+        except OSError:
+            continue
+        if os.path.normcase(os.path.dirname(candidate_real)) != os.path.normcase(
+            os.path.realpath(str(directory))
+        ):
+            continue
+        if not candidate_real.startswith(root_real + os.sep):
+            continue
+        return candidate
+    return None
+
+
+def _directory_size(directory: Path) -> int:
+    total = 0
+    try:
+        for path in directory.iterdir():
+            try:
+                if path.is_file() and not path.is_symlink():
+                    total += path.stat().st_size
+            except OSError:
+                continue
+    except OSError:
+        return 0
+    return total
+
+
+def _entry_from_directory(scene_dir, name: str) -> dict | None:
+    directory = capture_dir_path(scene_dir, name)
+    if directory is None or not directory.is_dir():
+        return None
+    json_path = None
+    for filename in (REPLAY_FILENAME, CAPTURE_SIDECAR_FILENAME):
+        candidate = directory / filename
+        if candidate.is_file() and not candidate.is_symlink():
+            json_path = candidate
+            break
+    summary = {}
+    document = {}
+    if json_path is not None:
+        try:
+            document = load_capture_json(json_path)
+            summary = summarize_capture(document)
+        except Exception:
+            document = {}
+            summary = {}
+    if (directory / CAPTURE_SIDECAR_FILENAME).is_file():
+        relative = "{}/{}/{}".format(GPU_DIRNAME, name, CAPTURE_SIDECAR_FILENAME)
+    elif json_path is not None:
+        relative = "{}/{}/{}".format(GPU_DIRNAME, name, json_path.name)
+    else:
+        relative = "{}/{}".format(GPU_DIRNAME, name)
+    try:
+        created_at = time.strftime(
+            "%Y-%m-%d %H:%M:%S",
+            time.localtime((directory / CAPTURE_SIDECAR_FILENAME).stat().st_mtime),
+        )
+    except OSError:
+        created_at = ""
+    return {
+        "name": name,
+        "size": _directory_size(directory),
+        "kind": "gpu",
+        "path": relative,
+        "api": summary.get("api") or document.get("api") or "",
+        "complete": bool(summary.get("complete", document.get("complete", False))),
+        "created_at": created_at,
+        "summary": summary,
+        "event_count": summary.get("event_count", 0),
+        "resource_count": summary.get("resource_count", 0),
+        "has_replay": (directory / REPLAY_FILENAME).is_file(),
+    }
+
+
+def list_gpu_report_captures(scene_dir) -> list[dict]:
+    """Return ``ReportData.captures``-shaped entries for GPU captures."""
+    manifest = load_manifest(scene_dir)
+    entries: list[dict] = []
+    seen = set()
+    for raw in manifest.get("captures", []):
+        name = raw.get("name")
+        if not is_safe_component(name) or name in seen:
+            continue
+        directory = capture_dir_path(scene_dir, name)
+        if directory is None or not directory.is_dir():
+            continue
+        built = _entry_from_directory(scene_dir, name)
+        if built is None:
+            continue
+        # Preserve manifest metadata when present, while trusting only safe
+        # resolved fields for paths and sizes.
+        for key in ("api", "complete", "created_at", "summary", "event_count", "resource_count"):
+            if key in raw and raw[key] not in (None, "", {}):
+                built[key] = raw[key]
+        built["name"] = name
+        built["path"] = "{}/{}/{}".format(
+            GPU_DIRNAME, name, CAPTURE_SIDECAR_FILENAME
+        ) if (directory / CAPTURE_SIDECAR_FILENAME).is_file() else built["path"]
+        entries.append(built)
+        seen.add(name)
+    # Fallback: discover capture directories even when the manifest is absent.
+    root = gpu_root(scene_dir)
+    try:
+        children = sorted(root.iterdir()) if root.is_dir() else []
+    except OSError:
+        children = []
+    for child in children:
+        if child.name in seen:
+            continue
+        if not child.is_dir() or _is_link(child):
+            continue
+        if not is_safe_component(child.name):
+            continue
+        built = _entry_from_directory(scene_dir, child.name)
+        if built is not None:
+            entries.append(built)
+            seen.add(child.name)
+    return entries
+
+
+def _read_summary(scene_dir, name: str, capture) -> dict:
+    if isinstance(getattr(capture, "summary", None), dict) and capture.summary:
+        return dict(capture.summary)
+    json_path = getattr(capture, "json_path", "")
+    for path in (json_path,):
+        if path:
+            try:
+                document = load_capture_json(path)
+                return summarize_capture(document)
+            except Exception:
+                pass
+    directory = capture_dir_path(scene_dir, name)
+    if directory is not None and directory.is_dir():
+        for filename in (REPLAY_FILENAME, CAPTURE_SIDECAR_FILENAME):
+            candidate = directory / filename
+            if candidate.is_file():
+                try:
+                    return summarize_capture(load_capture_json(candidate))
+                except Exception:
+                    pass
+    return {}
+
+
+def archive_gpu_capture(
+    scene_dir,
+    capture,
+    *,
+    name=None,
+    replay_document=None,
+    exe=None,
+    args=None,
+    extra=None,
+) -> dict:
+    """Copy a capture directory under ``<scene>/gpu/<name>/`` and update manifest."""
+    source = Path(os.path.abspath(str(capture.capture_dir)))
+    if not source.is_dir():
+        raise ValueError("GPU capture directory not found: {}".format(source))
+    if replay_document is None:
+        replay_document = getattr(capture, "replay", None)
+    scene = scene_path(scene_dir)
+    if not scene.is_dir():
+        raise ValueError("report scene directory not found: {}".format(scene))
+    root = gpu_root(scene)
+    root.mkdir(parents=True, exist_ok=True)
+    base = name if name else "gpu_{}".format(time.strftime("%Y%m%d_%H%M%S"))
+    dest_name = unique_capture_name(scene, base)
+    dest_dir = root / dest_name
+    dest_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        copied_any = False
+        for filename in (
+            CAPTURE_BINARY_FILENAME,
+            CAPTURE_SIDECAR_FILENAME,
+            REPLAY_FILENAME,
+        ):
+            src = source / filename
+            try:
+                if src.is_file() and not src.is_symlink():
+                    shutil.copy2(src, dest_dir / filename)
+                    copied_any = True
+            except OSError:
+                logger.debug("failed to copy GPU capture file %s", src, exc_info=True)
+        replay_path = getattr(capture, "replay_path", "") or ""
+        if replay_document is None and replay_path:
+            src = Path(str(replay_path))
+            try:
+                if src.is_file() and not src.is_symlink():
+                    shutil.copy2(src, dest_dir / REPLAY_FILENAME)
+                    copied_any = True
+            except OSError:
+                logger.debug("failed to copy GPU replay file %s", src, exc_info=True)
+        if replay_document is not None:
+            if isinstance(replay_document, dict) and not isinstance(
+                replay_document.get("replay"), dict
+            ):
+                # Accept a bare replay section by wrapping it in a valid
+                # capture document so replay.json can be loaded/validated.
+                base_document = None
+                sidecar = dest_dir / CAPTURE_SIDECAR_FILENAME
+                if sidecar.is_file():
+                    try:
+                        candidate = load_capture_json(sidecar)
+                        if isinstance(candidate, dict):
+                            base_document = dict(candidate)
+                    except Exception:
+                        base_document = None
+                if base_document is None:
+                    base_document = {
+                        "format": CAPTURE_FORMAT,
+                        "format_version": CAPTURE_FORMAT_VERSION,
+                        "api": getattr(capture, "api", "") or "d3d11",
+                        "adapter": {
+                            "vendor_id": 0,
+                            "device_id": 0,
+                            "description": "",
+                        },
+                        "frame": {"index": 0, "begin_ns": 0, "end_ns": 0},
+                        "resources": list(
+                            getattr(capture, "resources", []) or []
+                        ),
+                        "events": list(getattr(capture, "events", []) or []),
+                        "warnings": list(getattr(capture, "warnings", []) or []),
+                        "complete": bool(getattr(capture, "complete", False)),
+                    }
+                replay_document = {
+                    **base_document,
+                    "replay": dict(replay_document),
+                }
+            (dest_dir / REPLAY_FILENAME).write_text(
+                json.dumps(replay_document, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        if not copied_any and not (dest_dir / REPLAY_FILENAME).is_file():
+            raise ValueError(
+                "GPU capture directory has no capture files: {}".format(source)
+            )
+        summary = _read_summary(scene, dest_name, capture)
+        if not summary and (dest_dir / CAPTURE_SIDECAR_FILENAME).is_file():
+            try:
+                summary = summarize_capture(
+                    load_capture_json(dest_dir / CAPTURE_SIDECAR_FILENAME)
+                )
+            except Exception:
+                summary = {}
+        api = (
+            getattr(capture, "api", "")
+            or summary.get("api")
+            or ""
+        )
+        complete = bool(
+            getattr(capture, "complete", False)
+            or summary.get("complete", False)
+        )
+        created_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        if (dest_dir / CAPTURE_SIDECAR_FILENAME).is_file():
+            relative_path = "{}/{}/{}".format(
+                GPU_DIRNAME, dest_name, CAPTURE_SIDECAR_FILENAME
+            )
+        elif (dest_dir / REPLAY_FILENAME).is_file():
+            relative_path = "{}/{}/{}".format(
+                GPU_DIRNAME, dest_name, REPLAY_FILENAME
+            )
+        else:
+            relative_path = "{}/{}".format(GPU_DIRNAME, dest_name)
+        entry = {
+            "name": dest_name,
+            "kind": "gpu",
+            "path": relative_path,
+            "api": str(api or ""),
+            "complete": complete,
+            "created_at": created_at,
+            "exe": str(exe if exe is not None else (getattr(capture, "exe", "") or "")),
+            "args": str(args if args is not None else (getattr(capture, "args", "") or "")),
+            "session_id": getattr(capture, "session_id", 0) or 0,
+            "event_count": summary.get("event_count", 0),
+            "resource_count": summary.get("resource_count", 0),
+            "warning_count": summary.get("warning_count", len(getattr(capture, "warnings", []) or [])),
+            "summary": summary,
+            "has_replay": (dest_dir / REPLAY_FILENAME).is_file(),
+        }
+        if isinstance(extra, dict):
+            entry.update(extra)
+        manifest = load_manifest(scene)
+        manifest.setdefault("captures", []).append(entry)
+        write_manifest(scene, manifest)
+        return entry
+    except Exception:
+        try:
+            if dest_dir.is_dir():
+                shutil.rmtree(dest_dir, ignore_errors=True)
+        except OSError:
+            pass
+        raise
+
+
+def merge_gpu_captures(source_scene_dir, dest_scene_dir) -> int:
+    """Move all GPU captures from ``source_scene_dir`` into ``dest_scene_dir``."""
+    source = scene_path(source_scene_dir)
+    dest = scene_path(dest_scene_dir)
+    source_root = gpu_root(source)
+    if not source_root.is_dir() or _is_link(source_root):
+        return 0
+    dest_root = gpu_root(dest)
+    dest_root.mkdir(parents=True, exist_ok=True)
+    source_manifest = load_manifest(source)
+    names = []
+    for raw in source_manifest.get("captures", []):
+        name = raw.get("name")
+        if is_safe_component(name) and (source_root / name).is_dir():
+            names.append(name)
+    if not names:
+        try:
+            names = [
+                child.name
+                for child in sorted(source_root.iterdir())
+                if child.is_dir() and not _is_link(child) and is_safe_component(child.name)
+            ]
+        except OSError:
+            names = []
+    dest_manifest = load_manifest(dest)
+    existing = {entry.get("name") for entry in dest_manifest.get("captures", [])}
+    moved = 0
+    for name in names:
+        src_dir = capture_dir_path(source, name)
+        if src_dir is None or not src_dir.is_dir():
+            continue
+        stem = sanitize_component(name)
+        new_name = stem
+        counter = 2
+        while new_name in existing or (dest_root / new_name).exists():
+            new_name = "{}_{}".format(stem, counter)
+            counter += 1
+        dest_dir = dest_root / new_name
+        try:
+            shutil.move(str(src_dir), str(dest_dir))
+        except OSError:
+            logger.warning("failed to move GPU capture %s into %s", name, dest, exc_info=True)
+            continue
+        existing.add(new_name)
+        moved += 1
+        raw_entry = next(
+            (entry for entry in source_manifest.get("captures", []) if entry.get("name") == name),
+            None,
+        )
+        if raw_entry is not None:
+            entry = dict(raw_entry)
+            entry["name"] = new_name
+            if (dest_dir / CAPTURE_SIDECAR_FILENAME).is_file():
+                entry["path"] = "{}/{}/{}".format(
+                    GPU_DIRNAME, new_name, CAPTURE_SIDECAR_FILENAME
+                )
+            elif (dest_dir / REPLAY_FILENAME).is_file():
+                entry["path"] = "{}/{}/{}".format(
+                    GPU_DIRNAME, new_name, REPLAY_FILENAME
+                )
+            else:
+                entry["path"] = "{}/{}".format(GPU_DIRNAME, new_name)
+            dest_manifest.setdefault("captures", []).append(entry)
+        else:
+            built = _entry_from_directory(dest, new_name)
+            if built is not None:
+                dest_manifest.setdefault("captures", []).append(built)
+    if moved:
+        write_manifest(dest, dest_manifest)
+    return moved

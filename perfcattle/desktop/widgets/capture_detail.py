@@ -17,6 +17,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from perfcattle.desktop.widgets.gpu_capture_detail import GpuCaptureDetail
+from perfcattle.gpu.schema import (
+    CAPTURE_FORMAT,
+    load_capture_json,
+    require_valid_capture,
+)
+from perfcattle.gpu.store import resolve_capture_file
 from perfcattle.report.captures import capture_path, capture_data, frame_summary
 from perfcattle.unity.frame_analysis import analyze_frame_debugger
 
@@ -149,6 +156,8 @@ def _resolve_root(report):
 
 
 def _infer_kind(data):
+    if data.get("format") == CAPTURE_FORMAT:
+        return "gpu"
     if data.get("format") == "perfcattle-frame-debugger" or isinstance(
         data.get("events"), list
     ):
@@ -176,7 +185,14 @@ def load_capture(report, name, loader=None):
     """
     name = str(name or "")
     root, scene = _resolve_root(report)
-    path = capture_path(root, scene, name) if root and scene else None
+    unity_path = capture_path(root, scene, name) if root and scene else None
+    gpu_path = None
+    if unity_path is None and root and scene:
+        try:
+            gpu_path = resolve_capture_file(os.path.join(root, scene), name)
+        except Exception:
+            gpu_path = None
+    path = unity_path if unity_path is not None else gpu_path
     if path is None:
         raise CaptureAccessError("无法访问抓取文件: {}".format(name))
     if loader is not None:
@@ -187,6 +203,10 @@ def load_capture(report, name, loader=None):
             kind, data = None, loaded
         if isinstance(data, dict) and not kind:
             kind = _infer_kind(data)
+    elif gpu_path is not None:
+        data = load_capture_json(gpu_path)
+        require_valid_capture(data)
+        kind = "gpu"
     else:
         kind, data = capture_data(path)
     return kind, data, path
@@ -253,6 +273,11 @@ class CaptureDetail(QWidget):
         self.tabs.setObjectName("captureTabs")
         layout.addWidget(self.tabs, 1)
 
+        self.gpu_detail = GpuCaptureDetail(self)
+        self.gpu_detail.setObjectName("captureGpuDetail")
+        self.gpu_detail.setHidden(True)
+        layout.addWidget(self.gpu_detail, 1)
+
         self.clear()
 
     # --------------------------------------------------------------- public
@@ -275,6 +300,8 @@ class CaptureDetail(QWidget):
         self.preview_meta_label.setHidden(True)
         self.notes_label.setText("")
         self.notes_label.setHidden(True)
+        self.gpu_detail.clear()
+        self.gpu_detail.setHidden(True)
         self._clear_tabs()
 
     @property
@@ -374,6 +401,10 @@ class CaptureDetail(QWidget):
             self.tabs.removeTab(0)
             widget.deleteLater()
         self.tables = {}
+        if hasattr(self, "gpu_detail"):
+            self.gpu_detail.clear()
+            self.gpu_detail.setHidden(True)
+        self.tabs.setHidden(False)
 
     def _add_tab(self, key, title, headers, rows):
         table = _make_table(self.tabs)
@@ -394,12 +425,15 @@ class CaptureDetail(QWidget):
             self._render_frame(data)
         elif kind == "memory":
             self._render_memory(data)
+        elif kind == "gpu":
+            self._render_gpu(data)
         else:
             self._show_error("未知抓取类型: {}".format(kind))
             return
+        labels = {"frame": "帧调试器", "memory": "内存快照", "gpu": "GPU 抓帧"}
         self.status_label.setText(
             "{} · {}".format(
-                "帧调试器" if kind == "frame" else "内存快照",
+                labels.get(kind, kind),
                 self._name or "当前文档",
             )
         )
@@ -674,6 +708,26 @@ class CaptureDetail(QWidget):
             meta.append("事件 #{}".format(preview.get("event_index")))
         self.preview_meta_label.setText(" · ".join(meta))
         self.preview_meta_label.setHidden(not bool(meta))
+
+    # -------------------------------------------------------------------- gpu
+
+    def _render_gpu(self, data):
+        self.tabs.setHidden(True)
+        self.preview_label.clear()
+        self.preview_label.setHidden(True)
+        self.preview_meta_label.setText("")
+        self.preview_meta_label.setHidden(True)
+        self.notes_label.setText("")
+        self.notes_label.setHidden(True)
+        self.gpu_detail.set_document(data)
+        self.gpu_detail.setHidden(False)
+        self.summary = dict(self.gpu_detail.summary)
+        self.event_count = self.gpu_detail.events_table.rowCount()
+        self.tables = {
+            "events": self.gpu_detail.events_table,
+            "resources": self.gpu_detail.resources_table,
+        }
+        self.summary_label.setText(self.gpu_detail.summary_label.text())
 
     # ----------------------------------------------------------------- memory
 

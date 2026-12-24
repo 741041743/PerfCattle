@@ -5,6 +5,7 @@ desktop UI can drive the same application flows without starting a web server.
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 import shutil
@@ -56,6 +57,12 @@ from perfcattle.collector.network import Network
 from perfcattle.collector.thermal import ThermalSensor
 from perfcattle.core.platform import Platform
 from perfcattle.core.selection_cache import ApmSelectionCache
+from perfcattle.gpu.store import (
+    MANIFEST_FILENAME,
+    archive_gpu_capture,
+    list_gpu_report_captures,
+    merge_gpu_captures,
+)
 from perfcattle.device.manager import Devices
 from perfcattle.report.captures import SUFFIXES, capture_folder
 from perfcattle.report.manager import ReportStore
@@ -676,6 +683,7 @@ class PerfCattleService:
         unity=None,
         selection_cache=None,
         event_bus=None,
+        gpu_controller=None,
     ):
         self.devices = devices if devices is not None else Devices()
         self.store = store if store is not None else ReportStore()
@@ -685,6 +693,12 @@ class PerfCattleService:
         )
         self.events = event_bus if event_bus is not None else EventBus()
         self._lock = threading.RLock()
+        self._gpu_controller = gpu_controller
+        self._gpu_callback_bound = False
+        self._gpu_shutdown_done = False
+        self._pending_gpu_scenes = []
+        if gpu_controller is not None:
+            self._bind_gpu_controller(gpu_controller)
         self._condition = threading.Condition(self._lock)
         self._state = _STATE_IDLE
         self._session_seq = 0
@@ -1454,6 +1468,10 @@ class PerfCattleService:
             cores=cores,
             **ios_kwargs,
         )
+        try:
+            self._merge_pending_gpu_scenes(scene)
+        except Exception as exc:
+            logger.warning("merge pending GPU captures failed: %s", exc)
         return self._report_info_from_scene(
             scene,
             {
@@ -1610,6 +1628,13 @@ class PerfCattleService:
                         "kind": kind,
                     }
                 )
+
+        try:
+            captures.extend(
+                list_gpu_report_captures(os.path.join(report_dir, scene))
+            )
+        except Exception as exc:
+            logger.debug("load GPU captures failed for %s: %s", scene, exc)
 
         try:
             time_range = self.store.scene_time_range(scene)
@@ -1819,3 +1844,373 @@ class PerfCattleService:
             },
         )
         return result
+
+    # -------------------------------------------------------------- gpu
+
+    def _bind_gpu_controller(self, controller):
+        setter = getattr(controller, "set_event_callback", None)
+        if callable(setter):
+            try:
+                setter(self._on_gpu_event)
+            except Exception:
+                logger.exception("failed to bind GPU controller event callback")
+        self._gpu_callback_bound = True
+
+    def _get_gpu_controller(self):
+        with self._lock:
+            controller = self._gpu_controller
+            if controller is None:
+                from perfcattle.gpu.controller import GpuCaptureController
+
+                controller = GpuCaptureController(
+                    event_callback=self._on_gpu_event
+                )
+                self._gpu_controller = controller
+                self._gpu_callback_bound = True
+            elif not self._gpu_callback_bound:
+                self._bind_gpu_controller(controller)
+            self._gpu_shutdown_done = False
+            return controller
+
+    def _on_gpu_event(self, kind, payload):
+        self._publish(kind, payload)
+
+    def _publish_gpu_error_unless_emitted(self, action, exc, **fields):
+        if getattr(exc, "_perfcattle_gpu_event_emitted", False):
+            return
+        message = str(exc)
+        self._publish(
+            "error",
+            {
+                **fields,
+                "scope": "gpu",
+                "action": action,
+                "message": message,
+                "error": message,
+                "exception": type(exc).__name__,
+                "timestamp": time.time(),
+            },
+        )
+
+    def gpu_probe(self, api="d3d11"):
+        """Probe native GPU availability (currently D3D11 on Windows)."""
+        controller = self._get_gpu_controller()
+        try:
+            return controller.probe(api)
+        except Exception as exc:
+            self._publish_gpu_error_unless_emitted("gpu_probe", exc, api=api)
+            raise
+
+    def gpu_start_capture(self, exe, args="", options=None):
+        """Start a native GPU capture session (manual lifecycle)."""
+        controller = self._get_gpu_controller()
+        try:
+            return controller.start_desktop_capture(exe, args, options)
+        except Exception as exc:
+            self._publish_gpu_error_unless_emitted(
+                "gpu_capture", exc, exe=str(exe or "")
+            )
+            raise
+
+    def gpu_trigger_capture(self, session, frames=1):
+        """Trigger the active native GPU session to capture ``frames``."""
+        controller = self._get_gpu_controller()
+        try:
+            return controller.trigger(session, frames)
+        except Exception as exc:
+            self._publish_gpu_error_unless_emitted(
+                "gpu_capture",
+                exc,
+                session_id=getattr(session, "session_id", 0),
+                frames=frames,
+            )
+            raise
+
+    def gpu_stop_capture(self, session):
+        """Stop an active native GPU session and load its capture snapshot."""
+        controller = self._get_gpu_controller()
+        try:
+            return controller.stop(session)
+        except Exception as exc:
+            self._publish_gpu_error_unless_emitted(
+                "gpu_capture",
+                exc,
+                session_id=getattr(session, "session_id", 0),
+            )
+            raise
+
+    def gpu_capture_desktop_frame(
+        self,
+        exe,
+        args="",
+        frames=1,
+        timeout=10.0,
+        options=None,
+    ):
+        """Run the full desktop GPU capture flow and archive the capture.
+
+        The capture is stored under ``<report>/<scene>/gpu/<name>/``. If the
+        caller supplies ``options["scene"]`` it must be an existing report
+        scene; otherwise an active/just-finished APM scene is reused, or a
+        standalone ``gpu_<YYYYmmdd_HHMMSS>`` scene is created.
+
+        Emits ``capture_progress`` with ``scope: "gpu"`` for controller phases
+        plus ``phase: "archived"`` once the capture is stored, and ``error``
+        events (``scope: "gpu"``) on failures.
+        """
+        action = "gpu_capture"
+        opts = dict(options or {})
+        requested_scene = None
+        if opts.get("scene") is not None:
+            requested_scene = str(opts["scene"])
+            resolve_scene_dir(self._report_dir(), requested_scene)
+        controller = self._get_gpu_controller()
+        try:
+            capture = controller.capture_desktop_frame(
+                exe,
+                args=args,
+                frames=frames,
+                timeout=timeout,
+                options=opts,
+            )
+        except Exception as exc:
+            self._publish_gpu_error_unless_emitted(
+                action, exc, exe=str(exe or "")
+            )
+            raise
+        if (
+            capture is not None
+            and getattr(capture, "complete", False)
+            and getattr(capture, "replay", None) is None
+        ):
+            try:
+                replay_document = controller.replay_json(capture.capture_dir)
+            except Exception as exc:
+                self._publish_gpu_error_unless_emitted(
+                    "gpu_replay",
+                    exc,
+                    capture_dir=str(getattr(capture, "capture_dir", "")),
+                )
+                try:
+                    warnings = list(getattr(capture, "warnings", []) or [])
+                    warnings.append("replay export failed: {}".format(exc))
+                    capture.warnings = warnings
+                except Exception:
+                    pass
+            else:
+                capture.replay = replay_document
+        try:
+            entry = self._archive_gpu_capture(
+                capture,
+                exe=exe,
+                args=args,
+                options=opts,
+                scene_name=requested_scene,
+            )
+        except Exception as exc:
+            self._publish(
+                "capture_progress",
+                {
+                    "scope": "gpu",
+                    "phase": "failed",
+                    "action": action,
+                    "error": str(exc),
+                    "exe": str(exe or ""),
+                    "scene": requested_scene or "",
+                    "timestamp": time.time(),
+                },
+            )
+            self._publish(
+                "error",
+                {
+                    "scope": "gpu",
+                    "action": "gpu_archive",
+                    "message": str(exc),
+                    "error": str(exc),
+                    "exception": type(exc).__name__,
+                    "timestamp": time.time(),
+                },
+            )
+            raise
+        self._publish(
+            "capture_progress",
+            {
+                "scope": "gpu",
+                "phase": "archived",
+                "action": action,
+                "scene": capture.scene,
+                "name": capture.name,
+                "archive_dir": capture.archive_dir,
+                "manifest_path": os.path.join(
+                    self._report_dir(),
+                    capture.scene,
+                    "gpu",
+                    MANIFEST_FILENAME,
+                ),
+                "complete": bool(getattr(capture, "complete", False)),
+                "api": getattr(capture, "api", ""),
+                "summary": getattr(capture, "summary", {}),
+                "capture": capture,
+                "timestamp": time.time(),
+            },
+        )
+        return capture
+
+    def gpu_replay_json(self, capture_path):
+        """Export a GPU capture directory to replay JSON via gpu_replay."""
+        controller = self._get_gpu_controller()
+        try:
+            return controller.replay_json(capture_path)
+        except Exception as exc:
+            self._publish_gpu_error_unless_emitted(
+                "gpu_replay", exc, capture_path=str(capture_path)
+            )
+            raise
+
+    def gpu_shutdown(self):
+        """Stop active GPU sessions and release native resources. Idempotent."""
+        with self._lock:
+            controller = self._gpu_controller
+            if controller is None or self._gpu_shutdown_done:
+                return None
+            self._gpu_shutdown_done = True
+        try:
+            return controller.shutdown()
+        except Exception as exc:
+            logger.warning("GPU controller shutdown failed: %s", exc)
+            return None
+
+    def _create_standalone_gpu_scene(self, exe, options):
+        report_dir = self._report_dir()
+        os.makedirs(report_dir, exist_ok=True)
+        ctime = time.strftime("%Y-%m-%d-%H-%M-%S", time.localtime())
+        stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+        base = "gpu_{}".format(stamp)
+        scene = base
+        counter = 2
+        while True:
+            path = os.path.join(report_dir, scene)
+            if not os.path.exists(path) and not os.path.islink(path):
+                break
+            scene = "{}_{}".format(base, counter)
+            counter += 1
+        os.mkdir(path)
+        options = options if isinstance(options, dict) else {}
+        app = options.get("app") or os.path.basename(str(exe or "")) or "gpu"
+        devices = (
+            options.get("devices")
+            or options.get("device")
+            or "local"
+        )
+        result = {
+            "app": str(app),
+            "icon": "",
+            "platform": Platform.Windows,
+            "model": "gpu",
+            "devices": str(devices),
+            "ctime": ctime,
+            "video": 0,
+            "cores": 0,
+            "gpu_exe": str(exe or ""),
+        }
+        result_path = os.path.join(path, "result.json")
+        try:
+            with open(result_path, "w", encoding="utf-8") as fp:
+                json.dump(result, fp, ensure_ascii=False)
+        except Exception:
+            shutil.rmtree(path, ignore_errors=True)
+            raise
+        return scene
+
+    def _archive_gpu_capture(
+        self,
+        capture,
+        *,
+        exe=None,
+        args=None,
+        options=None,
+        scene_name=None,
+    ):
+        report_dir = self._report_dir()
+        options = options if isinstance(options, dict) else {}
+        with self._lock:
+            if scene_name is None:
+                if self._state == _STATE_RUNNING:
+                    active_scene = None
+                    session_info = self._session_info
+                    if session_info is not None:
+                        active_scene = getattr(session_info, "scene", None)
+                    if active_scene:
+                        try:
+                            resolve_scene_dir(report_dir, str(active_scene))
+                            scene_name = str(active_scene)
+                        except ValueError:
+                            scene_name = None
+                    if scene_name is None:
+                        scene_name = self._create_standalone_gpu_scene(exe, options)
+                        if scene_name not in self._pending_gpu_scenes:
+                            self._pending_gpu_scenes.append(scene_name)
+                else:
+                    candidate = None
+                    last_report = self._last_report
+                    if last_report is not None and getattr(last_report, "scene", None):
+                        candidate = last_report.scene
+                    if candidate is None:
+                        session_info = self._session_info
+                        if session_info is not None:
+                            candidate = getattr(session_info, "scene", None)
+                    if candidate:
+                        try:
+                            resolve_scene_dir(report_dir, str(candidate))
+                            scene_name = str(candidate)
+                        except ValueError:
+                            scene_name = None
+                    if scene_name is None:
+                        scene_name = self._create_standalone_gpu_scene(
+                            exe, options
+                        )
+            scene_dir = resolve_scene_dir(report_dir, scene_name)
+            entry = archive_gpu_capture(
+                scene_dir,
+                capture,
+                replay_document=getattr(capture, "replay", None),
+                exe=exe,
+                args=args,
+            )
+            capture.scene = scene_name
+            capture.name = entry["name"]
+            capture.archive_dir = os.path.join(
+                scene_dir, "gpu", entry["name"]
+            )
+            replay_path = os.path.join(capture.archive_dir, "replay.json")
+            if os.path.isfile(replay_path):
+                capture.replay_path = replay_path
+            return entry
+
+    def _merge_pending_gpu_scenes(self, scene):
+        with self._lock:
+            pending = list(self._pending_gpu_scenes)
+            self._pending_gpu_scenes.clear()
+        if not pending:
+            return
+        report_dir = self._report_dir()
+        dest_dir = os.path.join(report_dir, str(scene))
+        if not os.path.isdir(dest_dir):
+            with self._lock:
+                self._pending_gpu_scenes.extend(pending)
+            return
+        for pending_scene in pending:
+            pending_dir = os.path.join(report_dir, pending_scene)
+            if not os.path.isdir(pending_dir):
+                continue
+            try:
+                merge_gpu_captures(pending_dir, dest_dir)
+                shutil.rmtree(pending_dir, ignore_errors=True)
+            except Exception as exc:
+                logger.warning(
+                    "failed to merge pending GPU scene %s into %s: %s",
+                    pending_scene,
+                    scene,
+                    exc,
+                )
+

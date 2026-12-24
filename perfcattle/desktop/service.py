@@ -157,6 +157,43 @@ class DesktopService(QObject):
         self._require_open("capture_unity_frame")
         return self._core.capture_unity_frame(frames=frames, timeout=timeout)
 
+    def gpu_probe(self, api="d3d11"):
+        self._require_open("gpu_probe")
+        return self._core.gpu_probe(api)
+
+    def gpu_start_capture(self, exe, args="", options=None):
+        self._require_open("gpu_start_capture")
+        return self._core.gpu_start_capture(exe, args, options)
+
+    def gpu_trigger_capture(self, session, frames=1):
+        self._require_open("gpu_trigger_capture")
+        return self._core.gpu_trigger_capture(session, frames)
+
+    def gpu_stop_capture(self, session):
+        self._require_open("gpu_stop_capture")
+        return self._core.gpu_stop_capture(session)
+
+    def gpu_capture_desktop_frame(
+        self, exe, args="", frames=1, timeout=10.0, options=None
+    ):
+        self._require_open("gpu_capture_desktop_frame")
+        result = self._core.gpu_capture_desktop_frame(
+            exe, args=args, frames=frames, timeout=timeout, options=options
+        )
+        if self._closed:
+            # close() ran while the GPU capture was in flight; best-effort
+            # GPU shutdown has already been scheduled, so reject the result.
+            raise RuntimeError("DesktopService is closed")
+        return result
+
+    def gpu_replay_json(self, capture_path):
+        self._require_open("gpu_replay_json")
+        return self._core.gpu_replay_json(capture_path)
+
+    def gpu_shutdown(self):
+        self._require_open("gpu_shutdown")
+        return self._core.gpu_shutdown()
+
     def list_reports(self):
         self._require_open("list_reports")
         return self._core.list_reports()
@@ -218,6 +255,27 @@ class DesktopService(QObject):
         except Exception:
             logger.exception("failed to schedule capture stop on shutdown")
 
+    def _schedule_gpu_shutdown(self):
+        core = self._core
+        shutdown = getattr(core, "gpu_shutdown", None)
+        if not callable(shutdown):
+            return
+
+        def run():
+            try:
+                shutdown()
+            except Exception:
+                logger.exception("failed to shut down GPU controller")
+
+        if not self._on_gui_thread():
+            run()
+            return
+        worker = ServiceWorker(run)
+        try:
+            self._pool.start(worker)
+        except Exception:
+            logger.exception("failed to schedule GPU shutdown on close")
+
     def close(self):
         """Make the bridge inert, unsubscribe and stop an active capture.
 
@@ -241,6 +299,7 @@ class DesktopService(QObject):
         except Exception:
             logger.exception("failed to clear desktop worker pool")
         self._schedule_shutdown_stop()
+        self._schedule_gpu_shutdown()
 
     def shutdown(self):
         """Alias for :meth:`close`."""

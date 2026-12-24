@@ -1,5 +1,6 @@
 #include "perfcattle_gpu.h"
 
+#include "d3d11_replay.h"
 #include "result.h"
 #include "target_process.h"
 
@@ -279,32 +280,14 @@ PC_EXPORT int pc_gpu_replay_to_json(const char* capture_path, const char* json_p
     return invalid_argument("json_path must not be null or empty");
   }
 
-  const std::filesystem::path capture_file(capture_path);
-  std::error_code ec;
-  const bool exists = std::filesystem::exists(capture_file, ec);
-  if (ec) {
-    perfcattle::set_last_error("failed to inspect capture path '" +
-                               std::string(capture_path) + "': " + ec.message());
-    return PC_ERR_IO;
+  try {
+    return perfcattle::export_capture_json(std::filesystem::u8path(capture_path),
+                                           std::filesystem::u8path(json_path));
+  } catch (const std::exception& exception) {
+    perfcattle::set_last_error(std::string("failed to export capture JSON: ") +
+                               exception.what());
+    return PC_ERR_INTERNAL;
   }
-  if (!exists) {
-    perfcattle::set_last_error("capture file not found: " + std::string(capture_path));
-    return PC_ERR_NOT_FOUND;
-  }
-  const bool regular_file = std::filesystem::is_regular_file(capture_file, ec);
-  if (ec) {
-    perfcattle::set_last_error("failed to inspect capture path '" +
-                               std::string(capture_path) + "': " + ec.message());
-    return PC_ERR_IO;
-  }
-  if (!regular_file) {
-    perfcattle::set_last_error("capture path is not a regular file: " +
-                               std::string(capture_path));
-    return PC_ERR_IO;
-  }
-
-  perfcattle::set_last_error("capture replay is not implemented in this build");
-  return PC_ERR_NOT_IMPLEMENTED;
 }
 
 PC_EXPORT int pc_gpu_shutdown(void) {
