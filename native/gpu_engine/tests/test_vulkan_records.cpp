@@ -3,6 +3,7 @@
 #include "capture_reader.h"
 #include "capture_schema.h"
 #include "vk_capture_state.h"
+#include "vk_layer_negotiate.h"
 
 #include <atomic>
 #include <chrono>
@@ -426,4 +427,109 @@ TEST(VulkanCaptureState, SecondTriggerAfterCaptureOrStopIsRejected) {
   EXPECT_FALSE(stopped.begin_capture(1u));
   EXPECT_NE(stopped.last_error().find("only one capture"), std::string::npos)
       << stopped.last_error();
+}
+
+namespace {
+
+void dummyLayerProc() {}
+
+perfcattle::vk_negotiate::ProcAddress fakeGetInstanceProcAddr(void*,
+                                                              const char*) {
+  return &dummyLayerProc;
+}
+
+perfcattle::vk_negotiate::ProcAddress fakeGetDeviceProcAddr(void*, const char*) {
+  return &dummyLayerProc;
+}
+
+perfcattle::vk_negotiate::ProcAddress fakeGetPhysicalDeviceProcAddr(
+    void*, const char*) {
+  return &dummyLayerProc;
+}
+
+}  // namespace
+
+TEST(VulkanLayerNegotiate, StructMatchesCanonicalAbiLayout) {
+  using perfcattle::vk_negotiate::NegotiateLayerInterface;
+  static_assert(offsetof(NegotiateLayerInterface, sType) == 0);
+  static_assert(offsetof(NegotiateLayerInterface, pNext) == 8);
+  static_assert(offsetof(NegotiateLayerInterface, loaderLayerInterfaceVersion) == 16);
+  static_assert(offsetof(NegotiateLayerInterface, pfnGetInstanceProcAddr) == 24);
+  static_assert(offsetof(NegotiateLayerInterface, pfnGetDeviceProcAddr) == 32);
+  static_assert(offsetof(NegotiateLayerInterface, pfnGetPhysicalDeviceProcAddr) == 40);
+  static_assert(sizeof(NegotiateLayerInterface) == 48);
+  EXPECT_EQ(perfcattle::vk_negotiate::kLayerNegotiateInterfaceStruct, 1);
+  EXPECT_EQ(perfcattle::vk_negotiate::kLayerNegotiateUninitialized, 0);
+  EXPECT_EQ(perfcattle::vk_negotiate::kMinSupportedVersion, 1u);
+  EXPECT_EQ(perfcattle::vk_negotiate::kMaxSupportedVersion, 2u);
+}
+
+TEST(VulkanLayerNegotiate, NegotiatesV2AndClampsHigherVersions) {
+  using namespace perfcattle::vk_negotiate;
+  int sentinel = 42;
+  NegotiateLayerInterface version{};
+  version.sType = kLayerNegotiateInterfaceStruct;
+  version.pNext = &sentinel;
+  version.loaderLayerInterfaceVersion = 2;
+  EXPECT_EQ(Negotiate(&version, &fakeGetInstanceProcAddr,
+                      &fakeGetDeviceProcAddr, &fakeGetPhysicalDeviceProcAddr),
+            kResultSuccess);
+  EXPECT_EQ(version.loaderLayerInterfaceVersion, 2u);
+  EXPECT_EQ(version.pNext, &sentinel);
+  EXPECT_EQ(version.pfnGetInstanceProcAddr, &fakeGetInstanceProcAddr);
+  EXPECT_EQ(version.pfnGetDeviceProcAddr, &fakeGetDeviceProcAddr);
+  EXPECT_EQ(version.pfnGetPhysicalDeviceProcAddr,
+            &fakeGetPhysicalDeviceProcAddr);
+
+  NegotiateLayerInterface higher{};
+  higher.sType = kLayerNegotiateInterfaceStruct;
+  higher.loaderLayerInterfaceVersion = 7;
+  EXPECT_EQ(Negotiate(&higher, &fakeGetInstanceProcAddr, &fakeGetDeviceProcAddr,
+                      &fakeGetPhysicalDeviceProcAddr),
+            kResultSuccess);
+  EXPECT_EQ(higher.loaderLayerInterfaceVersion, 2u);
+  EXPECT_EQ(higher.pfnGetPhysicalDeviceProcAddr,
+            &fakeGetPhysicalDeviceProcAddr);
+}
+
+TEST(VulkanLayerNegotiate, VersionOneSetsProcAddressesWithoutPhysicalLookup) {
+  using namespace perfcattle::vk_negotiate;
+  NegotiateLayerInterface version{};
+  version.sType = kLayerNegotiateInterfaceStruct;
+  version.loaderLayerInterfaceVersion = 1;
+  EXPECT_EQ(Negotiate(&version, &fakeGetInstanceProcAddr,
+                      &fakeGetDeviceProcAddr, &fakeGetPhysicalDeviceProcAddr),
+            kResultSuccess);
+  EXPECT_EQ(version.loaderLayerInterfaceVersion, 1u);
+  EXPECT_EQ(version.pfnGetInstanceProcAddr, &fakeGetInstanceProcAddr);
+  EXPECT_EQ(version.pfnGetDeviceProcAddr, &fakeGetDeviceProcAddr);
+  EXPECT_EQ(version.pfnGetPhysicalDeviceProcAddr, nullptr);
+}
+
+TEST(VulkanLayerNegotiate, RejectsBadStructTypeAndUnsupportedVersion) {
+  using namespace perfcattle::vk_negotiate;
+  NegotiateLayerInterface wrong_type{};
+  wrong_type.sType = kLayerNegotiateUninitialized;
+  wrong_type.pNext = reinterpret_cast<void*>(0x1234);
+  wrong_type.loaderLayerInterfaceVersion = 2;
+  wrong_type.pfnGetInstanceProcAddr = nullptr;
+  EXPECT_EQ(Negotiate(&wrong_type, &fakeGetInstanceProcAddr,
+                      &fakeGetDeviceProcAddr, &fakeGetPhysicalDeviceProcAddr),
+            kResultErrorInitializationFailed);
+  EXPECT_EQ(wrong_type.loaderLayerInterfaceVersion, 2u);
+  EXPECT_EQ(wrong_type.pNext, reinterpret_cast<void*>(0x1234));
+  EXPECT_EQ(wrong_type.pfnGetInstanceProcAddr, nullptr);
+
+  NegotiateLayerInterface version_zero{};
+  version_zero.sType = kLayerNegotiateInterfaceStruct;
+  version_zero.loaderLayerInterfaceVersion = 0;
+  EXPECT_EQ(Negotiate(&version_zero, &fakeGetInstanceProcAddr,
+                      &fakeGetDeviceProcAddr, &fakeGetPhysicalDeviceProcAddr),
+            kResultErrorInitializationFailed);
+  EXPECT_EQ(version_zero.loaderLayerInterfaceVersion, 0u);
+  EXPECT_EQ(version_zero.pfnGetInstanceProcAddr, nullptr);
+
+  EXPECT_EQ(Negotiate(nullptr, &fakeGetInstanceProcAddr,
+                      &fakeGetDeviceProcAddr, &fakeGetPhysicalDeviceProcAddr),
+            kResultErrorInitializationFailed);
 }

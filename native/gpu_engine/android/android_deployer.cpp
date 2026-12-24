@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -74,6 +75,49 @@ bool WriteBinaryFile(const std::filesystem::path& path, const std::string& data,
     return false;
   }
   return true;
+}
+
+bool ReplaceFileAtomic(const std::filesystem::path& source,
+                       const std::filesystem::path& target,
+                       std::string* error) {
+#ifdef _WIN32
+  if (!MoveFileExW(source.wstring().c_str(), target.wstring().c_str(),
+                   MOVEFILE_REPLACE_EXISTING)) {
+    *error = "failed to replace '" + target.string() + "' (win32 error " +
+             std::to_string(GetLastError()) + ")";
+    return false;
+  }
+  return true;
+#else
+  std::error_code rename_ec;
+  std::filesystem::rename(source, target, rename_ec);
+  if (rename_ec) {
+    *error = "failed to replace '" + target.string() + "': " +
+             rename_ec.message();
+    return false;
+  }
+  return true;
+#endif
+}
+
+struct TempDirGuard {
+  std::filesystem::path path;
+  bool active = false;
+  ~TempDirGuard() {
+    if (active && !path.empty()) {
+      std::error_code remove_ec;
+      std::filesystem::remove_all(path, remove_ec);
+    }
+  }
+};
+
+std::string MakeTempDirName() {
+  static std::atomic<uint32_t> counter{0};
+  const uint32_t index = counter.fetch_add(1);
+  const uint64_t stamp = static_cast<uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  return ".perfcattle_capture_tmp_" + std::to_string(stamp) + "_" +
+         std::to_string(index);
 }
 
 std::string JoinErrors(const std::vector<std::string>& errors) {
@@ -367,7 +411,7 @@ AndroidProbeResult AndroidAdbController::Probe(const std::string& serial) {
 
 bool AndroidAdbController::InstallApk(const std::string& serial,
                                       const std::string& apk_path,
-                                      std::string* error) {
+                                      std::string* error, int timeout_ms) {
   std::error_code ec;
   if (apk_path.empty() || !std::filesystem::is_regular_file(apk_path, ec)) {
     if (error != nullptr) {
@@ -376,7 +420,7 @@ bool AndroidAdbController::InstallApk(const std::string& serial,
     return false;
   }
   const AndroidCommandResult result =
-      Run(BuildInstallCommand(adb_, serial, apk_path), 60000);
+      Run(BuildInstallCommand(adb_, serial, apk_path), timeout_ms);
   if (!result.launched || result.timed_out || result.exit_code != 0 ||
       result.stdout_data.find("Success") == std::string::npos) {
     if (error != nullptr) {
@@ -389,10 +433,18 @@ bool AndroidAdbController::InstallApk(const std::string& serial,
 }
 
 AndroidCleanupResult AndroidAdbController::Cleanup(
-    const std::string& serial, const std::string& package) {
+    const std::string& serial, const std::string& package,
+    const AndroidDeviceSnapshot* snapshot, const std::string& remote_dir) {
   AndroidCleanupResult cleanup;
   cleanup.serial = serial;
   cleanup.package = package;
+  if (snapshot != nullptr) {
+    cleanup.snapshot = *snapshot;
+  }
+  if (!IsValidAndroidPackage(package)) {
+    cleanup.errors.push_back("invalid Android package name: " + package);
+    return cleanup;
+  }
   const AndroidDeviceSelection selection = SelectDevice(serial);
   if (!selection.ok) {
     cleanup.errors.push_back("cannot resolve device for cleanup: " +
@@ -402,13 +454,20 @@ AndroidCleanupResult AndroidAdbController::Cleanup(
   cleanup.serial = selection.serial;
   cleanup.executed = true;
 
+  const AndroidDeviceSnapshot restore_snapshot =
+      snapshot != nullptr ? *snapshot : AndroidDeviceSnapshot{};
+
   AndroidCapturePlanOptions options;
   options.adb = adb_;
   options.serial = cleanup.serial;
   options.package = package;
+  options.remote_dir = remote_dir;
   const AndroidCapturePlan plan = BuildAndroidCapturePlan(options);
 
-  for (const std::vector<std::string>& command : plan.cleanup_commands) {
+  const std::vector<std::vector<std::string>> restore_commands =
+      BuildAndroidRestoreCommands(adb_, cleanup.serial, package,
+                                  restore_snapshot);
+  for (const std::vector<std::string>& command : restore_commands) {
     const AndroidCommandResult result = Run(command, 30000);
     if (!result.launched || result.timed_out || result.exit_code != 0) {
       cleanup.errors.push_back("cleanup command failed (" + JoinCommand(command) +
@@ -416,8 +475,20 @@ AndroidCleanupResult AndroidAdbController::Cleanup(
     }
   }
 
+  // Best-effort removal of on-device capture files (ignore failures: the app
+  // may be uninstalled or not debuggable in an explicit cleanup).
+  const std::string target_remote =
+      remote_dir.empty() ? AndroidCaptureDirectory(package) : remote_dir;
+  const std::string run_as_dir = AndroidShellQuote(
+      AndroidRunAsCapturePath(package, target_remote));
+  Run(BuildShellCommand(adb_, cleanup.serial,
+                        "run-as " + AndroidShellQuote(package) + " rm -f " +
+                            run_as_dir + "/capture.pccap " + run_as_dir +
+                            "/capture.json"),
+      30000);
+
   size_t verify_index = 0;
-  for (const std::string& key : plan.cleanup_settings) {
+  for (const std::string& key : plan.snapshot_settings) {
     if (verify_index >= plan.verify_commands.size()) {
       break;
     }
@@ -430,11 +501,21 @@ AndroidCleanupResult AndroidAdbController::Cleanup(
     }
     const std::string value = AndroidTrim(result.stdout_data);
     cleanup.verified_settings[key] = value;
-    if (!value.empty() && value != "null") {
-      cleanup.errors.push_back("setting " + key + " is still set: " + value);
+    const auto it = restore_snapshot.settings.find(key);
+    const std::string expected =
+        it == restore_snapshot.settings.end() ? std::string()
+                                              : AndroidTrim(it->second);
+    if (AndroidSettingIsUnset(expected)) {
+      if (!AndroidSettingIsUnset(value)) {
+        cleanup.errors.push_back("setting " + key + " is still set: " + value);
+      }
+    } else if (value != expected) {
+      cleanup.errors.push_back("setting " + key +
+                               " was not restored: expected '" + expected +
+                               "', got '" + value + "'");
     }
   }
-  for (const std::string& prop : plan.cleanup_properties) {
+  for (const std::string& prop : plan.snapshot_properties) {
     if (verify_index >= plan.verify_commands.size()) {
       break;
     }
@@ -447,8 +528,18 @@ AndroidCleanupResult AndroidAdbController::Cleanup(
     }
     const std::string value = AndroidTrim(result.stdout_data);
     cleanup.verified_properties[prop] = value;
-    if (!value.empty() && value != "null") {
-      cleanup.errors.push_back("property " + prop + " is still set: " + value);
+    const auto it = restore_snapshot.properties.find(prop);
+    const std::string expected =
+        it == restore_snapshot.properties.end() ? std::string()
+                                                : AndroidTrim(it->second);
+    if (AndroidPropertyIsUnset(expected)) {
+      if (!AndroidPropertyIsUnset(value)) {
+        cleanup.errors.push_back("property " + prop + " is still set: " + value);
+      }
+    } else if (value != expected) {
+      cleanup.errors.push_back("property " + prop +
+                               " was not restored: expected '" + expected +
+                               "', got '" + value + "'");
     }
   }
   cleanup.ok = cleanup.errors.empty();
@@ -466,8 +557,9 @@ AndroidCaptureResult AndroidAdbController::Capture(
     result.error = "invalid Android package name: " + options.package;
     return result;
   }
-  if (options.frames == 0) {
-    result.error = "frames must be greater than zero";
+  if (options.frames == 0 || options.frames > kAndroidMaxFrames) {
+    result.error = "frames must be between 1 and " +
+                   std::to_string(kAndroidMaxFrames);
     return result;
   }
   if (!(options.timeout_seconds > 0.0)) {
@@ -507,8 +599,55 @@ AndroidCaptureResult AndroidAdbController::Capture(
   const std::string serial = selection.serial;
   const std::string package = options.package;
 
+  AndroidCapturePlanOptions plan_options;
+  plan_options.adb = adb_;
+  plan_options.serial = serial;
+  plan_options.package = package;
+  plan_options.remote_dir = options.remote_dir;
+  plan_options.activity = options.activity;
+  plan_options.frames = options.frames;
+  const AndroidCapturePlan plan = BuildAndroidCapturePlan(plan_options);
+
+  // Snapshot all touched device state before any mutation so every cleanup
+  // path can restore exact prior values.
+  AndroidDeviceSnapshot snapshot;
+  {
+    size_t command_index = 0;
+    for (const std::string& key : plan.snapshot_settings) {
+      if (command_index >= plan.snapshot_commands.size()) {
+        break;
+      }
+      const AndroidCommandResult snap_result =
+          Run(plan.snapshot_commands[command_index++], options.command_timeout_ms);
+      if (!snap_result.launched || snap_result.timed_out ||
+          snap_result.exit_code != 0) {
+        result.error = "snapshot setting " + key + " failed: " +
+                       CommandFailureDetail(snap_result);
+        return result;
+      }
+      snapshot.settings[key] = AndroidTrim(snap_result.stdout_data);
+    }
+    for (const std::string& prop : plan.snapshot_properties) {
+      if (command_index >= plan.snapshot_commands.size()) {
+        break;
+      }
+      const AndroidCommandResult snap_result =
+          Run(plan.snapshot_commands[command_index++], options.command_timeout_ms);
+      if (!snap_result.launched || snap_result.timed_out ||
+          snap_result.exit_code != 0) {
+        result.error = "snapshot property " + prop + " failed: " +
+                       CommandFailureDetail(snap_result);
+        return result;
+      }
+      snapshot.properties[prop] = AndroidTrim(snap_result.stdout_data);
+    }
+    snapshot.captured = true;
+  }
+  result.snapshot = snapshot;
+
   auto finish_with_cleanup = [&](std::string error) {
-    const AndroidCleanupResult cleanup = Cleanup(serial, package);
+    const AndroidCleanupResult cleanup =
+        Cleanup(serial, package, &snapshot, options.remote_dir);
     result.cleanup = cleanup;
     if (!cleanup.ok) {
       const std::string cleanup_text = JoinErrors(cleanup.errors);
@@ -523,26 +662,15 @@ AndroidCaptureResult AndroidAdbController::Capture(
 
   std::string error;
   try {
-    if (!InstallApk(serial, options.layer_apk, &error)) {
+    if (!InstallApk(serial, options.layer_apk, &error, options.install_timeout_ms)) {
       finish_with_cleanup(error);
       return result;
     }
     if (!options.app_apk.empty() &&
-        !InstallApk(serial, options.app_apk, &error)) {
+        !InstallApk(serial, options.app_apk, &error, options.install_timeout_ms)) {
       finish_with_cleanup(error);
       return result;
     }
-
-    AndroidCapturePlanOptions plan_options;
-    plan_options.adb = adb_;
-    plan_options.serial = serial;
-    plan_options.package = package;
-    plan_options.layer_apk = options.layer_apk;
-    plan_options.app_apk = options.app_apk;
-    plan_options.remote_dir = options.remote_dir;
-    plan_options.activity = options.activity;
-    plan_options.frames = options.frames;
-    const AndroidCapturePlan plan = BuildAndroidCapturePlan(plan_options);
 
     auto run_required = [&](const std::vector<std::string>& command,
                             const char* label, bool soft = false) -> bool {
@@ -684,21 +812,39 @@ AndroidCaptureResult AndroidAdbController::Capture(
       finish_with_cleanup(error);
       return result;
     }
+    // Validate pulled bytes in a temporary directory before replacing any
+    // output artifacts, then atomically move them into place.
+    TempDirGuard temp_dir;
+    temp_dir.path = output_root / MakeTempDirName();
+    std::error_code temp_ec;
+    std::filesystem::create_directories(temp_dir.path, temp_ec);
+    if (temp_ec) {
+      error = "failed to create temporary capture directory '" +
+              temp_dir.path.string() + "': " + temp_ec.message();
+      finish_with_cleanup(error);
+      return result;
+    }
+    temp_dir.active = true;
+    const std::filesystem::path temp_binary = temp_dir.path / "capture.pccap";
+    const std::filesystem::path temp_sidecar = temp_dir.path / "capture.json";
     const std::filesystem::path binary_path = output_root / "capture.pccap";
     const std::filesystem::path sidecar_path = output_root / "capture.json";
-    if (!WriteBinaryFile(binary_path, binary_result.stdout_data, &error) ||
-        !WriteBinaryFile(sidecar_path, sidecar_result.stdout_data, &error)) {
+    if (!WriteBinaryFile(temp_binary, binary_result.stdout_data, &error) ||
+        !WriteBinaryFile(temp_sidecar, sidecar_result.stdout_data, &error)) {
       finish_with_cleanup(error);
       return result;
     }
 
     try {
-      const CaptureDocument document = CaptureReader::read(output_root);
+      const CaptureDocument document = CaptureReader::read(temp_dir.path);
       if (document.api != Api::Vulkan) {
         error = std::string("invalid capture: expected api 'vulkan', got '") +
                 api_to_string(document.api) + "'";
       } else if (!document.complete) {
         error = "invalid capture: capture document is not complete";
+      } else if (!ReplaceFileAtomic(temp_binary, binary_path, &error) ||
+                 !ReplaceFileAtomic(temp_sidecar, sidecar_path, &error)) {
+        // error populated by ReplaceFileAtomic
       } else {
         result.complete = true;
         result.api = api_to_string(document.api);

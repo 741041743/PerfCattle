@@ -2,6 +2,7 @@
 #define PERFCATTLE_GPU_ANDROID_ANDROID_CONTROL_H
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,8 @@ inline constexpr const char* kAndroidLayerPackage = "com.perfcattle.gpulayer";
 inline constexpr const char* kAndroidDefaultActivity =
     "android.app.NativeActivity";
 inline constexpr const char* kAndroidCaptureDirSuffix = "files/perfcattle";
+/* Maximum frames accepted by the layer/controllers (mirrors the layer clamp). */
+inline constexpr uint32_t kAndroidMaxFrames = 1000u;
 
 /* Android GPU debug settings applied while capturing. */
 inline constexpr const char* kAndroidGpuDebugSettings[] = {
@@ -26,6 +29,25 @@ inline constexpr const char* kAndroidCaptureProperties[] = {
     "debug.perfcattle.capture_dir",
     "debug.perfcattle.frames",
 };
+
+/* Snapshot of the device state touched by a capture. Values that were unset
+ * are stored as returned by the device ("" or "null") and restored by
+ * deleting/clearing; previously set values are written back verbatim. */
+struct AndroidDeviceSnapshot {
+  bool captured = false;
+  std::map<std::string, std::string> settings;
+  std::map<std::string, std::string> properties;
+};
+
+bool AndroidSettingIsUnset(const std::string& value);
+bool AndroidPropertyIsUnset(const std::string& value);
+/* Returns `value` unchanged when it is a safe literal token, otherwise wraps
+ * it in single quotes for /system/bin/sh. */
+std::string AndroidShellQuote(const std::string& value);
+/* Path for run-as mkdir/rm: relative inside the app data dir when remote_dir
+ * is under /data/user/0/<package>/, otherwise the remote path as given. */
+std::string AndroidRunAsCapturePath(const std::string& package,
+                                    const std::string& remote_dir);
 
 struct AndroidDevice {
   std::string serial;
@@ -102,14 +124,21 @@ struct AndroidCapturePlan {
   std::vector<std::string> poll_sidecar;
   std::vector<std::string> pull_binary;
   std::vector<std::string> pull_sidecar;
-  std::vector<std::string> cleanup_settings;
-  std::vector<std::string> cleanup_properties;
-  std::vector<std::vector<std::string>> cleanup_commands;
+  std::vector<std::string> snapshot_settings;
+  std::vector<std::string> snapshot_properties;
+  std::vector<std::vector<std::string>> snapshot_commands;
   std::vector<std::vector<std::string>> verify_commands;
 };
 
 AndroidCapturePlan BuildAndroidCapturePlan(
     const AndroidCapturePlanOptions& options);
+
+/* Builds restore commands for a captured snapshot: settings/properties that
+ * were unset are deleted/cleared, previously set ones are restored, then the
+ * target is force-stopped. */
+std::vector<std::vector<std::string>> BuildAndroidRestoreCommands(
+    const std::string& adb, const std::string& serial,
+    const std::string& package, const AndroidDeviceSnapshot& snapshot);
 
 }  // namespace perfcattle
 

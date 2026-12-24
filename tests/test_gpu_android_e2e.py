@@ -82,54 +82,89 @@ def test_android_vulkan_capture_end_to_end(tmp_path):
     assert probe["sdk_version"] >= 24
     assert probe["abi"] == "arm64-v8a"
 
+    adb = controller.adb
+    # Seed pre-existing GPU debug state to prove cleanup restores it exactly.
+    sentinel_settings = {
+        "enable_gpu_debug_layers": "0",
+        "gpu_debug_app": "com.perfcattle.e2e.sentinel",
+        "gpu_debug_layers": "VK_LAYER_perfcattle_e2e_sentinel",
+        "gpu_debug_layer_app": "com.perfcattle.e2e.sentinel.layer",
+    }
+    sentinel_props = {
+        "debug.perfcattle.capture_dir": "/data/local/tmp/perfcattle_sentinel",
+        "debug.perfcattle.frames": "7",
+    }
+    for key, value in sentinel_settings.items():
+        _raw_adb(adb, selected, "shell", f"settings put global {key} {value}")
+    for prop, value in sentinel_props.items():
+        _raw_adb(adb, selected, "shell", f"setprop {prop} {value}")
+
     output_dir = tmp_path / "capture"
-    result = controller.capture(
-        selected,
-        "com.perfcattle.vulkantest",
-        layer_apk,
-        output_dir,
-        app_apk=app_apk,
-        frames=1,
-        timeout=20.0,
-    )
-
-    assert result.complete is True
-    assert result.api == "vulkan"
-    assert result.cleanup["ok"] is True, result.cleanup
-    assert (output_dir / "capture.pccap").is_file()
-    assert (output_dir / "capture.json").is_file()
-    assert (output_dir / "capture.pccap").read_bytes().startswith(b"PCGPUCAP")
-
-    document = load_capture_json(output_dir)
-    assert validate_capture(document) == []
-    summary = summarize_capture(document)
-    assert summary["api"] == "vulkan"
-    assert summary["complete"] is True
-    assert summary["frame_duration_ns"] is not None
-    assert summary["frame_duration_ns"] > 0
-    assert summary["event_counts"].get("draw", 0) >= 1
-    assert summary["event_counts"].get("present", 0) >= 1
-    for kind in ("swapchain", "image", "buffer", "pipeline"):
-        assert summary["resource_counts"].get(kind, 0) >= 1, summary["resource_counts"]
-    assert document["adapter"]["description"]
-    assert document["frame"]["end_ns"] > document["frame"]["begin_ns"]
-
-    # gpu_replay export accepts Vulkan captures without restricting to D3D11.
-    if GPU_REPLAY.is_file():
-        replay_json = tmp_path / "replay.json"
-        replay = subprocess.run(
-            [str(GPU_REPLAY), "--input", str(output_dir), "--json", str(replay_json)],
-            capture_output=True,
-            timeout=30,
+    try:
+        result = controller.capture(
+            selected,
+            "com.perfcattle.vulkantest",
+            layer_apk,
+            output_dir,
+            app_apk=app_apk,
+            frames=1,
+            timeout=20.0,
         )
-        assert replay.returncode == 0, replay.stderr.decode("utf-8", errors="replace")
-        exported = json.loads(replay_json.read_text(encoding="utf-8"))
-        assert exported["api"] == "vulkan"
-        assert exported["replay"]["summary"]["api"] == "vulkan"
-        assert exported["replay"]["summary"]["event_count"] == summary["event_count"]
+
+        assert result.complete is True
+        assert result.api == "vulkan"
+        assert result.cleanup["ok"] is True, result.cleanup
+        assert result.snapshot["settings"] == sentinel_settings
+        assert result.snapshot["properties"] == sentinel_props
+        assert result.cleanup["snapshot"]["settings"] == sentinel_settings
+        assert result.cleanup["snapshot"]["properties"] == sentinel_props
+        assert (output_dir / "capture.pccap").is_file()
+        assert (output_dir / "capture.json").is_file()
+        assert (output_dir / "capture.pccap").read_bytes().startswith(b"PCGPUCAP")
+
+        # Independent raw-adb readback: pre-existing state was restored.
+        for key, value in sentinel_settings.items():
+            actual = _raw_adb(adb, selected, "shell", f"settings get global {key}")
+            assert actual == value, f"{key} was not restored: {actual!r}"
+        for prop, value in sentinel_props.items():
+            actual = _raw_adb(adb, selected, "shell", f"getprop {prop}")
+            assert actual == value, f"{prop} was not restored: {actual!r}"
+
+        document = load_capture_json(output_dir)
+        assert validate_capture(document) == []
+        summary = summarize_capture(document)
+        assert summary["api"] == "vulkan"
+        assert summary["complete"] is True
+        assert summary["frame_duration_ns"] is not None
+        assert summary["frame_duration_ns"] > 0
+        assert summary["event_counts"].get("draw", 0) >= 1
+        assert summary["event_counts"].get("present", 0) >= 1
+        for kind in ("swapchain", "image", "buffer", "pipeline"):
+            assert summary["resource_counts"].get(kind, 0) >= 1, summary["resource_counts"]
+        assert document["adapter"]["description"]
+        assert document["frame"]["end_ns"] > document["frame"]["begin_ns"]
+
+        # gpu_replay export accepts Vulkan captures without restricting to D3D11.
+        if GPU_REPLAY.is_file():
+            replay_json = tmp_path / "replay.json"
+            replay = subprocess.run(
+                [str(GPU_REPLAY), "--input", str(output_dir), "--json", str(replay_json)],
+                capture_output=True,
+                timeout=30,
+            )
+            assert replay.returncode == 0, replay.stderr.decode("utf-8", errors="replace")
+            exported = json.loads(replay_json.read_text(encoding="utf-8"))
+            assert exported["api"] == "vulkan"
+            assert exported["replay"]["summary"]["api"] == "vulkan"
+            assert exported["replay"]["summary"]["event_count"] == summary["event_count"]
+    finally:
+        # Remove the test sentinels so the device is left clean.
+        for key in sentinel_settings:
+            _raw_adb(adb, selected, "shell", f"settings delete global {key}")
+        for prop in sentinel_props:
+            _raw_adb(adb, selected, "shell", f"setprop {prop} ''")
 
     # Independent cleanup verification through raw adb.
-    adb = controller.adb
     for key in ANDROID_GPU_DEBUG_SETTINGS:
         value = _raw_adb(adb, selected, "shell", f"settings get global {key}")
         assert value in ("", "null"), f"{key} still set to {value!r}"

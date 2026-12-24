@@ -10,8 +10,12 @@ Drives the PerfCattle Android Vulkan capture layer end-to-end:
    the target, polls for ``capture.json``, pulls ``capture.pccap`` +
    ``capture.json`` (binary-safe via ``adb exec-out``), validates the capture
    with :mod:`perfcattle.gpu.schema`, and always restores device state.
-3. ``cleanup`` removes the GPU debug settings/properties and force-stops the
-   target; it is idempotent and verifies the device state afterwards.
+3. Before changing device state, ``capture`` snapshots the four global GPU debug
+   settings and two PerfCattle properties. ``cleanup`` restores the exact prior
+   values (deleting/clearing values that were previously unset), removes the
+   on-device capture files, force-stops the target, and verifies the restored
+   state. Calling ``cleanup`` directly without a snapshot performs an explicit
+   destructive cleanup (clears those keys) for dedicated test devices.
 
 All adb invocations go through an injectable runner so tests never need a
 device. Commands are executed without a shell on the host, with timeouts.
@@ -51,10 +55,12 @@ ANDROID_CAPTURE_PROPS = (
     "debug.perfcattle.capture_dir",
     "debug.perfcattle.frames",
 )
+GPU_ANDROID_MAX_FRAMES = 1000
 
 _PCCAP_MAGIC = b"PCGPUCAP"
 _PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
 _SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+_SAFE_SHELL_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:@%+=,-]+$")
 
 _REJECT_JSON_CONSTANTS = object()
 
@@ -82,6 +88,7 @@ class AndroidGpuCapture:
     resources: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
     cleanup: dict = field(default_factory=dict)
+    snapshot: dict = field(default_factory=dict)
     device: dict = field(default_factory=dict)
     error: str = ""
 
@@ -107,6 +114,63 @@ def _to_bytes(value) -> bytes:
     if isinstance(value, (bytes, bytearray)):
         return bytes(value)
     return str(value).encode("utf-8")
+
+
+def _shell_quote(value) -> str:
+    """Quotes a shell-bound value only when it is not a safe literal."""
+    text = "" if value is None else str(value)
+    if _SAFE_SHELL_TOKEN_RE.match(text):
+        return text
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def _normalize_setting(value):
+    text = _decode(value).strip()
+    return None if text in ("", "null") else text
+
+
+def _normalize_prop(value):
+    text = _decode(value).strip()
+    return None if text in ("", "null") else text
+
+
+def _unset_snapshot() -> dict:
+    return {
+        "settings": {key: None for key in ANDROID_GPU_DEBUG_SETTINGS},
+        "properties": {prop: None for prop in ANDROID_CAPTURE_PROPS},
+    }
+
+
+def _normalize_snapshot(snapshot) -> dict:
+    normalized = _unset_snapshot()
+    if snapshot is None:
+        return normalized
+    if not isinstance(snapshot, dict):
+        raise ValueError("snapshot must be a mapping with settings/properties")
+    settings = snapshot.get("settings") or {}
+    properties = snapshot.get("properties") or {}
+    if not isinstance(settings, dict) or not isinstance(properties, dict):
+        raise ValueError("snapshot settings/properties must be mappings")
+    for key in ANDROID_GPU_DEBUG_SETTINGS:
+        if key in settings:
+            value = settings[key]
+            normalized["settings"][key] = (
+                None if value is None else _normalize_setting(value)
+            )
+    for prop in ANDROID_CAPTURE_PROPS:
+        if prop in properties:
+            value = properties[prop]
+            normalized["properties"][prop] = (
+                None if value is None else _normalize_prop(value)
+            )
+    return normalized
+
+
+def _run_as_relative_dir(package: str, remote_dir: str) -> str:
+    prefix = f"/data/user/0/{package}/"
+    if remote_dir.startswith(prefix) and len(remote_dir) > len(prefix):
+        return remote_dir[len(prefix):]
+    return remote_dir
 
 
 class AndroidGpuController:
@@ -203,9 +267,30 @@ class AndroidGpuController:
 
     @staticmethod
     def _validate_frames(frames) -> int:
-        if isinstance(frames, bool) or not isinstance(frames, int) or frames <= 0:
-            raise ValueError("frames must be a positive integer")
+        if (
+            isinstance(frames, bool)
+            or not isinstance(frames, int)
+            or frames <= 0
+            or frames > GPU_ANDROID_MAX_FRAMES
+        ):
+            raise ValueError(
+                f"frames must be an integer between 1 and {GPU_ANDROID_MAX_FRAMES}"
+            )
         return frames
+
+    @staticmethod
+    def _validate_remote_dir(remote_dir) -> str:
+        text = "" if remote_dir is None else str(remote_dir)
+        if not text or any(ch in text for ch in ("\n", "\r", "\0")):
+            raise ValueError(f"invalid remote capture directory: {remote_dir!r}")
+        return text
+
+    @staticmethod
+    def _validate_activity(activity) -> str:
+        text = "" if activity is None else str(activity)
+        if not text or any(ch.isspace() or ch in (";", "&", "|", "`", "$") for ch in text):
+            raise ValueError(f"invalid Android activity name: {activity!r}")
+        return text
 
     @staticmethod
     def _validate_timeout(timeout) -> float:
@@ -369,23 +454,73 @@ class AndroidGpuController:
     # ------------------------------------------------------------- cleanup
 
     @staticmethod
-    def _empty_cleanup(serial, package, message):
+    def _empty_cleanup(serial, package, message, snapshot=None):
         return {
             "ok": False,
             "errors": [message],
             "serial": serial or "",
             "package": package or "",
+            "snapshot": snapshot,
             "verified": {"settings": {}, "props": {}},
         }
 
-    def cleanup(self, serial, package) -> dict:
+    def _snapshot_device(self, serial) -> dict:
+        snapshot = _unset_snapshot()
+        for key in ANDROID_GPU_DEBUG_SETTINGS:
+            result = self._shell(
+                serial,
+                f"settings get global {key}",
+                timeout=self.command_timeout,
+                stage="snapshot",
+            )
+            snapshot["settings"][key] = _normalize_setting(
+                getattr(result, "stdout", b"")
+            )
+        for prop in ANDROID_CAPTURE_PROPS:
+            result = self._shell(
+                serial,
+                f"getprop {prop}",
+                timeout=self.command_timeout,
+                stage="snapshot",
+            )
+            snapshot["properties"][prop] = _normalize_prop(
+                getattr(result, "stdout", b"")
+            )
+        return snapshot
+
+    def cleanup(self, serial, package, snapshot=None, *, remote_dir=None) -> dict:
+        """Restores device state.
+
+        When ``snapshot`` is supplied (as ``capture`` always does), the exact
+        prior values of the four GPU debug settings and two PerfCattle
+        properties are restored: values that were previously unset are deleted
+        or cleared, and previously set values are written back. Without a
+        snapshot, this explicitly clears those keys (destructive cleanup for
+        dedicated test devices).
+        """
         errors = []
         package_text = "" if package is None else str(package)
+        raw_snapshot = snapshot if snapshot is not None else _unset_snapshot()
+        try:
+            normalized_snapshot = _normalize_snapshot(raw_snapshot)
+            package_text = self._validate_package(package)
+            target_remote = self._validate_remote_dir(
+                remote_dir
+                if remote_dir is not None
+                else f"/data/user/0/{package_text}/files/perfcattle"
+            )
+        except ValueError as exc:
+            return self._empty_cleanup(
+                serial, package_text, str(exc), snapshot=raw_snapshot
+            )
         try:
             selected = self._select_serial(serial)
-        except AndroidGpuError as exc:
+        except (AndroidGpuError, ValueError) as exc:
             return self._empty_cleanup(
-                serial, package_text, f"cannot resolve device for cleanup: {exc}"
+                serial,
+                package_text,
+                f"cannot resolve device for cleanup: {exc}",
+                snapshot=raw_snapshot,
             )
 
         def run_soft(args, label):
@@ -404,21 +539,43 @@ class AndroidGpuController:
                 errors.append(f"{label}: {detail}")
             return result
 
+        def run_silent(args):
+            try:
+                self._runner(args, timeout=self.command_timeout)
+            except Exception:
+                pass
+
         for key in ANDROID_GPU_DEBUG_SETTINGS:
-            run_soft(
-                self._adb_args(selected, "shell", f"settings delete global {key}"),
-                f"delete setting {key}",
-            )
+            old = normalized_snapshot["settings"].get(key)
+            if old is None:
+                command = f"settings delete global {key}"
+                label = f"restore setting {key}"
+            else:
+                command = f"settings put global {key} {_shell_quote(old)}"
+                label = f"restore setting {key}={old!r}"
+            run_soft(self._adb_args(selected, "shell", command), label)
         for prop in ANDROID_CAPTURE_PROPS:
-            run_soft(
-                self._adb_args(selected, "shell", f"setprop {prop} ''"),
-                f"clear property {prop}",
+            old = normalized_snapshot["properties"].get(prop)
+            if old is None:
+                command = f"setprop {prop} ''"
+                label = f"restore property {prop}"
+            else:
+                command = f"setprop {prop} {_shell_quote(old)}"
+                label = f"restore property {prop}={old!r}"
+            run_soft(self._adb_args(selected, "shell", command), label)
+        run_soft(
+            self._adb_args(selected, "shell", f"am force-stop {package_text}"),
+            f"force-stop {package_text}",
+        )
+        relative_dir = _run_as_relative_dir(package_text, target_remote)
+        run_silent(
+            self._adb_args(
+                selected,
+                "shell",
+                f"run-as {package_text} rm -f {relative_dir}/capture.pccap "
+                f"{relative_dir}/capture.json",
             )
-        if package_text:
-            run_soft(
-                self._adb_args(selected, "shell", f"am force-stop {package_text}"),
-                f"force-stop {package_text}",
-            )
+        )
 
         verified_settings = {}
         verified_props = {}
@@ -430,8 +587,15 @@ class AndroidGpuController:
             if result is not None and int(getattr(result, "returncode", 1)) == 0:
                 value = _decode(getattr(result, "stdout", b"")).strip()
                 verified_settings[key] = value
-                if value not in ("", "null"):
-                    errors.append(f"setting {key} is still set: {value}")
+                expected = normalized_snapshot["settings"].get(key)
+                if expected is None:
+                    if value not in ("", "null"):
+                        errors.append(f"setting {key} is still set: {value}")
+                elif value != expected:
+                    errors.append(
+                        f"setting {key} was not restored: expected {expected!r}, "
+                        f"got {value!r}"
+                    )
         for prop in ANDROID_CAPTURE_PROPS:
             result = run_soft(
                 self._adb_args(selected, "shell", f"getprop {prop}"),
@@ -440,13 +604,21 @@ class AndroidGpuController:
             if result is not None and int(getattr(result, "returncode", 1)) == 0:
                 value = _decode(getattr(result, "stdout", b"")).strip()
                 verified_props[prop] = value
-                if value not in ("", "null"):
-                    errors.append(f"property {prop} is still set: {value}")
+                expected = normalized_snapshot["properties"].get(prop)
+                if expected is None:
+                    if value not in ("", "null"):
+                        errors.append(f"property {prop} is still set: {value}")
+                elif value != expected:
+                    errors.append(
+                        f"property {prop} was not restored: expected {expected!r}, "
+                        f"got {value!r}"
+                    )
         return {
             "ok": not errors,
             "errors": errors,
             "serial": selected,
             "package": package_text,
+            "snapshot": normalized_snapshot,
             "verified": {"settings": verified_settings, "props": verified_props},
         }
 
@@ -483,14 +655,17 @@ class AndroidGpuController:
                     else:
                         if not isinstance(document, dict):
                             last_status = "capture.json is not a JSON object"
-                        else:
+                        elif document.get("complete") is True:
                             errors = validate_capture(document)
                             if errors:
-                                last_status = "invalid capture.json: " + "; ".join(errors)
-                            elif document.get("complete") is not True:
-                                last_status = "capture.json reports complete=false"
-                            else:
-                                return document
+                                raise AndroidGpuError(
+                                    "invalid capture: capture.json is complete but "
+                                    "invalid: " + "; ".join(errors),
+                                    stage="validate",
+                                )
+                            return document
+                        else:
+                            last_status = "capture.json reports complete=false"
             else:
                 last_status = "capture.json not found"
             remaining = deadline - self._clock()
@@ -625,8 +800,10 @@ class AndroidGpuController:
         timeout_value = self._validate_timeout(timeout)
         if remote_dir is None:
             remote_dir = f"/data/user/0/{package_text}/files/perfcattle"
-        remote_dir = str(remote_dir)
-        activity_text = str(activity or GPU_ANDROID_DEFAULT_ACTIVITY)
+        remote_dir = self._validate_remote_dir(remote_dir)
+        activity_text = self._validate_activity(
+            activity or GPU_ANDROID_DEFAULT_ACTIVITY
+        )
 
         layer_path = Path(layer_apk) if layer_apk is not None else None
         if install_layer and layer_path is None:
@@ -646,6 +823,9 @@ class AndroidGpuController:
             raise ValueError(f"GPU output path is not a directory: {output_root}")
 
         selected = self._select_serial(serial)
+        # Snapshot before any device mutation so every exit path restores the
+        # exact pre-capture settings and properties.
+        snapshot = self._snapshot_device(selected)
         device_info = {
             "serial": selected,
             "package": package_text,
@@ -653,6 +833,7 @@ class AndroidGpuController:
             "remote_dir": remote_dir,
             "activity": activity_text,
         }
+        relative_dir = _run_as_relative_dir(package_text, remote_dir)
         stage = "deploy"
         try:
             if install_layer:
@@ -663,14 +844,14 @@ class AndroidGpuController:
             stage = "prepare"
             self._shell(
                 selected,
-                f"run-as {package_text} mkdir -p files/perfcattle",
+                f"run-as {package_text} mkdir -p {_shell_quote(relative_dir)}",
                 timeout=self.command_timeout,
                 stage=stage,
             )
             self._shell(
                 selected,
-                f"run-as {package_text} rm -f files/perfcattle/{CAPTURE_BINARY_FILENAME} "
-                f"files/perfcattle/{CAPTURE_SIDECAR_FILENAME}",
+                f"run-as {package_text} rm -f {_shell_quote(relative_dir)}/{CAPTURE_BINARY_FILENAME} "
+                f"{_shell_quote(relative_dir)}/{CAPTURE_SIDECAR_FILENAME}",
                 timeout=self.command_timeout,
                 stage=stage,
                 allow_failure=True,
@@ -687,7 +868,7 @@ class AndroidGpuController:
                 value = settings_values[key]
                 self._shell(
                     selected,
-                    f"settings put global {key} {value}",
+                    f"settings put global {key} {_shell_quote(value)}",
                     timeout=self.command_timeout,
                     stage=stage,
                 )
@@ -695,7 +876,7 @@ class AndroidGpuController:
             stage = "props"
             self._shell(
                 selected,
-                f"setprop debug.perfcattle.capture_dir {remote_dir}",
+                f"setprop debug.perfcattle.capture_dir {_shell_quote(remote_dir)}",
                 timeout=self.command_timeout,
                 stage=stage,
             )
@@ -716,7 +897,7 @@ class AndroidGpuController:
             )
             start_result = self._shell(
                 selected,
-                f"am start -n {package_text}/{activity_text}",
+                f"am start -n {package_text}/{_shell_quote(activity_text)}",
                 timeout=max(self.command_timeout, 30.0),
                 stage=stage,
                 allow_failure=True,
@@ -765,10 +946,13 @@ class AndroidGpuController:
                 events=list(events) if isinstance(events, list) else [],
                 resources=list(resources) if isinstance(resources, list) else [],
                 warnings=[str(w) for w in warnings] if isinstance(warnings, list) else [],
+                snapshot=snapshot,
                 device=device_info,
             )
         except BaseException as exc:
-            cleanup_result = self.cleanup(selected, package_text)
+            cleanup_result = self.cleanup(
+                selected, package_text, snapshot=snapshot, remote_dir=remote_dir
+            )
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             if isinstance(exc, AndroidGpuError):
@@ -788,7 +972,9 @@ class AndroidGpuController:
                 cleanup=cleanup_result,
             ) from exc
 
-        cleanup_result = self.cleanup(selected, package_text)
+        cleanup_result = self.cleanup(
+            selected, package_text, snapshot=snapshot, remote_dir=remote_dir
+        )
         result.cleanup = cleanup_result
         if not cleanup_result.get("ok", False):
             warning = "Android GPU cleanup incomplete: " + "; ".join(

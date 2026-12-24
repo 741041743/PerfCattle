@@ -58,6 +58,56 @@ std::string AndroidCaptureDirectory(const std::string& package) {
   return "/data/user/0/" + package + "/" + kAndroidCaptureDirSuffix;
 }
 
+bool AndroidSettingIsUnset(const std::string& value) {
+  const std::string trimmed = AndroidTrim(value);
+  return trimmed.empty() || trimmed == "null";
+}
+
+bool AndroidPropertyIsUnset(const std::string& value) {
+  const std::string trimmed = AndroidTrim(value);
+  return trimmed.empty() || trimmed == "null";
+}
+
+std::string AndroidShellQuote(const std::string& value) {
+  if (value.empty()) {
+    return "''";
+  }
+  bool safe = true;
+  for (char ch : value) {
+    const bool allowed =
+        std::isalnum(static_cast<unsigned char>(ch)) != 0 || ch == '_' ||
+        ch == '.' || ch == '/' || ch == ':' || ch == '@' || ch == '%' ||
+        ch == '+' || ch == '=' || ch == ',' || ch == '-';
+    if (!allowed) {
+      safe = false;
+      break;
+    }
+  }
+  if (safe) {
+    return value;
+  }
+  std::string quoted = "'";
+  for (char ch : value) {
+    if (ch == '\'') {
+      quoted += "'\\''";
+    } else {
+      quoted.push_back(ch);
+    }
+  }
+  quoted.push_back('\'');
+  return quoted;
+}
+
+std::string AndroidRunAsCapturePath(const std::string& package,
+                                    const std::string& remote_dir) {
+  const std::string prefix = "/data/user/0/" + package + "/";
+  if (remote_dir.size() > prefix.size() &&
+      remote_dir.compare(0, prefix.size(), prefix) == 0) {
+    return remote_dir.substr(prefix.size());
+  }
+  return remote_dir;
+}
+
 bool IsValidAndroidPackage(const std::string& package) {
   if (package.empty() || package.size() > 255) {
     return false;
@@ -285,13 +335,14 @@ AndroidCapturePlan BuildAndroidCapturePlan(
   if (!options.app_apk.empty()) {
     plan.install_app = BuildInstallCommand(adb, serial, options.app_apk);
   }
-  plan.mkdir_capture_dir =
-      BuildShellCommand(adb, serial, "run-as " + pkg + " mkdir -p " + kAndroidCaptureDirSuffix);
+  const std::string run_as_dir =
+      AndroidShellQuote(AndroidRunAsCapturePath(pkg, remote));
+  plan.mkdir_capture_dir = BuildShellCommand(
+      adb, serial, "run-as " + pkg + " mkdir -p " + run_as_dir);
   plan.clear_capture_files = BuildShellCommand(
       adb, serial,
-      "run-as " + pkg + " rm -f " + std::string(kAndroidCaptureDirSuffix) +
-          "/capture.pccap " + std::string(kAndroidCaptureDirSuffix) +
-          "/capture.json");
+      "run-as " + pkg + " rm -f " + run_as_dir + "/capture.pccap " +
+          run_as_dir + "/capture.json");
 
   const std::string layer_name =
       options.layer_name.empty() ? kAndroidLayerName : options.layer_name;
@@ -300,26 +351,33 @@ AndroidCapturePlan BuildAndroidCapturePlan(
   plan.set_settings = {
       BuildShellCommand(adb, serial,
                         "settings put global enable_gpu_debug_layers 1"),
-      BuildShellCommand(adb, serial, "settings put global gpu_debug_app " + pkg),
       BuildShellCommand(adb, serial,
-                        "settings put global gpu_debug_layers " + layer_name),
+                        "settings put global gpu_debug_app " +
+                            AndroidShellQuote(pkg)),
       BuildShellCommand(adb, serial,
-                        "settings put global gpu_debug_layer_app " + layer_package),
+                        "settings put global gpu_debug_layers " +
+                            AndroidShellQuote(layer_name)),
+      BuildShellCommand(adb, serial,
+                        "settings put global gpu_debug_layer_app " +
+                            AndroidShellQuote(layer_package)),
   };
   plan.set_properties = {
       BuildShellCommand(adb, serial,
-                        "setprop debug.perfcattle.capture_dir " + remote),
+                        "setprop debug.perfcattle.capture_dir " +
+                            AndroidShellQuote(remote)),
       BuildShellCommand(adb, serial,
                         "setprop debug.perfcattle.frames " +
                             std::to_string(options.frames)),
   };
-  plan.force_stop = BuildShellCommand(adb, serial, "am force-stop " + pkg);
+  plan.force_stop =
+      BuildShellCommand(adb, serial, "am force-stop " + AndroidShellQuote(pkg));
   const std::string activity = options.activity.empty()
                                    ? kAndroidDefaultActivity
                                    : options.activity;
   plan.start_activity = BuildShellCommand(
       adb, serial,
-      "am start -n " + pkg + "/" + activity);
+      "am start -n " + AndroidShellQuote(pkg) + "/" +
+          AndroidShellQuote(activity));
   plan.poll_sidecar =
       BuildShellCommand(adb, serial,
                         "run-as " + pkg + " cat " + remote + "/capture.json");
@@ -331,27 +389,57 @@ AndroidCapturePlan BuildAndroidCapturePlan(
                           "run-as " + pkg + " cat " + remote + "/capture.json");
 
   for (const char* setting : kAndroidGpuDebugSettings) {
-    plan.cleanup_settings.push_back(setting);
-    plan.cleanup_commands.push_back(BuildShellCommand(
-        adb, serial, std::string("settings delete global ") + setting));
-  }
-  for (const char* prop : kAndroidCaptureProperties) {
-    plan.cleanup_properties.push_back(prop);
-    plan.cleanup_commands.push_back(BuildShellCommand(
-        adb, serial, std::string("setprop ") + prop + " ''"));
-  }
-  plan.cleanup_commands.push_back(
-      BuildShellCommand(adb, serial, "am force-stop " + pkg));
-
-  for (const char* setting : kAndroidGpuDebugSettings) {
+    plan.snapshot_settings.push_back(setting);
+    plan.snapshot_commands.push_back(BuildShellCommand(
+        adb, serial, std::string("settings get global ") + setting));
     plan.verify_commands.push_back(BuildShellCommand(
         adb, serial, std::string("settings get global ") + setting));
   }
   for (const char* prop : kAndroidCaptureProperties) {
+    plan.snapshot_properties.push_back(prop);
+    plan.snapshot_commands.push_back(
+        BuildShellCommand(adb, serial, std::string("getprop ") + prop));
     plan.verify_commands.push_back(
         BuildShellCommand(adb, serial, std::string("getprop ") + prop));
   }
   return plan;
+}
+
+std::vector<std::vector<std::string>> BuildAndroidRestoreCommands(
+    const std::string& adb, const std::string& serial,
+    const std::string& package, const AndroidDeviceSnapshot& snapshot) {
+  std::vector<std::vector<std::string>> commands;
+  for (const char* setting : kAndroidGpuDebugSettings) {
+    const auto it = snapshot.settings.find(setting);
+    const std::string value =
+        it == snapshot.settings.end() ? std::string() : AndroidTrim(it->second);
+    if (AndroidSettingIsUnset(value)) {
+      commands.push_back(BuildShellCommand(
+          adb, serial, std::string("settings delete global ") + setting));
+    } else {
+      commands.push_back(BuildShellCommand(
+          adb, serial, std::string("settings put global ") + setting + " " +
+                           AndroidShellQuote(value)));
+    }
+  }
+  for (const char* prop : kAndroidCaptureProperties) {
+    const auto it = snapshot.properties.find(prop);
+    const std::string value =
+        it == snapshot.properties.end() ? std::string() : AndroidTrim(it->second);
+    if (AndroidPropertyIsUnset(value)) {
+      commands.push_back(BuildShellCommand(
+          adb, serial, std::string("setprop ") + prop + " ''"));
+    } else {
+      commands.push_back(BuildShellCommand(
+          adb, serial, std::string("setprop ") + prop + " " +
+                           AndroidShellQuote(value)));
+    }
+  }
+  if (!package.empty()) {
+    commands.push_back(BuildShellCommand(
+        adb, serial, "am force-stop " + AndroidShellQuote(package)));
+  }
+  return commands;
 }
 
 }  // namespace perfcattle

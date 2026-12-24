@@ -34,6 +34,7 @@
 
 #include "capture_schema.h"
 #include "vk_capture_state.h"
+#include "vk_layer_negotiate.h"
 
 namespace {
 
@@ -1400,17 +1401,13 @@ PFN_vkVoidFunction VKAPI_CALL LayerGetDeviceProcAddr(VkDevice device,
 
 /* ====================================================== exported symbols */
 
-enum VkNegotiateStructTypeLocal {
-  VK_LAYER_NEGOTIATE_INTERFACE_STRUCT_LOCAL = 0,
-};
-
-struct VkNegotiateLayerInterfaceLocal {
-  VkNegotiateStructTypeLocal sType;
-  uint32_t loaderLayerInterfaceVersion;
-  PFN_vkGetInstanceProcAddr pfnGetInstanceProcAddr;
-  PFN_vkGetDeviceProcAddr pfnGetDeviceProcAddr;
-  PFN_GetPhysicalDeviceProcAddr pfnGetPhysicalDeviceProcAddr;
-};
+static_assert(VK_SUCCESS == perfcattle::vk_negotiate::kResultSuccess,
+              "VkResult success value mismatch");
+static_assert(VK_ERROR_INITIALIZATION_FAILED ==
+                  perfcattle::vk_negotiate::kResultErrorInitializationFailed,
+              "VkResult error value mismatch");
+using PerfCattleNegotiateLayerInterface =
+    perfcattle::vk_negotiate::NegotiateLayerInterface;
 
 #if defined(__GNUC__) || defined(__clang__)
 #define PC_VK_LAYER_EXPORT __attribute__((visibility("default")))
@@ -1471,21 +1468,17 @@ PC_VK_LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(
 
 PC_VK_LAYER_EXPORT VkResult VKAPI_CALL
 vkNegotiateLoaderLayerInterfaceVersion(
-    VkNegotiateLayerInterfaceLocal* pVersionStruct) {
-  if (pVersionStruct == nullptr) {
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
-  if (pVersionStruct->loaderLayerInterfaceVersion > 2u) {
-    pVersionStruct->loaderLayerInterfaceVersion = 2u;
-  }
-  if (pVersionStruct->loaderLayerInterfaceVersion < 1u) {
-    return VK_ERROR_INITIALIZATION_FAILED;
-  }
-  pVersionStruct->pfnGetInstanceProcAddr = LayerGetInstanceProcAddr;
-  pVersionStruct->pfnGetDeviceProcAddr = LayerGetDeviceProcAddr;
-  pVersionStruct->pfnGetPhysicalDeviceProcAddr =
-      LayerGetPhysicalDeviceProcAddr;
-  return VK_SUCCESS;
+    PerfCattleNegotiateLayerInterface* pVersionStruct) {
+  const int32_t result = perfcattle::vk_negotiate::Negotiate(
+      pVersionStruct,
+      reinterpret_cast<perfcattle::vk_negotiate::GetInstanceProcAddrFn>(
+          &LayerGetInstanceProcAddr),
+      reinterpret_cast<perfcattle::vk_negotiate::GetDeviceProcAddrFn>(
+          &LayerGetDeviceProcAddr),
+      reinterpret_cast<
+          perfcattle::vk_negotiate::GetPhysicalDeviceProcAddrFn>(
+          &LayerGetPhysicalDeviceProcAddr));
+  return static_cast<VkResult>(result);
 }
 
 }  // extern "C"

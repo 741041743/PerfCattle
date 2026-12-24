@@ -236,9 +236,13 @@ Vulkan call. It reads two Android system properties once:
 | `debug.perfcattle.frames` | Number of presents to capture (default 1, clamped 1..1000). |
 
 Capture runs through the Android GPU debug layer settings (global settings;
-they only apply to the app named by `gpu_debug_app`, which must be debuggable):
+they only apply to the app named by `gpu_debug_app`, which must be debuggable).
+Before changing any of these values, the controllers snapshot the four global
+settings and two PerfCattle properties; `frames` must be within 1..1000 on
+Python and C++ (the layer also clamps to 1..1000):
 
 ```sh
+# snapshot: settings get global <key>; getprop <prop>
 adb shell settings put global enable_gpu_debug_layers 1
 adb shell settings put global gpu_debug_app <package>
 adb shell settings put global gpu_debug_layers VK_LAYER_perfcattle_capture
@@ -290,7 +294,8 @@ result = controller.capture(
     frames=1,
     timeout=15.0,
 )
-# result.complete, result.api == "vulkan", result.summary, result.cleanup
+# result.complete, result.api == "vulkan", result.summary, result.snapshot,
+# result.cleanup
 ```
 
 The same flow is available from the host CLI:
@@ -301,35 +306,47 @@ native/build/gpu_android.exe capture --serial R5CX21L23NE `
   --package com.perfcattle.vulkantest `
   --layer-apk native/build/android/perfcattle-gpulayer.apk `
   --output captures/out --timeout-seconds 15
-native/build/gpu_android.exe cleanup --serial R5CX21L23NE --package com.perfcattle.vulkantest
+native/build/gpu_android.exe cleanup --serial R5CX21L23NE `
+  --package com.perfcattle.vulkantest [--snapshot snapshot.json] [--remote-dir DIR]
 ```
 
-`capture()` installs the layer (and optional app), creates
-`files/perfcattle` with `run-as` (the target must be debuggable), sets the four
-global settings and two properties, force-stops and launches the target, polls
-`capture.json` via `run-as`, pulls `capture.pccap` + `capture.json`
-binary-safely with `adb exec-out`, validates via `perfcattle.gpu.schema` and
-always cleans up in a `finally`-equivalent path.
+`capture()` snapshots the device state, installs the layer (and optional app),
+creates the capture directory with `run-as` (the target must be debuggable;
+the path is derived from `remote_dir`, default `files/perfcattle`), sets the
+four global settings and two properties, force-stops and launches the target,
+polls `capture.json` via `run-as` (failing fast if a complete sidecar is
+schema-invalid), pulls `capture.pccap` + `capture.json` binary-safely with
+`adb exec-out`, validates via `perfcattle.gpu.schema` before atomically writing
+the output files, and always cleans up in a `finally`-equivalent path. Both
+Python and C++ expose the snapshot in their JSON/result protocol
+(`snapshot.settings` / `snapshot.properties`, with `null` for previously unset
+entries); `gpu_android cleanup --snapshot FILE` restores from that JSON.
 
 ### Cleanup
 
 Cleanup is idempotent, runs on success, timeout, cancellation, adb failure and
-invalid captures, and is verified afterwards:
+invalid captures, and restores the exact pre-capture state before verifying it:
 
 ```sh
-adb shell settings delete global enable_gpu_debug_layers
-adb shell settings delete global gpu_debug_app
-adb shell settings delete global gpu_debug_layers
-adb shell settings delete global gpu_debug_layer_app
-adb shell setprop debug.perfcattle.capture_dir ''
-adb shell setprop debug.perfcattle.frames ''
+# For each key/prop with a pre-capture value:
+adb shell settings put global <key> <prior-value>   # or delete if previously unset/null
+adb shell setprop <prop> <prior-value>              # or setprop <prop> '' if previously unset
 adb shell am force-stop <package>
-# verify: settings get global <key> -> null; getprop <prop> -> empty
+adb shell run-as <package> rm -f <relative-dir>/capture.pccap <relative-dir>/capture.json
+# verify: restored settings/properties equal the snapshot (unset = null/empty)
 ```
 
-Cleanup failures are reported in `result.cleanup` (`ok`, `errors`,
-`verified.settings`, `verified.props`) and appended as a warning on success or
-to the original error message on failure (never hiding the original error).
+Previously unset keys are deleted (`settings delete global`) and previously
+unset properties are cleared (`setprop <prop> ''`); previously set values are
+written back verbatim. Calling `cleanup`/`gpu_android cleanup` directly without
+a snapshot performs an explicit destructive cleanup (clears those keys) for
+dedicated test devices. Device-side capture files are removed best-effort
+during cleanup, and the next capture also clears them before launch.
+
+Cleanup failures (including restore verification mismatches) are reported in
+`result.cleanup` (`ok`, `errors`, `snapshot`, `verified.settings`,
+`verified.props`) and appended as a warning on success or to the original error
+message on failure (never hiding the original error).
 
 ### Real-device validation
 
@@ -340,10 +357,13 @@ $env:PERFCATTLE_ANDROID_E2E = "1"
 python -m pytest -q tests/test_gpu_android_e2e.py
 ```
 
-It asserts schema validity, `api == "vulkan"`, `complete == true`, frame
-duration > 0, draw/present events, swapchain/image/buffer/pipeline resources,
-`gpu_replay.exe` JSON export for Vulkan captures, and cleanup state through raw
-adb. Without `PERFCATTLE_ANDROID_E2E=1` the test is skipped so CI stays green.
+It seeds sentinel pre-existing GPU debug settings/properties before capture,
+asserts schema validity, `api == "vulkan"`, `complete == true`, frame duration
+> 0, draw/present events, swapchain/image/buffer/pipeline resources,
+`gpu_replay.exe` JSON export for Vulkan captures, exact restore of the
+sentinels through raw adb, and final cleanup state after removing the sentinels
+(leaving the device clean). Without `PERFCATTLE_ANDROID_E2E=1` the test is
+skipped so CI stays green.
 
 ### Limitations / notes
 
@@ -363,9 +383,14 @@ adb. Without `PERFCATTLE_ANDROID_E2E=1` the test is skipped so CI stays green.
   Android 16) pass through the layer; if the target renders UI with HWUI, HWUI
   device/command activity can be recorded alongside or before the app's own
   frame. The capture window ends at the first successful present.
-- Global GPU debug settings are per-user state; cleanup always removes them
-  (it is meant for dedicated test devices and will clear pre-existing values of
-  those four keys).
+- Global GPU debug settings are per-user shared state. `capture()` snapshots
+  them and restores prior values by default (including on failure/timeout/
+  cancel); a standalone `cleanup`/`gpu_android cleanup` without a snapshot is
+  explicitly destructive and clears them (intended for dedicated test devices).
+  If the snapshot read itself fails, capture aborts before mutating anything.
+- Snapshot values are restored and verified by exact string match; if the
+  snapshot cannot be restored (adb failure, sticky setting), cleanup reports
+  `ok=false` with details and does not hide the original error.
 - Observation-only: the layer never changes call arguments or return values and
   swallows capture/writer errors (logging to logcat tag `PerfCattleVkLayer`).
 

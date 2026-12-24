@@ -48,13 +48,13 @@ struct AndroidCleanupResult {
   bool executed = false;
   std::string serial;
   std::string package;
+  AndroidDeviceSnapshot snapshot;
   std::vector<std::string> errors;
   std::map<std::string, std::string> verified_settings;
   std::map<std::string, std::string> verified_properties;
 };
 
 struct AndroidCaptureOptions {
-  std::string adb = "adb";
   std::string serial;
   std::string package;
   std::string layer_apk;
@@ -88,6 +88,7 @@ struct AndroidCaptureResult {
   std::map<std::string, uint64_t> events_by_kind;
   std::map<std::string, uint64_t> resources_by_kind;
   std::vector<std::string> warnings;
+  AndroidDeviceSnapshot snapshot;
   AndroidCleanupResult cleanup;
 };
 
@@ -101,10 +102,15 @@ class AndroidAdbController {
   std::vector<AndroidDevice> ListDevices(std::string* error = nullptr);
   AndroidDeviceSelection SelectDevice(const std::string& requested_serial = "");
   AndroidProbeResult Probe(const std::string& serial = "");
+  /* When `snapshot` is non-null, restores the exact prior values captured
+   * before the capture; when null, clears the four GPU debug settings and two
+   * PerfCattle properties (explicit destructive cleanup). */
   AndroidCleanupResult Cleanup(const std::string& serial,
-                               const std::string& package);
+                               const std::string& package,
+                               const AndroidDeviceSnapshot* snapshot = nullptr,
+                               const std::string& remote_dir = "");
   bool InstallApk(const std::string& serial, const std::string& apk_path,
-                  std::string* error);
+                  std::string* error, int timeout_ms = 60000);
   AndroidCaptureResult Capture(const AndroidCaptureOptions& options);
 
   AndroidCommandResult Run(const std::vector<std::string>& args,

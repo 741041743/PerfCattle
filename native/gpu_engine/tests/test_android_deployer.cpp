@@ -415,21 +415,66 @@ TEST(AndroidControl, ParamsAndPlanBuilder) {
             "adb.exe -s SERIAL1 exec-out run-as com.perfcattle.vulkantest cat "
             "/data/user/0/com.perfcattle.vulkantest/files/perfcattle/capture.json");
 
-  ASSERT_EQ(plan.cleanup_commands.size(), 7u);
-  EXPECT_EQ(join(plan.cleanup_commands[0]),
-            "adb.exe -s SERIAL1 shell settings delete global enable_gpu_debug_layers");
-  EXPECT_EQ(join(plan.cleanup_commands[1]),
-            "adb.exe -s SERIAL1 shell settings delete global gpu_debug_app");
-  EXPECT_EQ(join(plan.cleanup_commands[2]),
-            "adb.exe -s SERIAL1 shell settings delete global gpu_debug_layers");
-  EXPECT_EQ(join(plan.cleanup_commands[3]),
-            "adb.exe -s SERIAL1 shell settings delete global gpu_debug_layer_app");
-  EXPECT_EQ(join(plan.cleanup_commands[4]),
-            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.capture_dir ''");
-  EXPECT_EQ(join(plan.cleanup_commands[5]),
-            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.frames ''");
-  EXPECT_EQ(join(plan.cleanup_commands[6]),
+  ASSERT_EQ(plan.snapshot_commands.size(), 6u);
+  EXPECT_EQ(join(plan.snapshot_commands[0]),
+            "adb.exe -s SERIAL1 shell settings get global enable_gpu_debug_layers");
+  EXPECT_EQ(join(plan.snapshot_commands[1]),
+            "adb.exe -s SERIAL1 shell settings get global gpu_debug_app");
+  EXPECT_EQ(join(plan.snapshot_commands[2]),
+            "adb.exe -s SERIAL1 shell settings get global gpu_debug_layers");
+  EXPECT_EQ(join(plan.snapshot_commands[3]),
+            "adb.exe -s SERIAL1 shell settings get global gpu_debug_layer_app");
+  EXPECT_EQ(join(plan.snapshot_commands[4]),
+            "adb.exe -s SERIAL1 shell getprop debug.perfcattle.capture_dir");
+  EXPECT_EQ(join(plan.snapshot_commands[5]),
+            "adb.exe -s SERIAL1 shell getprop debug.perfcattle.frames");
+  ASSERT_EQ(plan.snapshot_settings.size(), 4u);
+  ASSERT_EQ(plan.snapshot_properties.size(), 2u);
+
+  AndroidDeviceSnapshot snapshot;
+  snapshot.captured = true;
+  snapshot.settings = {
+      {"enable_gpu_debug_layers", "0"},
+      {"gpu_debug_app", "com.old.app"},
+      {"gpu_debug_layers", "VK_LAYER_OLD"},
+      {"gpu_debug_layer_app", "com.old.layer"},
+  };
+  snapshot.properties = {
+      {"debug.perfcattle.capture_dir", "/data/local/tmp/old"},
+      {"debug.perfcattle.frames", "9"},
+  };
+  const auto restore = BuildAndroidRestoreCommands("adb.exe", "SERIAL1",
+                                                   "com.perfcattle.vulkantest",
+                                                   snapshot);
+  ASSERT_EQ(restore.size(), 7u);
+  EXPECT_EQ(join(restore[0]),
+            "adb.exe -s SERIAL1 shell settings put global enable_gpu_debug_layers 0");
+  EXPECT_EQ(join(restore[1]),
+            "adb.exe -s SERIAL1 shell settings put global gpu_debug_app com.old.app");
+  EXPECT_EQ(join(restore[2]),
+            "adb.exe -s SERIAL1 shell settings put global gpu_debug_layers VK_LAYER_OLD");
+  EXPECT_EQ(join(restore[3]),
+            "adb.exe -s SERIAL1 shell settings put global gpu_debug_layer_app com.old.layer");
+  EXPECT_EQ(join(restore[4]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.capture_dir /data/local/tmp/old");
+  EXPECT_EQ(join(restore[5]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.frames 9");
+  EXPECT_EQ(join(restore[6]),
             "adb.exe -s SERIAL1 shell am force-stop com.perfcattle.vulkantest");
+
+  AndroidDeviceSnapshot unset_snapshot;
+  unset_snapshot.captured = true;
+  const auto clear = BuildAndroidRestoreCommands(
+      "adb.exe", "SERIAL1", "com.perfcattle.vulkantest", unset_snapshot);
+  ASSERT_EQ(clear.size(), 7u);
+  EXPECT_EQ(join(clear[0]),
+            "adb.exe -s SERIAL1 shell settings delete global enable_gpu_debug_layers");
+  EXPECT_EQ(join(clear[2]),
+            "adb.exe -s SERIAL1 shell settings delete global gpu_debug_layers");
+  EXPECT_EQ(join(clear[4]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.capture_dir ''");
+  EXPECT_EQ(join(clear[5]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.frames ''");
   ASSERT_EQ(plan.verify_commands.size(), 6u);
   EXPECT_EQ(join(plan.verify_commands[0]),
             "adb.exe -s SERIAL1 shell settings get global enable_gpu_debug_layers");
@@ -451,7 +496,10 @@ TEST(AndroidControl, ParamsCustomOverrides) {
   options.frames = 3;
   const AndroidCapturePlan plan = BuildAndroidCapturePlan(options);
   EXPECT_EQ(join(plan.mkdir_capture_dir),
-            "adb -s S shell run-as com.example.app mkdir -p files/perfcattle");
+            "adb -s S shell run-as com.example.app mkdir -p /data/local/tmp/perfcap");
+  EXPECT_EQ(join(plan.clear_capture_files),
+            "adb -s S shell run-as com.example.app rm -f "
+            "/data/local/tmp/perfcap/capture.pccap /data/local/tmp/perfcap/capture.json");
   EXPECT_EQ(join(plan.set_settings[2]),
             "adb -s S shell settings put global gpu_debug_layers VK_LAYER_custom");
   EXPECT_EQ(join(plan.set_settings[3]),
@@ -564,14 +612,6 @@ TEST(AndroidDeployer, ProbeReportsMissingDeviceAndVulkanUnavailable) {
   EXPECT_TRUE(probe.ok) << probe.error;
   EXPECT_FALSE(probe.vulkan_supported);
 
-  auto broken = std::make_shared<FakeAdb>();
-  broken->override_result = [](const std::vector<std::string>& args,
-                               const std::string&) -> std::optional<AndroidCommandResult> {
-    if (args.size() > 1 && args[1] == "devices") {
-      return std::nullopt;
-    }
-    return std::nullopt;
-  };
   auto missing_adb = std::make_shared<FakeAdb>();
   missing_adb->override_result = [](const std::vector<std::string>&,
                                     const std::string&) -> std::optional<AndroidCommandResult> {
@@ -661,6 +701,291 @@ TEST(AndroidDeployer, CleanupDeletesSettingsPropsAndVerifies) {
   EXPECT_FALSE(broken.errors.empty());
   // All delete/prop/force-stop/verify commands were still attempted.
   EXPECT_GT(failing->calls.size(), 10u);
+}
+
+TEST(AndroidDeployer, CleanupRestoresPriorValuesWithSnapshot) {
+  auto fake = std::make_shared<FakeAdb>();
+  fake->settings = {
+      {"enable_gpu_debug_layers", "0"},
+      {"gpu_debug_app", "com.old.app"},
+      {"gpu_debug_layers", "VK_LAYER_OLD"},
+      {"gpu_debug_layer_app", "com.old.layer"},
+  };
+  fake->dynamic_props = {
+      {"debug.perfcattle.capture_dir", "/data/local/tmp/old"},
+      {"debug.perfcattle.frames", "9"},
+  };
+  AndroidDeviceSnapshot snapshot;
+  snapshot.captured = true;
+  snapshot.settings = fake->settings;
+  snapshot.properties = fake->dynamic_props;
+
+  // Simulate capture having overwritten the state.
+  fake->settings = {
+      {"enable_gpu_debug_layers", "1"},
+      {"gpu_debug_app", "com.perfcattle.vulkantest"},
+      {"gpu_debug_layers", "VK_LAYER_perfcattle_capture"},
+      {"gpu_debug_layer_app", "com.perfcattle.gpulayer"},
+  };
+  fake->dynamic_props = {
+      {"debug.perfcattle.capture_dir",
+       "/data/user/0/com.perfcattle.vulkantest/files/perfcattle"},
+      {"debug.perfcattle.frames", "1"},
+  };
+  AndroidAdbController controller = make_controller(fake);
+  const AndroidCleanupResult cleanup = controller.Cleanup(
+      "R5CX21L23NE", "com.perfcattle.vulkantest", &snapshot);
+  EXPECT_TRUE(cleanup.ok) << (cleanup.errors.empty() ? "" : cleanup.errors[0]);
+  EXPECT_TRUE(cleanup.executed);
+  EXPECT_EQ(fake->settings.at("gpu_debug_layers"), "VK_LAYER_OLD");
+  EXPECT_EQ(fake->settings.at("gpu_debug_app"), "com.old.app");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.capture_dir"),
+            "/data/local/tmp/old");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.frames"), "9");
+  EXPECT_EQ(cleanup.verified_settings.at("gpu_debug_layers"), "VK_LAYER_OLD");
+  EXPECT_EQ(cleanup.verified_properties.at("debug.perfcattle.frames"), "9");
+  EXPECT_TRUE(has_command(fake->calls,
+                          "settings put global gpu_debug_layers VK_LAYER_OLD"));
+  EXPECT_TRUE(has_command(fake->calls,
+                          "setprop debug.perfcattle.frames 9"));
+}
+
+TEST(AndroidDeployer, CleanupRejectsInvalidPackageAndReportsRestoreMismatch) {
+  auto fake = std::make_shared<FakeAdb>();
+  AndroidAdbController controller = make_controller(fake);
+  const AndroidCleanupResult invalid =
+      controller.Cleanup("R5CX21L23NE", "bad pkg; rm -rf /");
+  EXPECT_FALSE(invalid.ok);
+  EXPECT_FALSE(invalid.executed);
+  EXPECT_FALSE(invalid.errors.empty());
+  EXPECT_TRUE(fake->calls.empty());
+
+  auto sticky = std::make_shared<FakeAdb>();
+  sticky->settings = {{"gpu_debug_layers", "VK_LAYER_perfcattle_capture"}};
+  sticky->override_result = [](const std::vector<std::string>& args,
+                               const std::string& joined)
+      -> std::optional<AndroidCommandResult> {
+    if (joined.find("settings put global gpu_debug_layers") != std::string::npos) {
+      AndroidCommandResult result;
+      result.launched = true;
+      result.exit_code = 0;
+      return result;
+    }
+    return std::nullopt;
+  };
+  AndroidDeviceSnapshot snapshot;
+  snapshot.captured = true;
+  snapshot.settings = {{"gpu_debug_layers", "VK_LAYER_OLD"}};
+  const AndroidCleanupResult mismatch = make_controller(sticky).Cleanup(
+      "R5CX21L23NE", "com.perfcattle.vulkantest", &snapshot);
+  EXPECT_FALSE(mismatch.ok);
+  bool mentioned = false;
+  for (const std::string& item : mismatch.errors) {
+    if (item.find("gpu_debug_layers") != std::string::npos) mentioned = true;
+  }
+  EXPECT_TRUE(mentioned);
+}
+
+TEST(AndroidDeployer, CaptureSnapshotsAndRestoresPreexistingState) {
+  TempDir dir;
+  const fs::path layer = dir.path / "layer.apk";
+  fs::path app = dir.path / "app.apk";
+  std::ofstream(layer, std::ios::binary) << "layer";
+  std::ofstream(app, std::ios::binary) << "app";
+  const CaptureBytes bytes = build_valid_capture();
+
+  auto fake = std::make_shared<FakeAdb>();
+  fake->pccap = bytes.pccap;
+  fake->json_text = bytes.json;
+  fake->settings = {
+      {"enable_gpu_debug_layers", "0"},
+      {"gpu_debug_app", "com.old.app"},
+      {"gpu_debug_layers", "VK_LAYER_OLD"},
+      {"gpu_debug_layer_app", "com.old.layer"},
+  };
+  fake->dynamic_props = {
+      {"debug.perfcattle.capture_dir", "/data/local/tmp/old"},
+      {"debug.perfcattle.frames", "9"},
+  };
+
+  AndroidCaptureOptions options;
+  options.serial = "R5CX21L23NE";
+  options.package = "com.perfcattle.vulkantest";
+  options.layer_apk = layer.string();
+  options.app_apk = app.string();
+  options.output_dir = (dir.path / "out").string();
+  options.timeout_seconds = 5.0;
+  options.poll_interval_ms = 5;
+
+  AndroidCaptureResult result = make_controller(fake).Capture(options);
+  EXPECT_TRUE(result.ok) << result.error;
+  EXPECT_TRUE(result.complete);
+  EXPECT_TRUE(result.cleanup.ok);
+  EXPECT_TRUE(result.snapshot.captured);
+  EXPECT_EQ(result.snapshot.settings.at("gpu_debug_layers"), "VK_LAYER_OLD");
+  EXPECT_EQ(result.snapshot.properties.at("debug.perfcattle.frames"), "9");
+  EXPECT_EQ(fake->settings.at("enable_gpu_debug_layers"), "0");
+  EXPECT_EQ(fake->settings.at("gpu_debug_layers"), "VK_LAYER_OLD");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.capture_dir"),
+            "/data/local/tmp/old");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.frames"), "9");
+  EXPECT_TRUE(has_command(fake->calls,
+                          "settings get global gpu_debug_layers"));
+  EXPECT_TRUE(has_command(fake->calls,
+                          "settings put global gpu_debug_layers VK_LAYER_OLD"));
+
+  // Timeout still restores pre-existing state.
+  auto timeout_fake = std::make_shared<FakeAdb>();
+  timeout_fake->settings = fake->settings;
+  timeout_fake->dynamic_props = fake->dynamic_props;
+  timeout_fake->json_ready_after = 100000;
+  timeout_fake->override_result = [](const std::vector<std::string>& args,
+                                     const std::string& joined)
+      -> std::optional<AndroidCommandResult> {
+    if (joined.find("cat /data/user/0/com.perfcattle.vulkantest/files/perfcattle/capture.json") !=
+            std::string::npos &&
+        joined.find("exec-out") == std::string::npos) {
+      AndroidCommandResult missing;
+      missing.launched = true;
+      missing.exit_code = 1;
+      missing.stderr_data = "cat: capture.json: No such file or directory";
+      return missing;
+    }
+    return std::nullopt;
+  };
+  options.output_dir = (dir.path / "out-timeout").string();
+  options.timeout_seconds = 0.05;
+  result = make_controller(timeout_fake).Capture(options);
+  EXPECT_FALSE(result.ok);
+  EXPECT_NE(result.error.find("timed out"), std::string::npos) << result.error;
+  EXPECT_TRUE(result.cleanup.ok);
+  EXPECT_EQ(timeout_fake->settings.at("gpu_debug_layers"), "VK_LAYER_OLD");
+  EXPECT_EQ(timeout_fake->dynamic_props.at("debug.perfcattle.frames"), "9");
+}
+
+TEST(AndroidDeployer, CaptureSnapshotFailureAbortsWithoutMutation) {
+  TempDir dir;
+  const fs::path layer = dir.path / "layer.apk";
+  std::ofstream(layer, std::ios::binary) << "layer";
+  auto fake = std::make_shared<FakeAdb>();
+  fake->settings = {{"gpu_debug_layers", "VK_LAYER_OLD"}};
+  fake->override_result = [](const std::vector<std::string>&,
+                             const std::string& joined)
+      -> std::optional<AndroidCommandResult> {
+    if (joined.find("settings get global gpu_debug_layer_app") !=
+        std::string::npos) {
+      AndroidCommandResult failed;
+      failed.launched = true;
+      failed.exit_code = 1;
+      failed.stderr_data = "settings get failed";
+      return failed;
+    }
+    return std::nullopt;
+  };
+  AndroidCaptureOptions options;
+  options.serial = "R5CX21L23NE";
+  options.package = "com.perfcattle.vulkantest";
+  options.layer_apk = layer.string();
+  options.output_dir = (dir.path / "out").string();
+  options.timeout_seconds = 5.0;
+  options.poll_interval_ms = 5;
+  const AndroidCaptureResult result = make_controller(fake).Capture(options);
+  EXPECT_FALSE(result.ok);
+  EXPECT_NE(result.error.find("snapshot"), std::string::npos) << result.error;
+  EXPECT_FALSE(result.cleanup.executed);
+  EXPECT_EQ(fake->settings.at("gpu_debug_layers"), "VK_LAYER_OLD");
+  EXPECT_FALSE(has_command(fake->calls, "settings put global"));
+  EXPECT_FALSE(has_command(fake->calls, "setprop debug.perfcattle"));
+}
+
+TEST(AndroidDeployer, CaptureRejectsFramesAboveMaximum) {
+  TempDir dir;
+  const fs::path layer = dir.path / "layer.apk";
+  std::ofstream(layer, std::ios::binary) << "layer";
+  auto fake = std::make_shared<FakeAdb>();
+  AndroidCaptureOptions options;
+  options.serial = "R5CX21L23NE";
+  options.package = "com.perfcattle.vulkantest";
+  options.layer_apk = layer.string();
+  options.output_dir = (dir.path / "out").string();
+  options.frames = kAndroidMaxFrames + 1;
+  const AndroidCaptureResult result = make_controller(fake).Capture(options);
+  EXPECT_FALSE(result.ok);
+  EXPECT_NE(result.error.find("frames"), std::string::npos) << result.error;
+  EXPECT_TRUE(fake->calls.empty());
+}
+
+TEST(AndroidDeployer, CaptureValidatesBeforeWritingArtifacts) {
+  TempDir dir;
+  const fs::path layer = dir.path / "layer.apk";
+  std::ofstream(layer, std::ios::binary) << "layer";
+  const CaptureBytes bytes = build_valid_capture();
+
+  AndroidCaptureOptions options;
+  options.serial = "R5CX21L23NE";
+  options.package = "com.perfcattle.vulkantest";
+  options.layer_apk = layer.string();
+  options.timeout_seconds = 5.0;
+  options.poll_interval_ms = 5;
+
+  auto check_no_output = [&](const fs::path& output) {
+    EXPECT_FALSE(fs::exists(output / "capture.pccap"));
+    EXPECT_FALSE(fs::exists(output / "capture.json"));
+    std::vector<fs::path> leftovers;
+    if (fs::exists(output)) {
+      for (const auto& entry : fs::directory_iterator(output)) {
+        if (entry.is_directory() &&
+            entry.path().filename().string().rfind(
+                ".perfcattle_capture_tmp_", 0) == 0) {
+          leftovers.push_back(entry.path());
+        }
+      }
+    }
+    EXPECT_TRUE(leftovers.empty());
+  };
+
+  // Truncated capture binary (valid header/magic but no end record).
+  std::string truncated("PCGPUCAP", 8);
+  const uint32_t version = 1;
+  const uint32_t api_code = 2;
+  truncated.append(reinterpret_cast<const char*>(&version), 4);
+  truncated.append(reinterpret_cast<const char*>(&api_code), 4);
+  auto truncated_fake = std::make_shared<FakeAdb>();
+  truncated_fake->pccap = truncated;
+  truncated_fake->json_text = bytes.json;
+  options.output_dir = (dir.path / "out-truncated").string();
+  AndroidCaptureResult result =
+      make_controller(truncated_fake).Capture(options);
+  EXPECT_FALSE(result.ok);
+  EXPECT_NE(result.error.find("invalid capture"), std::string::npos)
+      << result.error;
+  EXPECT_TRUE(result.cleanup.ok);
+  check_no_output(dir.path / "out-truncated");
+
+  // Complete sidecar with invalid schema.
+  nlohmann::json bad_doc = nlohmann::json::parse(bytes.json);
+  bad_doc["events"] = "not-a-list";
+  auto bad_schema_fake = std::make_shared<FakeAdb>();
+  bad_schema_fake->pccap = bytes.pccap;
+  bad_schema_fake->json_text = bad_doc.dump();
+  options.output_dir = (dir.path / "out-bad-schema").string();
+  result = make_controller(bad_schema_fake).Capture(options);
+  EXPECT_FALSE(result.ok);
+  EXPECT_NE(result.error.find("invalid capture"), std::string::npos)
+      << result.error;
+  EXPECT_TRUE(result.cleanup.ok);
+  check_no_output(dir.path / "out-bad-schema");
+
+  // Existing artifacts are preserved when validation fails.
+  const fs::path existing = dir.path / "out-existing";
+  fs::create_directories(existing);
+  std::ofstream(existing / "capture.pccap", std::ios::binary) << "old-binary";
+  std::ofstream(existing / "capture.json", std::ios::binary) << "old-json";
+  options.output_dir = existing.string();
+  result = make_controller(bad_schema_fake).Capture(options);
+  EXPECT_FALSE(result.ok);
+  EXPECT_EQ(read_file(existing / "capture.pccap"), "old-binary");
+  EXPECT_EQ(read_file(existing / "capture.json"), "old-json");
 }
 
 TEST(AndroidDeployer, CaptureEndToEndPullsValidatesAndCleansUp) {

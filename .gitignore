@@ -185,7 +185,3 @@ native/build-android/
 native/tmp_android/
 native/**/*.apk
 native/**/*.so
-/*.png
-/.zcode/
-/analysis/
-/ProfilerExportTemp/

@@ -88,6 +88,7 @@ class FakeAdb:
         install_output="Success",
         install_rc=0,
         setting_delete_ignores=(),
+        setting_put_ignores=(),
         prop_clear_ignores=(),
     ):
         self.serial = serial
@@ -115,6 +116,7 @@ class FakeAdb:
         self.install_output = install_output
         self.install_rc = install_rc
         self.setting_delete_ignores = set(setting_delete_ignores)
+        self.setting_put_ignores = set(setting_put_ignores)
         self.prop_clear_ignores = set(prop_clear_ignores)
         self.settings = {}
         self.custom_props = {}
@@ -203,6 +205,8 @@ class FakeAdb:
             return Result(1, "", "empty shell command")
         if parts[0] == "getprop":
             name = parts[1] if len(parts) > 1 else ""
+            if name in self.custom_props:
+                return Result(0, self.custom_props[name] + "\n", "")
             return Result(0, self.props.get(name, "") + "\n", "")
         if parts[0] == "setprop":
             name = parts[1] if len(parts) > 1 else ""
@@ -216,7 +220,8 @@ class FakeAdb:
             return Result(0, "", "")
         if parts[0] == "settings":
             if len(parts) >= 4 and parts[1] == "put" and parts[2] == "global":
-                self.settings[parts[3]] = " ".join(parts[4:])
+                if parts[3] not in self.setting_put_ignores:
+                    self.settings[parts[3]] = " ".join(parts[4:])
                 return Result(0, "", "")
             if len(parts) >= 4 and parts[1] == "delete" and parts[2] == "global":
                 key = parts[3]
@@ -445,9 +450,7 @@ def test_capture_timeout_raises_and_cleans_up(tmp_path, apks):
         if "cat files/perfcattle/capture.json" in text
         else None
     )
-    controller = make_controller(fake, clock=lambda: 0.0)
-    # clock stays at 0 -> force an immediate deadline with timeout=0? Use a
-    # stepping clock instead so the poll loop times out after a few iterations.
+    # Use a stepping clock so the poll loop times out after a few iterations.
     ticks = iter([0.0, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 10.0])
 
     def clock():
@@ -501,17 +504,20 @@ def test_capture_adb_failure_cleans_up_partial_settings(tmp_path, apks):
     assert "gpu_debug_app" not in fake.settings
 
 
-def test_capture_invalid_sidecar_times_out_with_cleanup(tmp_path, apks):
+def test_capture_invalid_complete_sidecar_fails_fast_with_cleanup(tmp_path, apks):
     layer, _app = apks
     bad = _document(format="wrong-format")
     fake = FakeAdb(capture_document=bad)
-    ticks = iter([0.0, 0.02, 0.04, 0.06, 0.08, 0.1, 10.0])
+    ticks = iter([0.0, 0.02, 0.04, 0.06, 10.0])
     controller = AndroidGpuController(
         runner=fake, sleep=lambda _s: None, clock=lambda: next(ticks, 10.0)
     )
-    with pytest.raises(AndroidGpuError, match="timed out|invalid") as excinfo:
+    with pytest.raises(AndroidGpuError, match="invalid capture") as excinfo:
         controller.capture(SERIAL, PACKAGE, layer, tmp_path / "out", timeout=0.05)
+    assert excinfo.value.stage == "validate"
+    assert fake.json_poll_count == 1
     assert excinfo.value.cleanup["ok"] is True
+    assert not (tmp_path / "out" / "capture.pccap").exists()
     _assert_cleanup_ran(fake)
 
 
@@ -525,17 +531,20 @@ def test_capture_invalid_pccap_magic_raises_and_cleans_up(tmp_path, apks):
     _assert_cleanup_ran(fake)
 
 
-def test_capture_invalid_schema_raises_and_cleans_up(tmp_path, apks):
+def test_capture_invalid_schema_fails_fast_and_cleans_up(tmp_path, apks):
     layer, _app = apks
     bad = _document(events="not-a-list")
     fake = FakeAdb(capture_document=bad)
-    ticks = iter([0.0, 0.02, 0.04, 0.06, 0.08, 0.1, 10.0])
+    ticks = iter([0.0, 0.02, 0.04, 0.06, 10.0])
     controller = AndroidGpuController(
         runner=fake, sleep=lambda _s: None, clock=lambda: next(ticks, 10.0)
     )
-    with pytest.raises(AndroidGpuError, match="timed out|invalid") as excinfo:
+    with pytest.raises(AndroidGpuError, match="invalid capture") as excinfo:
         controller.capture(SERIAL, PACKAGE, layer, tmp_path / "out", timeout=0.05)
+    assert excinfo.value.stage == "validate"
+    assert fake.json_poll_count == 1
     assert excinfo.value.cleanup["ok"] is True
+    assert not (tmp_path / "out" / "capture.pccap").exists()
     _assert_cleanup_ran(fake)
 
 
@@ -578,6 +587,189 @@ def test_capture_missing_apks_and_unsafe_package(tmp_path):
         controller.capture(SERIAL, PACKAGE, tmp_path / "missing.apk", tmp_path / "out")
     with pytest.raises((ValueError, AndroidGpuError), match="package|invalid"):
         controller.capture(SERIAL, "bad pkg; rm -rf /", tmp_path / "x.apk", tmp_path / "out")
+
+
+PRIOR_SETTINGS = {
+    "enable_gpu_debug_layers": "0",
+    "gpu_debug_app": "com.old.app",
+    "gpu_debug_layers": "VK_LAYER_OLD",
+    "gpu_debug_layer_app": "com.old.layer",
+}
+PRIOR_PROPS = {
+    "debug.perfcattle.capture_dir": "/data/local/tmp/old",
+    "debug.perfcattle.frames": "9",
+}
+
+
+def _seed_prior_state(fake):
+    fake.settings.update(PRIOR_SETTINGS)
+    fake.custom_props.update(PRIOR_PROPS)
+
+
+def _assert_prior_state_restored(fake):
+    assert {k: fake.settings.get(k) for k in ANDROID_GPU_DEBUG_SETTINGS} == PRIOR_SETTINGS
+    assert {p: fake.custom_props.get(p) for p in ANDROID_CAPTURE_PROPS} == PRIOR_PROPS
+
+
+def test_capture_snapshots_and_restores_preexisting_state_on_success(tmp_path, apks):
+    layer, app = apks
+    fake = FakeAdb()
+    _seed_prior_state(fake)
+    out = tmp_path / "out"
+    result = make_controller(fake).capture(
+        SERIAL, PACKAGE, layer, out, app_apk=app, frames=2, timeout=5.0
+    )
+
+    assert result.complete is True
+    assert result.cleanup["ok"] is True, result.cleanup
+    assert result.snapshot["settings"] == PRIOR_SETTINGS
+    assert result.snapshot["properties"] == PRIOR_PROPS
+    assert result.cleanup["snapshot"]["settings"] == PRIOR_SETTINGS
+    assert result.cleanup["snapshot"]["properties"] == PRIOR_PROPS
+    _assert_prior_state_restored(fake)
+    joined = [" ".join(call) for call in fake.calls]
+    assert any("settings get global gpu_debug_layers" in c for c in joined)
+    assert any("getprop debug.perfcattle.capture_dir" in c for c in joined)
+    assert any(f"settings put global gpu_debug_layers {GPU_ANDROID_LAYER_NAME}" in c for c in joined)
+    assert any("settings put global gpu_debug_layers VK_LAYER_OLD" in c for c in joined)
+    assert any("setprop debug.perfcattle.frames 9" in c for c in joined)
+
+
+def test_capture_restores_preexisting_state_on_settings_failure(tmp_path, apks):
+    layer, _app = apks
+    fake = FakeAdb()
+    _seed_prior_state(fake)
+    fake.fail = lambda args, text: (
+        Result(1, "", "settings provider unavailable")
+        if "settings put global gpu_debug_layers VK_LAYER_perfcattle_capture" in text
+        else None
+    )
+    with pytest.raises(AndroidGpuError, match="settings provider unavailable") as excinfo:
+        make_controller(fake).capture(SERIAL, PACKAGE, layer, tmp_path / "out", timeout=5.0)
+    assert excinfo.value.cleanup["ok"] is True, excinfo.value.cleanup
+    _assert_prior_state_restored(fake)
+
+
+def test_capture_restores_preexisting_state_on_timeout(tmp_path, apks):
+    layer, _app = apks
+    fake = FakeAdb(json_ready_after=10_000)
+    _seed_prior_state(fake)
+    ticks = iter([0.0, 0.02, 0.04, 0.06, 10.0])
+    controller = AndroidGpuController(
+        runner=fake, sleep=lambda _s: None, clock=lambda: next(ticks, 10.0)
+    )
+    with pytest.raises(AndroidGpuError, match="timed out") as excinfo:
+        controller.capture(SERIAL, PACKAGE, layer, tmp_path / "out", timeout=0.05)
+    assert excinfo.value.cleanup["ok"] is True, excinfo.value.cleanup
+    _assert_prior_state_restored(fake)
+
+
+def test_capture_restores_preexisting_state_on_cancel(tmp_path, apks):
+    layer, _app = apks
+    cancel = threading.Event()
+    fake = FakeAdb(json_ready_after=10_000)
+    _seed_prior_state(fake)
+    controller = make_controller(fake)
+    controller.sleep = lambda _s: cancel.set()
+    cancel.set()
+    with pytest.raises(AndroidGpuError, match="cancelled|canceled") as excinfo:
+        controller.capture(
+            SERIAL, PACKAGE, layer, tmp_path / "out", timeout=5.0, cancel_event=cancel
+        )
+    assert excinfo.value.cleanup["ok"] is True, excinfo.value.cleanup
+    _assert_prior_state_restored(fake)
+
+
+def test_capture_restores_preexisting_state_on_adb_failure(tmp_path, apks):
+    layer, _app = apks
+    fake = FakeAdb()
+    _seed_prior_state(fake)
+    fake.fail = lambda args, text: (
+        Result(1, "", "setprop failed")
+        if "setprop debug.perfcattle.frames 1" in text
+        else None
+    )
+    with pytest.raises(AndroidGpuError, match="setprop failed") as excinfo:
+        make_controller(fake).capture(SERIAL, PACKAGE, layer, tmp_path / "out", timeout=5.0)
+    assert excinfo.value.cleanup["ok"] is True, excinfo.value.cleanup
+    _assert_prior_state_restored(fake)
+
+
+def test_capture_cleanup_reports_unrestored_prior_setting(tmp_path, apks):
+    layer, _app = apks
+    fake = FakeAdb()
+    _seed_prior_state(fake)
+    fake.fail = lambda args, text: (
+        Result(0, "", "")
+        if "settings put global gpu_debug_layers VK_LAYER_OLD" in text
+        else None
+    )
+    result = make_controller(fake).capture(
+        SERIAL, PACKAGE, layer, tmp_path / "out", timeout=5.0
+    )
+    assert result.complete is True
+    assert result.cleanup["ok"] is False
+    assert any("gpu_debug_layers" in err for err in result.cleanup["errors"])
+    assert fake.settings["gpu_debug_layers"] == GPU_ANDROID_LAYER_NAME
+
+
+def test_capture_snapshot_failure_aborts_without_modifying_state(tmp_path, apks):
+    layer, _app = apks
+    fake = FakeAdb()
+    _seed_prior_state(fake)
+    fake.fail = lambda args, text: (
+        Result(1, "", "settings get failed")
+        if "settings get global gpu_debug_layer_app" in text
+        else None
+    )
+    with pytest.raises(AndroidGpuError, match="settings get failed") as excinfo:
+        make_controller(fake).capture(SERIAL, PACKAGE, layer, tmp_path / "out", timeout=5.0)
+    assert excinfo.value.stage == "snapshot"
+    joined = [" ".join(call) for call in fake.calls]
+    assert not any("settings put global" in c for c in joined)
+    assert not any("setprop debug.perfcattle" in c for c in joined)
+    _assert_prior_state_restored(fake)
+
+
+def test_capture_rejects_frames_above_maximum(tmp_path, apks):
+    layer, _app = apks
+    fake = FakeAdb()
+    controller = make_controller(fake)
+    with pytest.raises(ValueError, match="frames"):
+        controller.capture(SERIAL, PACKAGE, layer, tmp_path / "out", frames=1001)
+    assert fake.calls == []
+
+
+def test_capture_custom_remote_dir_derives_run_as_paths(tmp_path, apks):
+    layer, _app = apks
+    fake = FakeAdb()
+    custom = "/data/local/tmp/perfcap"
+    result = make_controller(fake).capture(
+        SERIAL, PACKAGE, layer, tmp_path / "out", remote_dir=custom, timeout=5.0
+    )
+    assert result.complete is True
+    joined = [" ".join(call) for call in fake.calls]
+    assert any(f"run-as {PACKAGE} mkdir -p {custom}" in call for call in joined)
+    assert any(
+        f"run-as {PACKAGE} rm -f {custom}/capture.pccap {custom}/capture.json" in call
+        for call in joined
+    )
+    assert any(f"setprop debug.perfcattle.capture_dir {custom}" in call for call in joined)
+
+
+def test_cleanup_invalid_serial_or_package_returns_error_dict():
+    fake = FakeAdb()
+    controller = make_controller(fake)
+    for bad_serial in ("bad serial!", "OTHER", ""):
+        result = controller.cleanup(bad_serial, PACKAGE)
+        assert result["ok"] is False
+        assert result["errors"]
+    for bad_package in ("bad pkg; rm -rf /", ""):
+        result = controller.cleanup(SERIAL, bad_package)
+        assert result["ok"] is False
+        assert result["errors"]
+    assert fake.settings == {}
+    assert fake.force_stops == []
 
 
 def test_cleanup_is_idempotent_and_tolerates_adb_failures():
