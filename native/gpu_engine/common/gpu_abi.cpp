@@ -3,6 +3,8 @@
 #include "result.h"
 
 #include <filesystem>
+#include <iomanip>
+#include <sstream>
 #include <string>
 #include <system_error>
 
@@ -29,6 +31,15 @@ int unknown_session(uint32_t session_id) {
   return PC_ERR_NOT_FOUND;
 }
 
+#ifdef _WIN32
+std::string format_hresult(HRESULT hr) {
+  std::ostringstream out;
+  out << "0x" << std::hex << std::uppercase << std::setw(8) << std::setfill('0')
+      << static_cast<uint32_t>(hr);
+  return out.str();
+}
+#endif
+
 }  // namespace
 
 extern "C" {
@@ -47,18 +58,20 @@ PC_EXPORT int pc_gpu_probe_d3d11(void) {
   ID3D11Device* device = nullptr;
   D3D_FEATURE_LEVEL feature_level = D3D_FEATURE_LEVEL_11_0;
 
-  HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr,
-                                 0, D3D11_SDK_VERSION, &device, &feature_level, nullptr);
-  if (FAILED(hr) || device == nullptr) {
+  const HRESULT hardware_hr =
+      D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                        D3D11_SDK_VERSION, &device, &feature_level, nullptr);
+  HRESULT warp_hr = E_FAIL;
+  if (FAILED(hardware_hr) || device == nullptr) {
     if (device != nullptr) {
       device->Release();
       device = nullptr;
     }
-    hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
-                           D3D11_SDK_VERSION, &device, &feature_level, nullptr);
+    warp_hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                D3D11_SDK_VERSION, &device, &feature_level, nullptr);
   }
 
-  if (SUCCEEDED(hr) && device != nullptr) {
+  if (device != nullptr && (SUCCEEDED(hardware_hr) || SUCCEEDED(warp_hr))) {
     device->Release();
     perfcattle::clear_last_error();
     return PC_OK;
@@ -67,8 +80,10 @@ PC_EXPORT int pc_gpu_probe_d3d11(void) {
     device->Release();
   }
 
-  perfcattle::set_last_error(
-      "D3D11 device creation failed: neither hardware nor WARP adapter is available");
+  std::ostringstream message;
+  message << "D3D11 device creation failed: hardware HRESULT="
+          << format_hresult(hardware_hr) << ", WARP HRESULT=" << format_hresult(warp_hr);
+  perfcattle::set_last_error(message.str());
   return PC_ERR_UNAVAILABLE;
 #else
   perfcattle::set_last_error("D3D11 probing is only supported on Windows");

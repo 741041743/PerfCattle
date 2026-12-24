@@ -29,16 +29,6 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 include(CTest)
 enable_testing()
 
-include(FetchContent)
-set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
-set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
-set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
-FetchContent_Declare(
-  googletest
-  URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.zip
-)
-FetchContent_MakeAvailable(googletest)
-
 # zig c++ does not receive -L from link_directories(), so resolve SDK import
 # libraries to absolute paths (see native/README.md).
 set(PC_WINSDK_LIB_DIR
@@ -79,12 +69,26 @@ add_executable(gpu_capture
 )
 target_link_libraries(gpu_capture PRIVATE perfcattle_gpu)
 
+# gpu_replay currently only prints the compile-time schema version and does not
+# call into the engine, so it does not link perfcattle_gpu (or load its DLL).
 add_executable(gpu_replay
   cli/gpu_replay_main.cpp
 )
-target_link_libraries(gpu_replay PRIVATE perfcattle_gpu)
+target_include_directories(gpu_replay PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
 
 if(BUILD_TESTING)
+  include(FetchContent)
+  set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+  set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+  set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+  FetchContent_Declare(
+    googletest
+    URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.zip
+  )
+  FetchContent_MakeAvailable(googletest)
+
   add_executable(test_result
     tests/test_result.cpp
   )
@@ -93,4 +97,19 @@ if(BUILD_TESTING)
     GTest::gtest_main
   )
   add_test(NAME test_result COMMAND test_result)
+
+  function(pc_add_cli_contract_test name cli mode)
+    add_test(
+      NAME ${name}
+      COMMAND ${CMAKE_COMMAND}
+        "-DCLI=$<TARGET_FILE:${cli}>"
+        "-DMODE=${mode}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_contract.cmake"
+    )
+  endfunction()
+
+  pc_add_cli_contract_test(gpu_replay_version gpu_replay version)
+  pc_add_cli_contract_test(gpu_capture_probe_d3d11 gpu_capture probe)
+  pc_add_cli_contract_test(gpu_capture_rejects_unknown_args gpu_capture invalid)
+  pc_add_cli_contract_test(gpu_replay_rejects_unknown_args gpu_replay invalid)
 endif()

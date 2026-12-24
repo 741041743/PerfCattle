@@ -1,0 +1,65 @@
+# CLI contract tests for gpu_capture.exe / gpu_replay.exe.
+# Invoked by CTest as:
+#   cmake -DCLI=<executable> -DMODE=<version|probe|invalid> -P cli_contract.cmake
+
+if(NOT DEFINED CLI OR NOT DEFINED MODE)
+  message(FATAL_ERROR "CLI and MODE must be provided")
+endif()
+
+function(run_cli out_var err_var result_var)
+  execute_process(
+    COMMAND "${CLI}" ${ARGN}
+    RESULT_VARIABLE result
+    OUTPUT_VARIABLE out
+    ERROR_VARIABLE err
+  )
+  string(REPLACE "\r\n" "\n" out "${out}")
+  string(REPLACE "\r\n" "\n" err "${err}")
+  set(${out_var} "${out}" PARENT_SCOPE)
+  set(${err_var} "${err}" PARENT_SCOPE)
+  set(${result_var} "${result}" PARENT_SCOPE)
+endfunction()
+
+if(MODE STREQUAL "version")
+  run_cli(out err result --version)
+  if(NOT "${result}" STREQUAL "0")
+    message(FATAL_ERROR "expected exit code 0, got '${result}'")
+  endif()
+  if(NOT out STREQUAL "1\n")
+    message(FATAL_ERROR "expected stdout exactly '1\\n', got '${out}'")
+  endif()
+  if(NOT err STREQUAL "")
+    message(FATAL_ERROR "expected empty stderr, got '${err}'")
+  endif()
+  message(STATUS "version contract ok")
+elseif(MODE STREQUAL "probe")
+  run_cli(out err result --probe-d3d11)
+  if(NOT "${result}" STREQUAL "0")
+    message(FATAL_ERROR "expected exit code 0, got '${result}'")
+  endif()
+  if(NOT out STREQUAL "{\"available\": true}\n"
+     AND NOT out STREQUAL "{\"available\": false}\n")
+    message(FATAL_ERROR "unexpected probe stdout: '${out}'")
+  endif()
+  if(NOT err STREQUAL "")
+    message(FATAL_ERROR "expected empty stderr, got '${err}'")
+  endif()
+  message(STATUS "probe contract ok")
+elseif(MODE STREQUAL "invalid")
+  run_cli(out err result --bogus)
+  if("${result}" STREQUAL "0")
+    message(FATAL_ERROR "expected non-zero exit code for unknown argument")
+  endif()
+  if(err STREQUAL "")
+    message(FATAL_ERROR "expected an error message on stderr")
+  endif()
+  if(NOT err MATCHES "usage:")
+    message(FATAL_ERROR "expected usage message on stderr, got '${err}'")
+  endif()
+  if(NOT out STREQUAL "")
+    message(FATAL_ERROR "expected empty stdout for unknown argument, got '${out}'")
+  endif()
+  message(STATUS "unknown-argument contract ok")
+else()
+  message(FATAL_ERROR "unknown MODE '${MODE}'")
+endif()

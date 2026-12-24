@@ -3,14 +3,20 @@
 #include "perfcattle_gpu.h"
 
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <system_error>
+#include <thread>
 
 namespace {
 
 const char* non_empty_error() {
   const char* error = pc_gpu_last_error();
   EXPECT_NE(error, nullptr);
+  if (error == nullptr) {
+    return "";
+  }
   EXPECT_STRNE(error, "");
   return error;
 }
@@ -131,6 +137,70 @@ TEST(ReplayToJson, NonexistentCapturePathReturnsErrorWithLastError) {
   EXPECT_EQ(result, PC_ERR_NOT_FOUND);
   const char* error = non_empty_error();
   EXPECT_NE(std::string(error).find("not found"), std::string::npos);
+}
+
+TEST(ReplayToJson, ExistingRegularFileReturnsNotImplementedWithoutWritingOutput) {
+  const auto capture = temp_path("perfcattle_task2_existing_capture.pcgpu");
+  const auto output = temp_path("perfcattle_task2_replay_output.json");
+  std::error_code ec;
+  std::filesystem::remove(capture, ec);
+  std::filesystem::remove(output, ec);
+
+  {
+    std::ofstream file(capture, std::ios::binary);
+    ASSERT_TRUE(file.good());
+    file << "PCGPU placeholder capture";
+  }
+
+  const std::string capture_str = capture.string();
+  const std::string output_str = output.string();
+
+  EXPECT_EQ(pc_gpu_replay_to_json(capture_str.c_str(), output_str.c_str(), nullptr),
+            PC_ERR_NOT_IMPLEMENTED);
+  const char* error = non_empty_error();
+  EXPECT_NE(std::string(error).find("not implemented"), std::string::npos);
+  EXPECT_FALSE(std::filesystem::exists(output));
+
+  {
+    std::ofstream file(output, std::ios::binary);
+    ASSERT_TRUE(file.good());
+    file << "sentinel";
+  }
+
+  EXPECT_EQ(pc_gpu_replay_to_json(capture_str.c_str(), output_str.c_str(), nullptr),
+            PC_ERR_NOT_IMPLEMENTED);
+
+  std::ifstream input(output, std::ios::binary);
+  const std::string contents((std::istreambuf_iterator<char>(input)),
+                             std::istreambuf_iterator<char>());
+  EXPECT_EQ(contents, "sentinel");
+
+  std::filesystem::remove(capture, ec);
+  std::filesystem::remove(output, ec);
+}
+
+TEST(LastError, IsIsolatedPerThread) {
+  ASSERT_EQ(pc_gpu_trigger_capture(111111u, 1u), PC_ERR_NOT_FOUND);
+  const std::string main_error = pc_gpu_last_error();
+  ASSERT_FALSE(main_error.empty());
+
+  std::string worker_initial = "unset";
+  std::string worker_error;
+  int worker_result = PC_OK;
+  std::thread worker([&]() {
+    const char* initial = pc_gpu_last_error();
+    worker_initial = initial == nullptr ? "<null>" : initial;
+    worker_result = pc_gpu_trigger_capture(222222u, 1u);
+    const char* error = pc_gpu_last_error();
+    worker_error = error == nullptr ? "<null>" : error;
+  });
+  worker.join();
+
+  EXPECT_EQ(worker_initial, "");
+  EXPECT_EQ(worker_result, PC_ERR_NOT_FOUND);
+  EXPECT_NE(worker_error.find("222222"), std::string::npos);
+  EXPECT_EQ(worker_error.find("111111"), std::string::npos);
+  EXPECT_EQ(std::string(pc_gpu_last_error()), main_error);
 }
 
 TEST(Shutdown, IsIdempotentAndClearsLastError) {

@@ -36,6 +36,17 @@ typedef enum PcGpuResult {
 } PcGpuResult;
 
 PC_EXPORT uint32_t pc_gpu_engine_version(void);
+
+/* Returns the calling thread's last error message as a null-terminated string
+ * (never NULL; an empty string means no error is set).
+ *
+ * Ownership and lifetime: the returned buffer is owned by the library and
+ * must not be freed or modified by the caller. The pointer remains valid only
+ * until the next PerfCattle GPU API call on the same thread, which may replace
+ * or clear the message.
+ *
+ * Thread affinity: error state is thread-local. Each thread observes only
+ * errors produced by its own API calls. */
 PC_EXPORT const char* pc_gpu_last_error(void);
 PC_EXPORT int pc_gpu_probe_d3d11(void);
 PC_EXPORT int pc_gpu_start_capture(const char* target_exe, const char* target_args,
