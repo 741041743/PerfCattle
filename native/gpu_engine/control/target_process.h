@@ -27,6 +27,11 @@ struct TargetSession {
 
 struct TargetLaunchOptions {
   uint32_t handshake_timeout_ms = 5000;
+  /* When non-empty, the DLL is injected into the suspended target with
+   * LoadLibraryW before the main thread is resumed. The target's hook worker
+   * must send Ready on the control pipe before the main thread starts. An
+   * empty path keeps the Task 4 behavior (no injection). */
+  std::filesystem::path hook_dll;
 };
 
 inline constexpr uint32_t kDefaultTriggerTimeoutMs = 5000;
@@ -34,9 +39,15 @@ inline constexpr uint32_t kDefaultTriggerTimeoutMs = 5000;
 bool target_session_active(const TargetSession& session) noexcept;
 
 /* Launches `exe` with `args` suspended, injects PERFCATTLE_GPU_PIPE and
- * PERFCATTLE_GPU_CAPTURE into its environment, resumes it, creates a unique
- * named pipe (\\.\pipe\perfcattle_gpu_<controller_pid>_<counter>) and waits for
- * the target to connect and send Ready. No DLL injection is performed here.
+ * PERFCATTLE_GPU_CAPTURE into its environment, creates a unique named pipe
+ * (\\.\pipe\perfcattle_gpu_<controller_pid>_<counter>), and waits for the
+ * target to connect and send Ready.
+ *
+ * If options.hook_dll is non-empty the DLL is injected (VirtualAllocEx +
+ * WriteProcessMemory + CreateRemoteThread(LoadLibraryW)) while the main thread
+ * is still suspended, and the main thread is only resumed after the injected
+ * hook worker completes the Ready handshake. Otherwise the main thread is
+ * resumed immediately, matching the Task 4 behavior without injection.
  *
  * On any failure the process is terminated, all handles are closed, `*out`
  * is reset, and the last-error slot has a descriptive message. Returns one of

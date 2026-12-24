@@ -110,6 +110,23 @@ bool parse_start_options(const char* options_json,
         out.handshake_timeout_ms = static_cast<uint32_t>(raw);
       }
     }
+    if (parsed.contains("hook_dll")) {
+      const nlohmann::json& value = parsed.at("hook_dll");
+      if (!value.is_string()) {
+        error = "invalid options_json: hook_dll must be a string";
+        return false;
+      }
+      const std::string hook_path = value.get<std::string>();
+      if (!hook_path.empty()) {
+        try {
+          out.hook_dll = std::filesystem::u8path(hook_path);
+        } catch (const std::exception& exception) {
+          error = std::string("invalid options_json: invalid hook_dll path: ") +
+                  exception.what();
+          return false;
+        }
+      }
+    }
     return true;
   } catch (const std::exception& exception) {
     error = std::string("invalid options_json: ") + exception.what();

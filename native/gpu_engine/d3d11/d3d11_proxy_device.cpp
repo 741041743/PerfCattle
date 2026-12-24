@@ -1,0 +1,864 @@
+#include "d3d11_proxy_device.h"
+
+#include "d3d11_proxy_context.h"
+
+#include <mutex>
+#include <system_error>
+#include <unordered_map>
+
+namespace perfcattle {
+namespace {
+
+/* Full vtable sizes include the derived-interface methods that the D3D11
+ * runtime places after the base interface slots in the same vtable
+ * (ID3D11Device5 = 69 slots, ID3D11DeviceContext4 = 149 slots, IDXGISwapChain4
+ * = 41 slots). Copying the full range keeps calls through interfaces obtained
+ * via QueryInterface valid while only base-interface slots are overridden. */
+constexpr size_t kDeviceVtableSlots = 69u;
+constexpr size_t kSwapChainVtableSlots = 41u;
+
+constexpr size_t kSlotCreateBuffer = 3u;
+constexpr size_t kSlotCreateTexture2D = 5u;
+constexpr size_t kSlotCreateShaderResourceView = 7u;
+constexpr size_t kSlotCreateRenderTargetView = 9u;
+constexpr size_t kSlotCreateDepthStencilView = 10u;
+constexpr size_t kSlotCreateInputLayout = 11u;
+constexpr size_t kSlotCreateVertexShader = 12u;
+constexpr size_t kSlotCreatePixelShader = 15u;
+constexpr size_t kSlotCreateComputeShader = 18u;
+constexpr size_t kSlotGetImmediateContext = 40u;
+
+constexpr size_t kSlotSwapChainPresent = 8u;
+
+std::mutex g_install_mutex;
+std::mutex g_vtable_mutex;
+std::unordered_map<const void*, std::vector<void*>> g_patched_vtables;
+
+uint64_t pointer_key(const void* pointer) {
+  return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pointer));
+}
+
+using CreateBufferFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
+                                                   const D3D11_BUFFER_DESC*,
+                                                   const D3D11_SUBRESOURCE_DATA*,
+                                                   ID3D11Buffer**);
+using CreateTexture2DFn = HRESULT(STDMETHODCALLTYPE*)(
+    ID3D11Device*, const D3D11_TEXTURE2D_DESC*, const D3D11_SUBRESOURCE_DATA*,
+    ID3D11Texture2D**);
+using CreateShaderResourceViewFn = HRESULT(STDMETHODCALLTYPE*)(
+    ID3D11Device*, ID3D11Resource*, const D3D11_SHADER_RESOURCE_VIEW_DESC*,
+    ID3D11ShaderResourceView**);
+using CreateRenderTargetViewFn = HRESULT(STDMETHODCALLTYPE*)(
+    ID3D11Device*, ID3D11Resource*, const D3D11_RENDER_TARGET_VIEW_DESC*,
+    ID3D11RenderTargetView**);
+using CreateDepthStencilViewFn = HRESULT(STDMETHODCALLTYPE*)(
+    ID3D11Device*, ID3D11Resource*, const D3D11_DEPTH_STENCIL_VIEW_DESC*,
+    ID3D11DepthStencilView**);
+using CreateInputLayoutFn = HRESULT(STDMETHODCALLTYPE*)(
+    ID3D11Device*, const D3D11_INPUT_ELEMENT_DESC*, UINT, const void*, SIZE_T,
+    ID3D11InputLayout**);
+using CreateVertexShaderFn = HRESULT(STDMETHODCALLTYPE*)(
+    ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*,
+    ID3D11VertexShader**);
+using CreatePixelShaderFn = HRESULT(STDMETHODCALLTYPE*)(
+    ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*,
+    ID3D11PixelShader**);
+using CreateComputeShaderFn = HRESULT(STDMETHODCALLTYPE*)(
+    ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*,
+    ID3D11ComputeShader**);
+using GetImmediateContextFn = void(STDMETHODCALLTYPE*)(ID3D11Device*,
+                                                       ID3D11DeviceContext**);
+using SwapChainPresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT,
+                                                       UINT);
+
+CreateBufferFn g_orig_create_buffer = nullptr;
+CreateTexture2DFn g_orig_create_texture2d = nullptr;
+CreateShaderResourceViewFn g_orig_create_srv = nullptr;
+CreateRenderTargetViewFn g_orig_create_rtv = nullptr;
+CreateDepthStencilViewFn g_orig_create_dsv = nullptr;
+CreateInputLayoutFn g_orig_create_input_layout = nullptr;
+CreateVertexShaderFn g_orig_create_vertex_shader = nullptr;
+CreatePixelShaderFn g_orig_create_pixel_shader = nullptr;
+CreateComputeShaderFn g_orig_create_compute_shader = nullptr;
+GetImmediateContextFn g_orig_get_immediate_context = nullptr;
+SwapChainPresentFn g_orig_swapchain_present = nullptr;
+
+UINT view_dimension_enum(const D3D11_RENDER_TARGET_VIEW_DESC& desc) {
+  return static_cast<UINT>(desc.ViewDimension);
+}
+
+UINT view_dimension_enum(const D3D11_DEPTH_STENCIL_VIEW_DESC& desc) {
+  return static_cast<UINT>(desc.ViewDimension);
+}
+
+UINT view_dimension_enum(const D3D11_SHADER_RESOURCE_VIEW_DESC& desc) {
+  return static_cast<UINT>(desc.ViewDimension);
+}
+
+void fill_texture_descriptor(ResourceRecord& record,
+                             const D3D11_TEXTURE2D_DESC& desc) {
+  record.width = desc.Width;
+  record.height = desc.Height;
+  record.depth = 1u;
+  record.format = dxgi_format_name(desc.Format);
+  record.details = nlohmann::json::object();
+  record.details["format_code"] = static_cast<uint32_t>(desc.Format);
+  record.details["mip_levels"] = desc.MipLevels;
+  record.details["array_size"] = desc.ArraySize;
+  record.details["sample_count"] = desc.SampleDesc.Count;
+  record.details["sample_quality"] = desc.SampleDesc.Quality;
+  record.details["usage"] = desc.Usage;
+  record.details["bind_flags"] = desc.BindFlags;
+  record.details["cpu_access_flags"] = desc.CPUAccessFlags;
+  record.details["misc_flags"] = desc.MiscFlags;
+}
+
+void fill_buffer_descriptor(ResourceRecord& record,
+                            const D3D11_BUFFER_DESC& desc) {
+  record.length = desc.ByteWidth;
+  record.stride = desc.StructureByteStride;
+  record.details = nlohmann::json::object();
+  record.details["usage"] = desc.Usage;
+  record.details["bind_flags"] = desc.BindFlags;
+  record.details["cpu_access_flags"] = desc.CPUAccessFlags;
+  record.details["misc_flags"] = desc.MiscFlags;
+}
+
+ResourceRecord make_texture_record(const D3D11_TEXTURE2D_DESC& desc) {
+  ResourceRecord record;
+  record.kind = "texture2d";
+  fill_texture_descriptor(record, desc);
+  return record;
+}
+
+ResourceRecord make_buffer_record(const D3D11_BUFFER_DESC& desc) {
+  ResourceRecord record;
+  record.kind = "buffer";
+  fill_buffer_descriptor(record, desc);
+  return record;
+}
+
+void record_created_rtv(ID3D11RenderTargetView* view, ID3D11Resource* resource) {
+  if (view == nullptr) {
+    return;
+  }
+  D3D11_RENDER_TARGET_VIEW_DESC view_desc{};
+  view->GetDesc(&view_desc);
+  ResourceRecord record;
+  record.kind = "rtv";
+  record.format = dxgi_format_name(view_desc.Format);
+  const uint32_t resource_id = ensure_resource_for(resource);
+  if (resource != nullptr) {
+    ID3D11Texture2D* texture = nullptr;
+    if (SUCCEEDED(resource->QueryInterface(
+            IID_ID3D11Texture2D, reinterpret_cast<void**>(&texture))) &&
+        texture != nullptr) {
+      D3D11_TEXTURE2D_DESC texture_desc{};
+      texture->GetDesc(&texture_desc);
+      record.width = texture_desc.Width;
+      record.height = texture_desc.Height;
+      texture->Release();
+    }
+  }
+  record.details = nlohmann::json::object();
+  record.details["texture_id"] = resource_id;
+  record.details["view_dimension"] = view_dimension_enum(view_desc);
+  record.details["format_code"] = static_cast<uint32_t>(view_desc.Format);
+  global_d3d11_capture_state().register_resource(pointer_key(view), record);
+}
+
+void record_created_dsv(ID3D11DepthStencilView* view,
+                        ID3D11Resource* resource) {
+  if (view == nullptr) {
+    return;
+  }
+  D3D11_DEPTH_STENCIL_VIEW_DESC view_desc{};
+  view->GetDesc(&view_desc);
+  ResourceRecord record;
+  record.kind = "dsv";
+  record.format = dxgi_format_name(view_desc.Format);
+  const uint32_t resource_id = ensure_resource_for(resource);
+  if (resource != nullptr) {
+    ID3D11Texture2D* texture = nullptr;
+    if (SUCCEEDED(resource->QueryInterface(
+            IID_ID3D11Texture2D, reinterpret_cast<void**>(&texture))) &&
+        texture != nullptr) {
+      D3D11_TEXTURE2D_DESC texture_desc{};
+      texture->GetDesc(&texture_desc);
+      record.width = texture_desc.Width;
+      record.height = texture_desc.Height;
+      texture->Release();
+    }
+  }
+  record.details = nlohmann::json::object();
+  record.details["texture_id"] = resource_id;
+  record.details["view_dimension"] = view_dimension_enum(view_desc);
+  record.details["flags"] = view_desc.Flags;
+  record.details["format_code"] = static_cast<uint32_t>(view_desc.Format);
+  global_d3d11_capture_state().register_resource(pointer_key(view), record);
+}
+
+void record_created_srv(ID3D11ShaderResourceView* view,
+                        ID3D11Resource* resource) {
+  if (view == nullptr) {
+    return;
+  }
+  D3D11_SHADER_RESOURCE_VIEW_DESC view_desc{};
+  view->GetDesc(&view_desc);
+  ResourceRecord record;
+  record.kind = "srv";
+  record.format = dxgi_format_name(view_desc.Format);
+  const uint32_t resource_id = ensure_resource_for(resource);
+  if (resource != nullptr) {
+    ID3D11Texture2D* texture = nullptr;
+    if (SUCCEEDED(resource->QueryInterface(
+            IID_ID3D11Texture2D, reinterpret_cast<void**>(&texture))) &&
+        texture != nullptr) {
+      D3D11_TEXTURE2D_DESC texture_desc{};
+      texture->GetDesc(&texture_desc);
+      record.width = texture_desc.Width;
+      record.height = texture_desc.Height;
+      texture->Release();
+    }
+  }
+  record.details = nlohmann::json::object();
+  record.details["resource_id"] = resource_id;
+  record.details["view_dimension"] = view_dimension_enum(view_desc);
+  record.details["format_code"] = static_cast<uint32_t>(view_desc.Format);
+  global_d3d11_capture_state().register_resource(pointer_key(view), record);
+}
+
+void record_created_input_layout(ID3D11InputLayout* layout,
+                                 const D3D11_INPUT_ELEMENT_DESC* elements,
+                                 UINT element_count) {
+  if (layout == nullptr) {
+    return;
+  }
+  ResourceRecord record;
+  record.kind = "input_layout";
+  nlohmann::json element_array = nlohmann::json::array();
+  if (elements != nullptr) {
+    for (UINT i = 0; i < element_count; ++i) {
+      nlohmann::json element = nlohmann::json::object();
+      element["semantic"] =
+          elements[i].SemanticName != nullptr ? elements[i].SemanticName : "";
+      element["semantic_index"] = elements[i].SemanticIndex;
+      element["format"] = dxgi_format_name(elements[i].Format);
+      element["input_slot"] = elements[i].InputSlot;
+      element["aligned_byte_offset"] = elements[i].AlignedByteOffset;
+      element_array.push_back(std::move(element));
+    }
+  }
+  record.details = nlohmann::json::object();
+  record.details["element_count"] = element_count;
+  record.details["elements"] = std::move(element_array);
+  global_d3d11_capture_state().register_resource(pointer_key(layout), record);
+}
+
+void record_created_shader(void* shader, const char* stage,
+                           const void* /*bytecode*/, SIZE_T bytecode_length) {
+  if (shader == nullptr) {
+    return;
+  }
+  ResourceRecord record;
+  record.kind = "shader";
+  record.length = static_cast<uint64_t>(bytecode_length);
+  record.details = nlohmann::json::object();
+  record.details["stage"] = stage;
+  record.details["bytecode_length"] = static_cast<uint64_t>(bytecode_length);
+  global_d3d11_capture_state().register_resource(pointer_key(shader), record);
+}
+
+HRESULT STDMETHODCALLTYPE Hook_CreateBuffer(
+    ID3D11Device* self, const D3D11_BUFFER_DESC* desc,
+    const D3D11_SUBRESOURCE_DATA* initial_data, ID3D11Buffer** ppBuffer) {
+  if (g_orig_create_buffer == nullptr) {
+    return E_FAIL;
+  }
+  const HRESULT hr =
+      g_orig_create_buffer(self, desc, initial_data, ppBuffer);
+  if (SUCCEEDED(hr) && ppBuffer != nullptr && *ppBuffer != nullptr) {
+    try {
+      register_buffer_resource(*ppBuffer, desc);
+    } catch (...) {
+    }
+  }
+  return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hook_CreateTexture2D(
+    ID3D11Device* self, const D3D11_TEXTURE2D_DESC* desc,
+    const D3D11_SUBRESOURCE_DATA* initial_data, ID3D11Texture2D** ppTexture) {
+  if (g_orig_create_texture2d == nullptr) {
+    return E_FAIL;
+  }
+  const HRESULT hr =
+      g_orig_create_texture2d(self, desc, initial_data, ppTexture);
+  if (SUCCEEDED(hr) && ppTexture != nullptr && *ppTexture != nullptr) {
+    try {
+      register_texture2d_resource(*ppTexture, desc);
+    } catch (...) {
+    }
+  }
+  return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hook_CreateShaderResourceView(
+    ID3D11Device* self, ID3D11Resource* resource,
+    const D3D11_SHADER_RESOURCE_VIEW_DESC* desc,
+    ID3D11ShaderResourceView** ppView) {
+  if (g_orig_create_srv == nullptr) {
+    return E_FAIL;
+  }
+  const HRESULT hr = g_orig_create_srv(self, resource, desc, ppView);
+  if (SUCCEEDED(hr) && ppView != nullptr && *ppView != nullptr) {
+    try {
+      record_created_srv(*ppView, resource);
+    } catch (...) {
+    }
+  }
+  return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hook_CreateRenderTargetView(
+    ID3D11Device* self, ID3D11Resource* resource,
+    const D3D11_RENDER_TARGET_VIEW_DESC* desc,
+    ID3D11RenderTargetView** ppView) {
+  if (g_orig_create_rtv == nullptr) {
+    return E_FAIL;
+  }
+  const HRESULT hr = g_orig_create_rtv(self, resource, desc, ppView);
+  if (SUCCEEDED(hr) && ppView != nullptr && *ppView != nullptr) {
+    try {
+      record_created_rtv(*ppView, resource);
+    } catch (...) {
+    }
+  }
+  return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hook_CreateDepthStencilView(
+    ID3D11Device* self, ID3D11Resource* resource,
+    const D3D11_DEPTH_STENCIL_VIEW_DESC* desc,
+    ID3D11DepthStencilView** ppView) {
+  if (g_orig_create_dsv == nullptr) {
+    return E_FAIL;
+  }
+  const HRESULT hr = g_orig_create_dsv(self, resource, desc, ppView);
+  if (SUCCEEDED(hr) && ppView != nullptr && *ppView != nullptr) {
+    try {
+      record_created_dsv(*ppView, resource);
+    } catch (...) {
+    }
+  }
+  return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hook_CreateInputLayout(
+    ID3D11Device* self, const D3D11_INPUT_ELEMENT_DESC* elements,
+    UINT element_count, const void* shader_bytecode,
+    SIZE_T shader_bytecode_length, ID3D11InputLayout** ppLayout) {
+  if (g_orig_create_input_layout == nullptr) {
+    return E_FAIL;
+  }
+  const HRESULT hr = g_orig_create_input_layout(
+      self, elements, element_count, shader_bytecode, shader_bytecode_length,
+      ppLayout);
+  if (SUCCEEDED(hr) && ppLayout != nullptr && *ppLayout != nullptr) {
+    try {
+      record_created_input_layout(*ppLayout, elements, element_count);
+    } catch (...) {
+    }
+  }
+  return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hook_CreateVertexShader(
+    ID3D11Device* self, const void* bytecode, SIZE_T bytecode_length,
+    ID3D11ClassLinkage* class_linkage, ID3D11VertexShader** ppShader) {
+  if (g_orig_create_vertex_shader == nullptr) {
+    return E_FAIL;
+  }
+  const HRESULT hr = g_orig_create_vertex_shader(
+      self, bytecode, bytecode_length, class_linkage, ppShader);
+  if (SUCCEEDED(hr) && ppShader != nullptr && *ppShader != nullptr) {
+    try {
+      record_created_shader(*ppShader, "vertex", bytecode, bytecode_length);
+    } catch (...) {
+    }
+  }
+  return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hook_CreatePixelShader(
+    ID3D11Device* self, const void* bytecode, SIZE_T bytecode_length,
+    ID3D11ClassLinkage* class_linkage, ID3D11PixelShader** ppShader) {
+  if (g_orig_create_pixel_shader == nullptr) {
+    return E_FAIL;
+  }
+  const HRESULT hr = g_orig_create_pixel_shader(
+      self, bytecode, bytecode_length, class_linkage, ppShader);
+  if (SUCCEEDED(hr) && ppShader != nullptr && *ppShader != nullptr) {
+    try {
+      record_created_shader(*ppShader, "pixel", bytecode, bytecode_length);
+    } catch (...) {
+    }
+  }
+  return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hook_CreateComputeShader(
+    ID3D11Device* self, const void* bytecode, SIZE_T bytecode_length,
+    ID3D11ClassLinkage* class_linkage, ID3D11ComputeShader** ppShader) {
+  if (g_orig_create_compute_shader == nullptr) {
+    return E_FAIL;
+  }
+  const HRESULT hr = g_orig_create_compute_shader(
+      self, bytecode, bytecode_length, class_linkage, ppShader);
+  if (SUCCEEDED(hr) && ppShader != nullptr && *ppShader != nullptr) {
+    try {
+      record_created_shader(*ppShader, "compute", bytecode, bytecode_length);
+    } catch (...) {
+    }
+  }
+  return hr;
+}
+
+void STDMETHODCALLTYPE Hook_GetImmediateContext(
+    ID3D11Device* self, ID3D11DeviceContext** ppContext) {
+  if (g_orig_get_immediate_context == nullptr) {
+    if (ppContext != nullptr) {
+      *ppContext = nullptr;
+    }
+    return;
+  }
+  g_orig_get_immediate_context(self, ppContext);
+  if (ppContext != nullptr && *ppContext != nullptr) {
+    try {
+      install_context_hooks(*ppContext);
+    } catch (...) {
+    }
+  }
+}
+
+HRESULT STDMETHODCALLTYPE Hook_SwapChainPresent(IDXGISwapChain* self,
+                                                UINT sync_interval,
+                                                UINT flags) {
+  if (g_orig_swapchain_present == nullptr) {
+    return E_FAIL;
+  }
+  const HRESULT hr = g_orig_swapchain_present(self, sync_interval, flags);
+  try {
+    const uint32_t swapchain_id = resource_id_for_pointer(self);
+    global_d3d11_capture_state().record_present(swapchain_id, sync_interval,
+                                                flags);
+  } catch (...) {
+  }
+  return hr;
+}
+
+}  // namespace
+
+D3D11CaptureState& global_d3d11_capture_state() {
+  static D3D11CaptureState state;
+  return state;
+}
+
+bool interpose_vtable(void* object, size_t slot_count,
+                      const std::vector<std::pair<size_t, void*>>& overrides) {
+  if (object == nullptr || slot_count == 0) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(g_vtable_mutex);
+  if (g_patched_vtables.find(object) != g_patched_vtables.end()) {
+    return false;
+  }
+  void** original_vtable = *reinterpret_cast<void***>(object);
+  if (original_vtable == nullptr) {
+    return false;
+  }
+  std::vector<void*> hooked(slot_count);
+  for (size_t i = 0; i < slot_count; ++i) {
+    hooked[i] = original_vtable[i];
+  }
+  for (const auto& override_entry : overrides) {
+    if (override_entry.first < slot_count) {
+      hooked[override_entry.first] = override_entry.second;
+    }
+  }
+  auto inserted =
+      g_patched_vtables.emplace(object, std::move(hooked));
+  void* hooked_vtable = inserted.first->second.data();
+  InterlockedExchangePointer(
+      reinterpret_cast<PVOID volatile*>(object), hooked_vtable);
+  return true;
+}
+
+uint32_t resource_id_for_pointer(const void* pointer) {
+  if (pointer == nullptr) {
+    return 0u;
+  }
+  return global_d3d11_capture_state().find_resource(pointer_key(pointer));
+}
+
+uint32_t register_texture2d_resource(ID3D11Texture2D* texture,
+                                     const D3D11_TEXTURE2D_DESC* desc) {
+  if (texture == nullptr) {
+    return 0u;
+  }
+  D3D11_TEXTURE2D_DESC local_desc{};
+  if (desc == nullptr) {
+    texture->GetDesc(&local_desc);
+    desc = &local_desc;
+  }
+  return global_d3d11_capture_state().register_resource(
+      pointer_key(texture), make_texture_record(*desc));
+}
+
+void register_buffer_resource(ID3D11Buffer* buffer,
+                              const D3D11_BUFFER_DESC* desc) {
+  if (buffer == nullptr) {
+    return;
+  }
+  D3D11_BUFFER_DESC local_desc{};
+  if (desc == nullptr) {
+    buffer->GetDesc(&local_desc);
+    desc = &local_desc;
+  }
+  global_d3d11_capture_state().register_resource(pointer_key(buffer),
+                                                 make_buffer_record(*desc));
+}
+
+uint32_t ensure_resource_for(ID3D11Resource* resource) {
+  if (resource == nullptr) {
+    return 0u;
+  }
+  const uint64_t key = pointer_key(resource);
+  const uint32_t existing =
+      global_d3d11_capture_state().find_resource(key);
+  if (existing != 0u) {
+    return existing;
+  }
+
+  ID3D11Texture2D* texture = nullptr;
+  if (SUCCEEDED(resource->QueryInterface(
+          IID_ID3D11Texture2D, reinterpret_cast<void**>(&texture))) &&
+      texture != nullptr) {
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    const uint32_t id = global_d3d11_capture_state().register_resource(
+        key, make_texture_record(desc));
+    texture->Release();
+    return id;
+  }
+
+  ID3D11Buffer* buffer = nullptr;
+  if (SUCCEEDED(resource->QueryInterface(
+          IID_ID3D11Buffer, reinterpret_cast<void**>(&buffer))) &&
+      buffer != nullptr) {
+    D3D11_BUFFER_DESC desc{};
+    buffer->GetDesc(&desc);
+    const uint32_t id = global_d3d11_capture_state().register_resource(
+        key, make_buffer_record(desc));
+    buffer->Release();
+    return id;
+  }
+  return 0u;
+}
+
+void install_device_hooks(ID3D11Device* device) {
+  if (device == nullptr) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_install_mutex);
+  void** vtable = *reinterpret_cast<void***>(device);
+  if (vtable == nullptr) {
+    return;
+  }
+  if (g_orig_create_buffer == nullptr) {
+    g_orig_create_buffer =
+        reinterpret_cast<CreateBufferFn>(vtable[kSlotCreateBuffer]);
+    g_orig_create_texture2d =
+        reinterpret_cast<CreateTexture2DFn>(vtable[kSlotCreateTexture2D]);
+    g_orig_create_srv = reinterpret_cast<CreateShaderResourceViewFn>(
+        vtable[kSlotCreateShaderResourceView]);
+    g_orig_create_rtv = reinterpret_cast<CreateRenderTargetViewFn>(
+        vtable[kSlotCreateRenderTargetView]);
+    g_orig_create_dsv = reinterpret_cast<CreateDepthStencilViewFn>(
+        vtable[kSlotCreateDepthStencilView]);
+    g_orig_create_input_layout = reinterpret_cast<CreateInputLayoutFn>(
+        vtable[kSlotCreateInputLayout]);
+    g_orig_create_vertex_shader = reinterpret_cast<CreateVertexShaderFn>(
+        vtable[kSlotCreateVertexShader]);
+    g_orig_create_pixel_shader = reinterpret_cast<CreatePixelShaderFn>(
+        vtable[kSlotCreatePixelShader]);
+    g_orig_create_compute_shader = reinterpret_cast<CreateComputeShaderFn>(
+        vtable[kSlotCreateComputeShader]);
+    g_orig_get_immediate_context = reinterpret_cast<GetImmediateContextFn>(
+        vtable[kSlotGetImmediateContext]);
+  }
+
+  const std::vector<std::pair<size_t, void*>> overrides = {
+      {kSlotCreateBuffer, reinterpret_cast<void*>(&Hook_CreateBuffer)},
+      {kSlotCreateTexture2D, reinterpret_cast<void*>(&Hook_CreateTexture2D)},
+      {kSlotCreateShaderResourceView,
+       reinterpret_cast<void*>(&Hook_CreateShaderResourceView)},
+      {kSlotCreateRenderTargetView,
+       reinterpret_cast<void*>(&Hook_CreateRenderTargetView)},
+      {kSlotCreateDepthStencilView,
+       reinterpret_cast<void*>(&Hook_CreateDepthStencilView)},
+      {kSlotCreateInputLayout,
+       reinterpret_cast<void*>(&Hook_CreateInputLayout)},
+      {kSlotCreateVertexShader,
+       reinterpret_cast<void*>(&Hook_CreateVertexShader)},
+      {kSlotCreatePixelShader,
+       reinterpret_cast<void*>(&Hook_CreatePixelShader)},
+      {kSlotCreateComputeShader,
+       reinterpret_cast<void*>(&Hook_CreateComputeShader)},
+      {kSlotGetImmediateContext,
+       reinterpret_cast<void*>(&Hook_GetImmediateContext)},
+  };
+  interpose_vtable(device, kDeviceVtableSlots, overrides);
+}
+
+void record_device_adapter(ID3D11Device* device) {
+  if (device == nullptr) {
+    return;
+  }
+  IDXGIDevice* dxgi_device = nullptr;
+  if (FAILED(device->QueryInterface(
+          IID_IDXGIDevice, reinterpret_cast<void**>(&dxgi_device))) ||
+      dxgi_device == nullptr) {
+    return;
+  }
+  IDXGIAdapter* adapter = nullptr;
+  if (SUCCEEDED(dxgi_device->GetAdapter(&adapter)) && adapter != nullptr) {
+    DXGI_ADAPTER_DESC desc{};
+    if (SUCCEEDED(adapter->GetDesc(&desc))) {
+      AdapterInfo info;
+      info.vendor_id = desc.VendorId;
+      info.device_id = desc.DeviceId;
+      info.description = wide_to_utf8(desc.Description);
+      global_d3d11_capture_state().set_adapter(info);
+    }
+    adapter->Release();
+  }
+  dxgi_device->Release();
+}
+
+void install_swapchain_hooks(IDXGISwapChain* swapchain) {
+  if (swapchain == nullptr) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_install_mutex);
+
+  DXGI_SWAP_CHAIN_DESC desc{};
+  if (SUCCEEDED(swapchain->GetDesc(&desc))) {
+    ResourceRecord record;
+    record.kind = "swapchain";
+    record.width = desc.BufferDesc.Width;
+    record.height = desc.BufferDesc.Height;
+    record.format = dxgi_format_name(desc.BufferDesc.Format);
+    record.details = nlohmann::json::object();
+    record.details["buffer_count"] = desc.BufferCount;
+    record.details["format_code"] =
+        static_cast<uint32_t>(desc.BufferDesc.Format);
+    record.details["sample_count"] = desc.SampleDesc.Count;
+    record.details["sample_quality"] = desc.SampleDesc.Quality;
+    record.details["buffer_usage"] = desc.BufferUsage;
+    record.details["swap_effect"] = static_cast<uint32_t>(desc.SwapEffect);
+    record.details["windowed"] = desc.Windowed != FALSE;
+    global_d3d11_capture_state().register_resource(pointer_key(swapchain),
+                                                   record);
+  }
+
+  void** vtable = *reinterpret_cast<void***>(swapchain);
+  if (vtable == nullptr) {
+    return;
+  }
+  if (g_orig_swapchain_present == nullptr) {
+    g_orig_swapchain_present = reinterpret_cast<SwapChainPresentFn>(
+        vtable[kSlotSwapChainPresent]);
+  }
+  const std::vector<std::pair<size_t, void*>> overrides = {
+      {kSlotSwapChainPresent,
+       reinterpret_cast<void*>(&Hook_SwapChainPresent)},
+  };
+  interpose_vtable(swapchain, kSwapChainVtableSlots, overrides);
+}
+
+std::string wide_to_utf8(const wchar_t* text) {
+  if (text == nullptr || text[0] == L'\0') {
+    return std::string();
+  }
+  const int size = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0,
+                                       nullptr, nullptr);
+  if (size <= 1) {
+    return std::string();
+  }
+  std::string out(static_cast<size_t>(size - 1), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), size, nullptr,
+                      nullptr);
+  return out;
+}
+
+const char* dxgi_format_name(DXGI_FORMAT format) noexcept {
+  switch (format) {
+    case DXGI_FORMAT_UNKNOWN:
+      return "UNKNOWN";
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+      return "R32G32B32A32_TYPELESS";
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+      return "R32G32B32A32_FLOAT";
+    case DXGI_FORMAT_R32G32B32A32_UINT:
+      return "R32G32B32A32_UINT";
+    case DXGI_FORMAT_R32G32B32A32_SINT:
+      return "R32G32B32A32_SINT";
+    case DXGI_FORMAT_R32G32B32_TYPELESS:
+      return "R32G32B32_TYPELESS";
+    case DXGI_FORMAT_R32G32B32_FLOAT:
+      return "R32G32B32_FLOAT";
+    case DXGI_FORMAT_R32G32B32_UINT:
+      return "R32G32B32_UINT";
+    case DXGI_FORMAT_R32G32B32_SINT:
+      return "R32G32B32_SINT";
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+      return "R16G16B16A16_TYPELESS";
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+      return "R16G16B16A16_FLOAT";
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+      return "R16G16B16A16_UNORM";
+    case DXGI_FORMAT_R16G16B16A16_UINT:
+      return "R16G16B16A16_UINT";
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
+      return "R16G16B16A16_SNORM";
+    case DXGI_FORMAT_R16G16B16A16_SINT:
+      return "R16G16B16A16_SINT";
+    case DXGI_FORMAT_R32G32_TYPELESS:
+      return "R32G32_TYPELESS";
+    case DXGI_FORMAT_R32G32_FLOAT:
+      return "R32G32_FLOAT";
+    case DXGI_FORMAT_R32G32_UINT:
+      return "R32G32_UINT";
+    case DXGI_FORMAT_R32G32_SINT:
+      return "R32G32_SINT";
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+      return "R32G8X24_TYPELESS";
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+      return "D32_FLOAT_S8X24_UINT";
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+      return "R32_FLOAT_X8X24_TYPELESS";
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+      return "X32_TYPELESS_G8X24_UINT";
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+      return "R10G10B10A2_TYPELESS";
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+      return "R10G10B10A2_UNORM";
+    case DXGI_FORMAT_R10G10B10A2_UINT:
+      return "R10G10B10A2_UINT";
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+      return "R11G11B10_FLOAT";
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+      return "R8G8B8A8_TYPELESS";
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+      return "R8G8B8A8_UNORM";
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+      return "R8G8B8A8_UNORM_SRGB";
+    case DXGI_FORMAT_R8G8B8A8_UINT:
+      return "R8G8B8A8_UINT";
+    case DXGI_FORMAT_R8G8B8A8_SNORM:
+      return "R8G8B8A8_SNORM";
+    case DXGI_FORMAT_R8G8B8A8_SINT:
+      return "R8G8B8A8_SINT";
+    case DXGI_FORMAT_R16G16_TYPELESS:
+      return "R16G16_TYPELESS";
+    case DXGI_FORMAT_R16G16_FLOAT:
+      return "R16G16_FLOAT";
+    case DXGI_FORMAT_R16G16_UNORM:
+      return "R16G16_UNORM";
+    case DXGI_FORMAT_R16G16_UINT:
+      return "R16G16_UINT";
+    case DXGI_FORMAT_R16G16_SNORM:
+      return "R16G16_SNORM";
+    case DXGI_FORMAT_R16G16_SINT:
+      return "R16G16_SINT";
+    case DXGI_FORMAT_R32_TYPELESS:
+      return "R32_TYPELESS";
+    case DXGI_FORMAT_D32_FLOAT:
+      return "D32_FLOAT";
+    case DXGI_FORMAT_R32_FLOAT:
+      return "R32_FLOAT";
+    case DXGI_FORMAT_R32_UINT:
+      return "R32_UINT";
+    case DXGI_FORMAT_R32_SINT:
+      return "R32_SINT";
+    case DXGI_FORMAT_R24G8_TYPELESS:
+      return "R24G8_TYPELESS";
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+      return "D24_UNORM_S8_UINT";
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+      return "R24_UNORM_X8_TYPELESS";
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+      return "X24_TYPELESS_G8_UINT";
+    case DXGI_FORMAT_R8G8_TYPELESS:
+      return "R8G8_TYPELESS";
+    case DXGI_FORMAT_R8G8_UNORM:
+      return "R8G8_UNORM";
+    case DXGI_FORMAT_R8G8_UINT:
+      return "R8G8_UINT";
+    case DXGI_FORMAT_R8G8_SNORM:
+      return "R8G8_SNORM";
+    case DXGI_FORMAT_R8G8_SINT:
+      return "R8G8_SINT";
+    case DXGI_FORMAT_R16_TYPELESS:
+      return "R16_TYPELESS";
+    case DXGI_FORMAT_R16_FLOAT:
+      return "R16_FLOAT";
+    case DXGI_FORMAT_D16_UNORM:
+      return "D16_UNORM";
+    case DXGI_FORMAT_R16_UNORM:
+      return "R16_UNORM";
+    case DXGI_FORMAT_R16_UINT:
+      return "R16_UINT";
+    case DXGI_FORMAT_R16_SNORM:
+      return "R16_SNORM";
+    case DXGI_FORMAT_R16_SINT:
+      return "R16_SINT";
+    case DXGI_FORMAT_R8_TYPELESS:
+      return "R8_TYPELESS";
+    case DXGI_FORMAT_R8_UNORM:
+      return "R8_UNORM";
+    case DXGI_FORMAT_R8_UINT:
+      return "R8_UINT";
+    case DXGI_FORMAT_R8_SNORM:
+      return "R8_SNORM";
+    case DXGI_FORMAT_R8_SINT:
+      return "R8_SINT";
+    case DXGI_FORMAT_A8_UNORM:
+      return "A8_UNORM";
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+      return "B8G8R8A8_UNORM";
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+      return "B8G8R8A8_UNORM_SRGB";
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+      return "B8G8R8X8_UNORM";
+    case DXGI_FORMAT_BC1_UNORM:
+      return "BC1_UNORM";
+    case DXGI_FORMAT_BC2_UNORM:
+      return "BC2_UNORM";
+    case DXGI_FORMAT_BC3_UNORM:
+      return "BC3_UNORM";
+    case DXGI_FORMAT_BC4_UNORM:
+      return "BC4_UNORM";
+    case DXGI_FORMAT_BC5_UNORM:
+      return "BC5_UNORM";
+    case DXGI_FORMAT_BC6H_UF16:
+      return "BC6H_UF16";
+    case DXGI_FORMAT_BC7_UNORM:
+      return "BC7_UNORM";
+    default:
+      return "FORMAT_OTHER";
+  }
+}
+
+}  // namespace perfcattle

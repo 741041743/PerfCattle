@@ -3,6 +3,7 @@
 #include "pipe_protocol.h"
 #include "result.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cwctype>
@@ -16,6 +17,7 @@ namespace {
 
 constexpr uint32_t kStopAckTimeoutMs = 500;
 constexpr uint32_t kTerminateReapTimeoutMs = 2000;
+constexpr uint32_t kMinInjectionTimeoutMs = 5000;
 constexpr DWORD kPipeBufferSize = 65536;
 
 std::atomic<uint32_t> g_session_id_counter{1};
@@ -134,6 +136,92 @@ void cancel_overlapped(HANDLE pipe, OVERLAPPED& overlapped) {
   GetOverlappedResult(pipe, &overlapped, &ignored, TRUE);
 }
 
+std::wstring full_path_w(const std::filesystem::path& path) {
+  std::vector<wchar_t> buffer(32768);
+  const DWORD length =
+      GetFullPathNameW(path.c_str(), static_cast<DWORD>(buffer.size()),
+                       buffer.data(), nullptr);
+  if (length == 0 || length >= buffer.size()) {
+    return path.wstring();
+  }
+  return std::wstring(buffer.data(), length);
+}
+
+/* Injects `dll_path` into `process` using VirtualAllocEx +
+ * WriteProcessMemory + CreateRemoteThread(LoadLibraryW), then waits for the
+ * load to finish and checks that LoadLibraryW returned a module handle.
+ * Frees the remote string buffer before returning. */
+bool inject_dll(HANDLE process, const std::filesystem::path& dll_path,
+                uint32_t timeout_ms, std::string& error) {
+  const std::wstring full_path = full_path_w(dll_path);
+  const size_t byte_count = (full_path.size() + 1) * sizeof(wchar_t);
+
+  void* remote_memory = VirtualAllocEx(process, nullptr, byte_count,
+                                       MEM_COMMIT | MEM_RESERVE,
+                                       PAGE_READWRITE);
+  if (remote_memory == nullptr) {
+    error = "VirtualAllocEx failed while injecting hook DLL '" +
+            wide_to_utf8(full_path) + "': " +
+            win32_error_string(GetLastError());
+    return false;
+  }
+
+  bool success = false;
+  if (!WriteProcessMemory(process, remote_memory, full_path.c_str(),
+                          byte_count, nullptr)) {
+    error = "WriteProcessMemory failed while injecting hook DLL '" +
+            wide_to_utf8(full_path) + "': " +
+            win32_error_string(GetLastError());
+  } else {
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    FARPROC load_library =
+        kernel32 != nullptr ? GetProcAddress(kernel32, "LoadLibraryW")
+                            : nullptr;
+    if (load_library == nullptr) {
+      error = "failed to resolve LoadLibraryW: " +
+              win32_error_string(GetLastError());
+    } else {
+      HANDLE remote_thread = CreateRemoteThread(
+          process, nullptr, 0,
+          reinterpret_cast<LPTHREAD_START_ROUTINE>(
+              reinterpret_cast<void*>(load_library)),
+          remote_memory, 0, nullptr);
+      if (remote_thread == nullptr) {
+        error = "CreateRemoteThread(LoadLibraryW) failed while injecting hook "
+                "DLL '" +
+                wide_to_utf8(full_path) + "': " +
+                win32_error_string(GetLastError());
+      } else {
+        const DWORD wait = WaitForSingleObject(remote_thread, timeout_ms);
+        if (wait == WAIT_TIMEOUT) {
+          TerminateThread(remote_thread, 0);
+          WaitForSingleObject(remote_thread, kTerminateReapTimeoutMs);
+          error = "timed out waiting for hook DLL injection: " +
+                  wide_to_utf8(full_path);
+        } else if (wait != WAIT_OBJECT_0) {
+          error = "failed waiting for hook DLL injection thread: " +
+                  win32_error_string(static_cast<DWORD>(wait));
+        } else {
+          DWORD exit_code = 0;
+          if (!GetExitCodeThread(remote_thread, &exit_code)) {
+            error = "failed to read hook DLL injection result: " +
+                    win32_error_string(GetLastError());
+          } else if (exit_code == 0) {
+            error = "LoadLibraryW returned NULL while injecting hook DLL '" +
+                    wide_to_utf8(full_path) + "'";
+          } else {
+            success = true;
+          }
+        }
+        CloseHandle(remote_thread);
+      }
+    }
+  }
+
+  VirtualFreeEx(process, remote_memory, 0, MEM_RELEASE);
+  return success;
+}
+
 }  // namespace
 
 bool target_session_active(const TargetSession& session) noexcept {
@@ -177,6 +265,16 @@ int launch_d3d11_target(const std::wstring& exe, const std::wstring& args,
   if (out == nullptr) {
     set_last_error("TargetSession output pointer must not be null");
     return PC_ERR_INVALID_ARGUMENT;
+  }
+  if (!options.hook_dll.empty()) {
+    std::error_code hook_ec;
+    const bool hook_exists = std::filesystem::exists(options.hook_dll, hook_ec);
+    if (hook_ec || !hook_exists ||
+        !std::filesystem::is_regular_file(options.hook_dll, hook_ec)) {
+      set_last_error("hook DLL not found: " + wide_to_utf8(
+                                               options.hook_dll.wstring()));
+      return PC_ERR_NOT_FOUND;
+    }
   }
 
   HANDLE pipe = INVALID_HANDLE_VALUE;
@@ -265,14 +363,29 @@ int launch_d3d11_target(const std::wstring& exe, const std::wstring& args,
   process = process_info.hProcess;
   thread = process_info.hThread;
 
-  if (ResumeThread(thread) == static_cast<DWORD>(-1)) {
+  const bool inject_hook = !options.hook_dll.empty();
+  if (inject_hook) {
+    // The main thread stays suspended while the hook DLL loads: its worker
+    // thread connects to the control pipe and sends Ready before any target
+    // code runs, so D3D11CreateDevice* can be intercepted before first use.
+    std::string inject_error;
+    const uint32_t inject_timeout =
+        std::max(options.handshake_timeout_ms, kMinInjectionTimeoutMs);
+    if (!inject_dll(process, options.hook_dll, inject_timeout,
+                    inject_error)) {
+      return fail(PC_ERR_INTERNAL,
+                  "failed to inject hook DLL: " + inject_error);
+    }
+  } else if (ResumeThread(thread) == static_cast<DWORD>(-1)) {
     const DWORD resume_error = GetLastError();
     return fail(PC_ERR_INTERNAL,
                 "failed to resume target process: " +
                     win32_error_string(resume_error));
   }
-  CloseHandle(thread);
-  thread = nullptr;
+  if (!inject_hook) {
+    CloseHandle(thread);
+    thread = nullptr;
+  }
 
   const int64_t handshake_deadline =
       now_ms() + static_cast<int64_t>(options.handshake_timeout_ms);
@@ -407,6 +520,19 @@ int launch_d3d11_target(const std::wstring& exe, const std::wstring& args,
                   "timed out waiting for Ready message from target");
     }
     Sleep(static_cast<DWORD>(remaining < 5 ? remaining : 5));
+  }
+
+  if (inject_hook) {
+    // Ready arrived from the injected hook worker; now let the target main
+    // thread run.
+    if (ResumeThread(thread) == static_cast<DWORD>(-1)) {
+      const DWORD resume_error = GetLastError();
+      return fail(PC_ERR_INTERNAL,
+                  "failed to resume target process after hook injection: " +
+                      win32_error_string(resume_error));
+    }
+    CloseHandle(thread);
+    thread = nullptr;
   }
 
   TargetSession session;

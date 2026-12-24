@@ -521,3 +521,90 @@ TEST(TargetProcessAbi, ShutdownStopsActiveSessions) {
   EXPECT_EQ(pc_gpu_stop_capture(session_id), PC_ERR_NOT_FOUND);
   EXPECT_TRUE(process_terminated(record.pid));
 }
+
+TEST(TargetProcess, LaunchRejectsMissingHookDllBeforeSpawning) {
+  TempArtifacts artifacts;
+  std::filesystem::path missing = unique_temp_path(L"perfcattle_missing_hook");
+  missing += L".dll";
+  std::error_code ec;
+  std::filesystem::remove(missing, ec);
+
+  TargetLaunchOptions options = fast_options(1000);
+  options.hook_dll = missing;
+  TargetSession session;
+  const int result = perfcattle::launch_d3d11_target(
+      helper_exe_path().wstring(), record_args(artifacts.record),
+      artifacts.capture_dir, &session, options);
+  EXPECT_EQ(result, PC_ERR_NOT_FOUND) << perfcattle::last_error();
+  EXPECT_FALSE(std::string(perfcattle::last_error()).empty());
+  EXPECT_EQ(session.process, nullptr);
+  EXPECT_EQ(session.control_pipe, nullptr);
+  EXPECT_EQ(session.id, 0u);
+  EXPECT_EQ(session.pid, 0u);
+  EXPECT_FALSE(std::filesystem::exists(artifacts.record));
+}
+
+TEST(TargetProcess, LaunchFailsCleanlyWhenHookDllIsInvalid) {
+  TempArtifacts artifacts;
+  std::filesystem::path bad_dll = unique_temp_path(L"perfcattle_bad_hook");
+  bad_dll += L".dll";
+  {
+    std::ofstream out(bad_dll, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.good());
+    out << "this is not a valid DLL";
+  }
+
+  TargetLaunchOptions options = fast_options(1000);
+  options.hook_dll = bad_dll;
+  TargetSession session;
+  const int result = perfcattle::launch_d3d11_target(
+      helper_exe_path().wstring(), record_args(artifacts.record),
+      artifacts.capture_dir, &session, options);
+  EXPECT_NE(result, PC_OK);
+  const std::string error = perfcattle::last_error();
+  EXPECT_NE(error.find("inject"), std::string::npos) << error;
+  EXPECT_EQ(session.process, nullptr);
+  EXPECT_EQ(session.control_pipe, nullptr);
+  EXPECT_EQ(session.id, 0u);
+  EXPECT_EQ(session.pid, 0u);
+
+  const HelperRecord record = read_record(artifacts.record);
+  if (record.exists) {
+    EXPECT_TRUE(process_terminated(record.pid));
+  }
+  std::error_code ec;
+  std::filesystem::remove(bad_dll, ec);
+}
+
+TEST(TargetProcessAbi, StartCaptureRejectsInvalidHookDllOption) {
+  const std::string exe = helper_exe_path().string();
+  const char* invalid_options[] = {
+      "{\"hook_dll\": 5}",
+      "{\"hook_dll\": []}",
+      "{\"hook_dll\": null}",
+  };
+  for (const char* options : invalid_options) {
+    uint32_t session_id = 777;
+    EXPECT_EQ(pc_gpu_start_capture(exe.c_str(), "", "out_dir", options,
+                                   &session_id),
+              PC_ERR_INVALID_ARGUMENT)
+        << options;
+    EXPECT_NE(std::string(pc_gpu_last_error()).find("options"),
+              std::string::npos)
+        << pc_gpu_last_error();
+    EXPECT_EQ(session_id, 0u) << options;
+  }
+
+  std::filesystem::path missing = unique_temp_path(L"perfcattle_abi_hook");
+  missing += L".dll";
+  std::error_code ec;
+  std::filesystem::remove(missing, ec);
+  const std::string options =
+      "{\"hook_dll\": \"" + missing.generic_string() + "\"}";
+  uint32_t session_id = 777;
+  EXPECT_EQ(pc_gpu_start_capture(exe.c_str(), "", "out_dir", options.c_str(),
+                                 &session_id),
+            PC_ERR_NOT_FOUND);
+  EXPECT_FALSE(std::string(pc_gpu_last_error()).empty());
+  EXPECT_EQ(session_id, 0u);
+}

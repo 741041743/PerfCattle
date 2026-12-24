@@ -35,6 +35,7 @@ set(PC_WINSDK_LIB_DIR
     "C:/Program Files (x86)/Windows Kits/10/Lib/10.0.22621.0/um/x64")
 find_library(D3D11_LIB NAMES d3d11 HINTS "${PC_WINSDK_LIB_DIR}" REQUIRED)
 find_library(DXGI_LIB NAMES dxgi HINTS "${PC_WINSDK_LIB_DIR}" REQUIRED)
+find_library(D3DCOMPILER_LIB NAMES d3dcompiler HINTS "${PC_WINSDK_LIB_DIR}" REQUIRED)
 
 add_library(perfcattle_gpu_common STATIC
   common/result.cpp
@@ -90,10 +91,51 @@ target_link_libraries(perfcattle_gpu PRIVATE
   ${DXGI_LIB}
 )
 
+# Injected into the captured target process. Must not depend on the
+# perfcattle_gpu DLL (only the static capture/control/common libraries).
+add_library(perfcattle_gpu_hook SHARED
+  d3d11/d3d11_hook.cpp
+  d3d11/d3d11_proxy_device.cpp
+  d3d11/d3d11_proxy_context.cpp
+  d3d11/d3d11_capture_state.cpp
+)
+set_target_properties(perfcattle_gpu_hook PROPERTIES
+  PREFIX ""
+  IMPORT_PREFIX ""
+)
+target_include_directories(perfcattle_gpu_hook PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/d3d11
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/common
+  ${CMAKE_CURRENT_SOURCE_DIR}/control
+  ${CMAKE_CURRENT_SOURCE_DIR}/capture
+  ${CMAKE_CURRENT_SOURCE_DIR}/replay
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_link_libraries(perfcattle_gpu_hook PRIVATE
+  perfcattle_gpu_capture
+  perfcattle_gpu_control
+  perfcattle_gpu_common
+  ${D3D11_LIB}
+  ${DXGI_LIB}
+)
+
 add_executable(gpu_capture
   cli/gpu_capture_main.cpp
 )
-target_link_libraries(gpu_capture PRIVATE perfcattle_gpu)
+target_include_directories(gpu_capture PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/common
+  ${CMAKE_CURRENT_SOURCE_DIR}/control
+  ${CMAKE_CURRENT_SOURCE_DIR}/capture
+  ${CMAKE_CURRENT_SOURCE_DIR}/replay
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_link_libraries(gpu_capture PRIVATE
+  perfcattle_gpu
+  perfcattle_gpu_control
+  perfcattle_gpu_capture
+  perfcattle_gpu_common
+)
 
 # Test helper used by controller tests; not registered as a CTest test itself.
 add_executable(pipe_client_helper
@@ -101,6 +143,17 @@ add_executable(pipe_client_helper
 )
 target_link_libraries(pipe_client_helper PRIVATE
   perfcattle_gpu_control
+)
+
+# Synthetic D3D11 target used by the capture end-to-end test; not registered
+# as a CTest test itself.
+add_executable(d3d11_triangle
+  tests/d3d11_triangle.cpp
+)
+target_link_libraries(d3d11_triangle PRIVATE
+  ${D3D11_LIB}
+  ${DXGI_LIB}
+  ${D3DCOMPILER_LIB}
 )
 
 # gpu_replay currently only prints the compile-time schema version and does not
@@ -141,6 +194,19 @@ if(BUILD_TESTING)
   )
   add_test(NAME test_capture_schema COMMAND test_capture_schema)
 
+  add_executable(test_d3d11_records
+    tests/test_d3d11_records.cpp
+    d3d11/d3d11_capture_state.cpp
+  )
+  target_include_directories(test_d3d11_records PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/d3d11
+  )
+  target_link_libraries(test_d3d11_records PRIVATE
+    perfcattle_gpu_capture
+    GTest::gtest_main
+  )
+  add_test(NAME test_d3d11_records COMMAND test_d3d11_records)
+
   add_executable(test_pipe_protocol
     tests/test_pipe_protocol.cpp
   )
@@ -175,4 +241,19 @@ if(BUILD_TESTING)
   pc_add_cli_contract_test(gpu_capture_probe_d3d11 gpu_capture probe)
   pc_add_cli_contract_test(gpu_capture_rejects_unknown_args gpu_capture invalid)
   pc_add_cli_contract_test(gpu_replay_rejects_unknown_args gpu_replay invalid)
+
+  add_executable(test_d3d11_e2e
+    tests/test_d3d11_e2e.cpp
+  )
+  target_link_libraries(test_d3d11_e2e PRIVATE
+    perfcattle_gpu_capture
+    GTest::gtest_main
+  )
+  add_dependencies(test_d3d11_e2e
+    gpu_capture
+    d3d11_triangle
+    perfcattle_gpu_hook
+  )
+  add_test(NAME test_d3d11_e2e COMMAND test_d3d11_e2e)
+  set_tests_properties(test_d3d11_e2e PROPERTIES TIMEOUT 120)
 endif()
