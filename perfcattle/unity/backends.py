@@ -20,6 +20,8 @@ import time
 from logzero import logger
 
 from perfcattle.core.adb_client import adb
+from perfcattle.unity.frame_analysis import analyze_frame_debugger
+from perfcattle.unity.frame_assets import encode_png
 from perfcattle.unity.protocol import DEFAULT_CAPTURE_FLAGS, UnityProtocolSession
 from perfcattle.unity.snapshot_parser import NewSnapshotReader, SnapshotParseError
 
@@ -648,8 +650,64 @@ class ProtocolBackend(object):
             "raw_messages": data.get("messages", 0),
             "events": events,
         }
+        assets = []
+        preview = data.get("preview")
+        if preview and preview.get("rgba") and preview.get("width") and preview.get("height"):
+            screenshot_path = os.path.join(
+                self.staging_dir, name + ".screenshot.png"
+            )
+            try:
+                png = encode_png(
+                    preview["rgba"], int(preview["width"]), int(preview["height"])
+                )
+                with open(screenshot_path, "wb") as fp:
+                    fp.write(png)
+                size = os.path.getsize(screenshot_path)
+                screenshot_name = os.path.basename(screenshot_path)
+                self.files.append({"name": screenshot_name, "size": size})
+                assets.append({"name": screenshot_name, "size": size})
+                document["preview"] = {
+                    "file": screenshot_name,
+                    "width": int(preview["width"]),
+                    "height": int(preview["height"]),
+                    "event_index": preview.get("event_index"),
+                }
+            except (OSError, ValueError) as exc:
+                logger.warning("[Unity] cannot write frame preview: %s", exc)
+        preview_map = {}
+        preview_entries = []
+        for item in data.get("event_previews") or []:
+            try:
+                index = int(item["index"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            thumb_name = "{}.event_{:04d}.png".format(name, index)
+            thumb_path = os.path.join(self.staging_dir, thumb_name)
+            try:
+                with open(thumb_path, "wb") as fp:
+                    fp.write(item["png"])
+                size = os.path.getsize(thumb_path)
+            except (OSError, KeyError) as exc:
+                logger.warning("[Unity] cannot write event preview %s: %s", index, exc)
+                continue
+            self.files.append({"name": thumb_name, "size": size})
+            assets.append({"name": thumb_name, "size": size})
+            meta = {
+                "file": thumb_name,
+                "width": item.get("width"),
+                "height": item.get("height"),
+            }
+            preview_map[index] = meta
+            preview_entries.append({"index": index, **meta})
+        if preview_map:
+            document["event_previews"] = preview_entries
+            for event in events:
+                meta = preview_map.get(event.get("index"))
+                if meta:
+                    event["preview"] = meta
         if data.get("warning"):
             document["warning"] = data["warning"]
+        analyze_frame_debugger(document)
         with open(json_path, "w", encoding="utf-8") as fp:
             json.dump(document, fp, ensure_ascii=False, indent=2)
         raw_size = data["size"]
@@ -668,7 +726,10 @@ class ProtocolBackend(object):
             "detail_count": detail_count,
             "details_complete": details_complete,
             "events": events,
+            "assets": assets,
         }
+        if document.get("preview"):
+            result["preview"] = document["preview"]
         if data.get("warning"):
             result["warning"] = data["warning"]
         return result

@@ -16,6 +16,7 @@
 打包成一个 little-endian uint32（等价于每 4 字节组反序）。该规则已用 Player
 自己发出的 PlayerInfo 帧验证。
 """
+import math
 import os
 import socket
 import struct
@@ -26,6 +27,8 @@ import time
 from logzero import logger
 
 from perfcattle.core.adb_client import adb
+from perfcattle.unity.frame_assets import make_thumbnail_png
+from perfcattle.unity.frame_analysis import DRAW_TYPES
 from perfcattle.unity.profiles import (
     FEATURE_DEEP_PROFILING,
     FEATURE_ENABLED_CATEGORIES,
@@ -358,9 +361,26 @@ def _parse_mesh(reader):
     result = {"name": name, "vertex_count": vertex_count}
     if vertex_count == 0:
         return result
-    # Raw vertex positions are kept in the .raw capture; the JSON stores counts
-    # so one frame with thousands of vertices remains cheap to analyse.
-    reader.skip(vertex_count * 12)
+    raw_vertices = reader._take(vertex_count * 12)
+    min_xyz = [float("inf"), float("inf"), float("inf")]
+    max_xyz = [float("-inf"), float("-inf"), float("-inf")]
+    valid = 0
+    for x, y, z in struct.iter_unpack("<3f", raw_vertices):
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            continue
+        valid += 1
+        if x < min_xyz[0]: min_xyz[0] = x
+        if y < min_xyz[1]: min_xyz[1] = y
+        if z < min_xyz[2]: min_xyz[2] = z
+        if x > max_xyz[0]: max_xyz[0] = x
+        if y > max_xyz[1]: max_xyz[1] = y
+        if z > max_xyz[2]: max_xyz[2] = z
+    if valid:
+        result["bounds"] = {
+            "min": min_xyz,
+            "max": max_xyz,
+            "size": [max_xyz[i] - min_xyz[i] for i in range(3)],
+        }
     index_format = reader.u32()
     submesh_count = reader.u32()
     submeshes = []
@@ -382,7 +402,7 @@ def _parse_mesh(reader):
     return result
 
 
-def parse_frame_debugger_event_detail(payload):
+def parse_frame_debugger_event_detail(payload, include_preview=False):
     """Parse a player-to-editor type 6 event-detail message."""
     message = parse_frame_debugger_message(payload)
     if message["kind"] != "event_detail":
@@ -414,8 +434,13 @@ def parse_frame_debugger_event_detail(payload):
 
     preview_width = reader.u32()
     preview_height = reader.u32()
+    preview_rgba = None
     if preview_width and preview_height:
-        reader.skip(preview_width * preview_height * 4)
+        preview_size = preview_width * preview_height * 4
+        if include_preview:
+            preview_rgba = reader._take(preview_size)
+        else:
+            reader.skip(preview_size)
 
     reader.align4()
     state_flag = reader.boolean()
@@ -514,6 +539,7 @@ def parse_frame_debugger_event_detail(payload):
             "width": preview_width,
             "height": preview_height,
             "has_pixels": bool(preview_width and preview_height),
+            **({"rgba": preview_rgba} if include_preview and preview_rgba is not None else {}),
         },
         "state_flags": {
             "state_flag": state_flag,
@@ -550,6 +576,48 @@ def parse_frame_debugger_event_detail(payload):
         "batch_break_cause": batch_break_cause,
         "shader_info": shader_info,
         "mesh": mesh,
+    }
+
+
+def _extract_frame_debugger_preview(payload):
+    """Read the RGBA preview block out of a raw type-6 detail payload.
+
+    Returns ``{event_index, width, height, rgba}`` or ``None``. This is kept
+    separate from full detail parsing so the network reader can retain at most
+    the preview belonging to the currently requested event.
+    """
+    if len(payload) < 8:
+        return None
+    version, message_type = struct.unpack_from("<II", payload)
+    if version != 21 or message_type != 6:
+        return None
+    reader = _WireReader(payload[8:])
+    try:
+        for _ in range(11):
+            reader.string()
+        reader.align4()
+        event_index = reader.i32()
+        reader.skip(6 * 4)   # vertex/index/instance/draw/subshader/pass
+        reader.skip(6 * 4)   # compute values
+        reader.skip(6 * 4)   # ray tracing values
+        reader.skip(4)       # mesh subset
+        reader.skip(10 * 4)  # render target values
+        reader.skip(5 * 4)   # clear color RGBA + clear depth
+        reader.skip(4)       # clear stencil
+        reader.skip(4)       # render target count
+        reader.skip(3)       # render target flags
+        width = reader.u32()
+        height = reader.u32()
+        if not width or not height:
+            return None
+        rgba = reader._take(width * height * 4)
+    except UnityProtocolError:
+        return None
+    return {
+        "event_index": event_index,
+        "width": width,
+        "height": height,
+        "rgba": rgba,
     }
 
 
@@ -677,6 +745,7 @@ class UnityProtocolSession(object):
         self._frame_debugger_active = False
         self._frame_debugger_frames = []
         self.frame_debugger_frames = self._frame_debugger_frames
+        self._frame_debugger_preview = None
         self._error = None
         self._truncated = False
         self._last_snapshot = None
@@ -1214,7 +1283,7 @@ class UnityProtocolSession(object):
             )
         )
 
-    def capture_frame_debugger(self, path=None, timeout=10):
+    def capture_frame_debugger(self, path=None, timeout=10, capture_previews=True):
         if not self.sock or self.profile is None:
             raise UnityProtocolError("not connected")
         if not self.profile.supports("frame_debugger"):
@@ -1227,12 +1296,56 @@ class UnityProtocolSession(object):
             self._frame_debugger_active = True
             self._frame_debugger_frames = []
             self.frame_debugger_frames = self._frame_debugger_frames
+            self._frame_debugger_preview = None
 
         cursor = 0
         pending_details = {}
         event_list = None
         details_hash = None
         stop_reason = None
+        selected_preview = None
+        event_previews = []
+        preview_indexes = set()
+        max_event_previews = 400
+
+        def collect_preview(detail_index):
+            nonlocal selected_preview
+            if not capture_previews:
+                return
+            with self._frame_debugger_cond:
+                current = self._frame_debugger_preview
+                if current is not None:
+                    current = dict(current)
+            if not current or current.get("event_index") != detail_index:
+                return
+            width, height = current.get("width"), current.get("height")
+            rgba = current.get("rgba") or b""
+            if not width or not height or len(rgba) < width * height * 4:
+                return
+            event_type = None
+            try:
+                event_type = event_list["events"][detail_index].get("type_name")
+            except Exception:
+                pass
+            if event_type in DRAW_TYPES or selected_preview is None:
+                selected_preview = dict(current)
+            if detail_index in preview_indexes or len(event_previews) >= max_event_previews:
+                return
+            try:
+                png, thumb_width, thumb_height = make_thumbnail_png(
+                    rgba, width, height, max_width=256
+                )
+            except Exception:
+                return
+            preview_indexes.add(detail_index)
+            event_previews.append(
+                {
+                    "index": detail_index,
+                    "width": thumb_width,
+                    "height": thumb_height,
+                    "png": png,
+                }
+            )
 
         # Unity only sends the selected event's detail when two consecutive
         # frames have the same event-list hash. Keep listening for a short
@@ -1316,6 +1429,7 @@ class UnityProtocolSession(object):
                             if detail_index == index:
                                 got_detail = True
                                 hash_changes = 0
+                                collect_preview(detail_index)
                             else:
                                 resend = True
                                 break
@@ -1422,12 +1536,27 @@ class UnityProtocolSession(object):
             "details_complete": details_complete,
             "events": events,
         }
+        if selected_preview:
+            result["preview"] = selected_preview
+        if event_previews:
+            result["event_previews"] = event_previews
         if warning:
             result["warning"] = warning
+        with self._frame_debugger_cond:
+            self._frame_debugger_preview = None
         return result
 
     def _on_frame_debugger_frame(self, payload):
-        payload = _compact_frame_debugger_payload(bytes(payload))
+        raw = bytes(payload)
+        if self._frame_debugger_active:
+            try:
+                preview = _extract_frame_debugger_preview(raw)
+            except Exception:
+                preview = None
+            if preview is not None:
+                with self._frame_debugger_cond:
+                    self._frame_debugger_preview = preview
+        payload = _compact_frame_debugger_payload(raw)
         with self._frame_debugger_cond:
             self._frame_debugger_frames.append(payload)
             self._frame_debugger_cond.notify_all()

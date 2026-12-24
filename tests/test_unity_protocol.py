@@ -401,6 +401,7 @@ def test_frame_debugger_event_detail_is_parsed_from_native_layout():
     assert result["mesh"] == {
         "name": "Cube",
         "vertex_count": 2,
+        "bounds": {"min": [1.0, 2.0, 3.0], "max": [4.0, 5.0, 6.0], "size": [3.0, 3.0, 3.0]},
         "index_format": "uint32",
         "submesh_count": 1,
         "submeshes": [{"index_count": 3, "first_index": 0}],
@@ -868,3 +869,46 @@ def test_start_profiler_refuses_a_second_reader(tmp_path):
 
     with pytest.raises(UnityProtocolError, match="reader is still running"):
         session.start_profiler(str(tmp_path / "profiler.raw"))
+
+def test_frame_debugger_detail_includes_preview_when_requested():
+    from perfcattle.unity.protocol import parse_frame_debugger_event_detail
+
+    pixels = bytes(range(16))  # 2x2 RGBA
+    raw = _detail_message(index=3, preview=(2, 2, pixels))
+    with_pixels = parse_frame_debugger_event_detail(raw, include_preview=True)
+    assert with_pixels["frame_event_index"] == 3
+    assert with_pixels["render_target_preview"]["width"] == 2
+    assert with_pixels["render_target_preview"]["height"] == 2
+    assert with_pixels["render_target_preview"]["rgba"] == pixels
+    without = parse_frame_debugger_event_detail(raw)
+    assert "rgba" not in without["render_target_preview"]
+
+
+def test_frame_debugger_capture_collects_frame_preview_and_thumbnails(tmp_path):
+    session = _frame_debugger_session()
+    pixels = bytes([255, 0, 0, 255] * 16)  # 4x4 RGBA
+
+    def send(packet):
+        command = struct.unpack_from("<I", packet, 28)[0]
+        if command == 0:
+            session._on_frame_debugger_frame(
+                _event_list_message(0xABCD, 2, 2, [("Draw A", 14), ("Draw B", 15)])
+            )
+        elif command == 2:
+            limit = struct.unpack_from("<I", packet, 32)[0]
+            session._on_frame_debugger_frame(
+                _detail_message(index=limit - 1, preview=(4, 4, pixels))
+            )
+
+    session._send = send
+    result = session.capture_frame_debugger(str(tmp_path / "preview.raw"), timeout=0.5)
+
+    assert result["preview"]["event_index"] == 1
+    assert result["preview"]["width"] == 4 and result["preview"]["height"] == 4
+    assert result["preview"]["rgba"] == pixels
+    previews = result["event_previews"]
+    assert [item["index"] for item in previews] == [0, 1]
+    for item in previews:
+        assert item["png"].startswith(bytes.fromhex("89504e470d0a1a0a"))
+        assert item["width"] == 4 and item["height"] == 4
+

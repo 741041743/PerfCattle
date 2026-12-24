@@ -93,6 +93,15 @@ Unity 版本或新的 Profiler 功能。
 
 6. 需要内存快照时，点击 **MemoryProfiler → 抓取**。Unity 2022.3 v16 的 Development Build 可直接走 Protocol，无需在工程添加脚本，也不需要安装 Editor。要同时抓帧，请使用 Protocol 模式。点击 **FrameDebugger** 时可选择抓取帧数（1–10），每帧会生成独立的 `.frame-debugger.raw/.json` 并在渲染抓帧报告中单独列出。
 
+   **原生帧抓取增强（性能牛内部实现，无外部依赖）**：FrameDebugger 抓取完成后，PerfCattle 直接在本地解析事件详情并生成增强产物（写入 `frame_debugger_*.frame-debugger.json` 及同目录 PNG，旧文件在打开报告时自动补算分析）：
+
+   - **帧截图与逐事件缩略图**：解析 FrameDebugger 详情里的 RGBA 渲染目标预览，纯标准库编码 PNG；保存当前帧截图 `frame_debugger_*.screenshot.png` 与逐事件缩略图 `frame_debugger_*.event_0001.png`，报告详情页直接展示并在离线 HTML 中内嵌；单帧/事件数量有上限，避免抓取文件膨胀。
+   - **Pass 分组**：按渲染目标名称/尺寸/格式/load-store、深度纹理和后缓冲标志的变化划分连续渲染区间；清屏计入所在 Pass，SetRenderTarget 作为边界；Compute Dispatch 单独成组。
+   - **资源汇总**：按 Shader、渲染目标、纹理绑定和网格聚合事件数、Draws、顶点/索引/实例数、Pass 列表、关键字、Shader 属性名（float/int/vector/matrix）、纹理属性与子网格信息；解析 Mesh 顶点位置并计算包围盒；只统计 FrameDebugger 实际上报的字段，不估算 GPU 字节数。
+   - **逐事件标注**：为每个事件补充 `kind`（draw/clear/dispatch/target/...）、`pass`、`shader`、`shader_name`、`pass_name`、`render_target`、`mesh_name`、`texture_names`、预览文件与 draw 计数，保留完整原始 `detail`。
+   - **报告与导出**：渲染抓帧详情新增帧截图、Pass 分组表（可点击筛选）、纹理绑定表、Pass 列、事件缩略图与 Mesh 包围盒；离线 HTML 导出保留截图/缩略图，JSON 与报告 ZIP 同时包含增强 JSON 和 PNG 资产。
+   - 这些统计只代表 FrameDebugger 事件语义，不等同于 Vulkan/GLES API 调用流，也不提供 GPU 计时或 Shader 字节码反汇编；事件详情不完整时会明确标注 `details_complete=false` 与缺失事件数量。
+
    **测试报告** 分为性能录制、内存数据和渲染抓帧三个分页。每个快照或帧单独列出，无需先生成性能录制报告。可从实时页保持连接，在新标签打开报告进行抓取；详情支持导出独立 HTML、JSON 及原件。系统饼图优先使用采集前的 Android App Summary PSS，缺失时使用快照的驻留区域，不与 Unity 标签统计相加。帧报告按绘制事件的 Draws 汇总，清屏不算绘制；Pass 切换不是 SetPass，事件数也不是 GPU 耗时。
 
    **FrameDebugger 抓取耗时与帧稳定性**：Unity Player 的 FrameDebugger 只在连续两帧的事件哈希一致时，才发送当前选中事件的详情；每条详情还携带整屏 RGBA 预览（2340×1080 约 10 MB/事件），因此完整抓取 200+ 事件通常需要 1–3 分钟。Unity Editor 原版窗口只拉取事件列表和当前选中事件的详情，所以看起来很快。抓取多帧时如果工程已放入 PerfCattle Helper，PerfCattle 会先 `pause` 游戏、每两帧之间 `step 1` 推进一帧、结束后 `resume`，所以滑动过程中的连续帧也能稳定拿到完整详情。未安装 Helper 时，Player 在镜头或场景持续变化期间不会发送任何详情：PerfCattle 会等待最多约 3 秒让画面稳定，超过等待时间仍持续变化时，返回最新事件列表并附带 `warning` / `details_complete=false`（不报错）。
@@ -411,6 +420,7 @@ perfcattle/unity/
     profiles.py       ★ 版本 / 消息 GUID / 能力位 / ProfilerArea 注册中心
     protocol.py       ★ 线协议：帧编解码、PlayerConnection 会话、控制消息
     backends.py       ★ HelperBackend / ProtocolBackend
+    frame_analysis.py ★ 原生帧分析：Pass 分组、Shader/渲染目标/纹理/网格聚合
     manager.py        ★ 会话管理、选项、暂存目录、meta.json、报告归档
 perfcattle/view/unity_api.py       HTTP 接口
 perfcattle/templates/index.html    实时页：开关、模块勾选、Deep Profiler、快照按钮

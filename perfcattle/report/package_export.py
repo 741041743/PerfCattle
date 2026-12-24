@@ -62,7 +62,7 @@ from perfcattle.unity.export import (
 from perfcattle.unity.frame_counters import CACHE_FILE as UNITY_FRAME_CACHE
 from perfcattle.unity.snapshot_parser import write_snapshot_json
 
-BINARY_EXTENSIONS = {".raw", ".snapshot", ".snap", ".mp4", ".data"}
+BINARY_EXTENSIONS = {".raw", ".snapshot", ".snap", ".png", ".mp4", ".data"}
 
 COMPARE_FORMAT = "perfcattle-compare-report"
 COMPARE_FORMAT_VERSION = 1
@@ -94,7 +94,8 @@ Unity 采集文件。下面按包内实际文件逐一说明。
 - unity/memory_*.snap.json：PerfCattle 直接解析快照生成，含 Native Allocations、Memory Labels、调用栈、根引用与系统内存摘要，无需 Unity。
 - unity/memory_*.snapshot：PlayerConnection 原始流，v16 可由性能牛解析，不可直接作为 .snap 打开。
 - unity/frame_debugger_*.frame-debugger.raw：FrameDebugger Player 消息原始载荷（已省略每个事件重复的预览像素）。
-- unity/frame_debugger_*.frame-debugger.json：FrameDebugger 当前帧事件与渲染详情 JSON，可直接交给 AI 分析。
+- unity/frame_debugger_*.frame-debugger.json：FrameDebugger 当前帧事件、渲染详情与原生分析 JSON，可直接交给 AI 分析。
+- unity/frame_debugger_*.screenshot.png / *.event_*.png：性能牛从 FrameDebugger 详情解析出的当前帧截图与逐事件渲染目标缩略图。
 - .json：用任意文本编辑器或脚本读取，不需要安装 Unity。
 
 JSON 说明
@@ -138,7 +139,8 @@ ZIP 内所有文件都位于 {root} 下，直接解压即可，不会散落到�
 - scenes/<scene>/unity/memory_*.snap.json：PerfCattle 解析后的快照 JSON，按实际采集内容提供 Native Allocations / Memory Labels / 调用栈 / 系统内存摘要。
 - scenes/<scene>/unity/memory_*.snapshot：PlayerConnection 原始流，v16 可由性能牛解析。
 - scenes/<scene>/unity/frame_debugger_*.frame-debugger.raw：FrameDebugger Player 消息原始载荷（预览像素已省略）。
-- scenes/<scene>/unity/frame_debugger_*.frame-debugger.json：FrameDebugger 当前帧事件与渲染详情 JSON。
+- scenes/<scene>/unity/frame_debugger_*.frame-debugger.json：FrameDebugger 当前帧事件、渲染详情与原生分析 JSON。
+- scenes/<scene>/unity/frame_debugger_*.screenshot.png / *.event_*.png：帧截图与逐事件渲染目标缩略图。
 
 说明
 ----
@@ -183,7 +185,11 @@ def _describe_member(relative):
             return "FrameDebugger 原始载荷", "Unity PlayerConnection 返回的帧调试消息；已省略重复的预览像素"
         return "Unity Profiler 原始流", "可用 Unity Profiler 打开，含 Counters / Callstack / 对象元数据"
     if lower.endswith(".frame-debugger.json"):
-        return "FrameDebugger JSON", "当前帧事件顺序、Shader/Pass、网格、渲染目标与状态，可由 AI 直接分析"
+        return "FrameDebugger JSON", "当前帧事件顺序、Shader/Pass、网格、渲染目标、状态与原生 Pass/资源分析，可由 AI 直接分析"
+    if lower.endswith(".screenshot.png"):
+        return "帧渲染截图", "从 FrameDebugger 详情预览解析出的当前帧渲染目标截图"
+    if lower.endswith(".png") and ".event_" in lower:
+        return "渲染事件缩略图", "FrameDebugger 逐事件渲染目标预览（缩略图）"
     if lower.endswith(".pss.json"):
         return "Android 进程 PSS", "快照采集前的系统内存分布"
     if lower.endswith((".snap.json", ".snapshot.json")):
@@ -419,10 +425,19 @@ class ReportPackageExporter(object):
         ]
         raw_files = [path for path in all_raw_files if path not in frame_debugger_raws]
         frame_debugger_jsons = self._files(unity_dir, ".frame-debugger.json")
+        frame_previews = [
+            path
+            for path in self._files(unity_dir, ".png")
+            if os.path.basename(path).lower().startswith("frame_debugger_")
+        ]
         snapshots = self._files(unity_dir, ".snap") + self._files(unity_dir, ".snapshot")
         snapshots = sorted(set(snapshots))
         has_unity = bool(
-            raw_files or snapshots or frame_debugger_raws or frame_debugger_jsons
+            raw_files
+            or snapshots
+            or frame_debugger_raws
+            or frame_debugger_jsons
+            or frame_previews
         )
 
         warnings = []
@@ -473,6 +488,7 @@ class ReportPackageExporter(object):
         members.extend(snapshots)
         members.extend(frame_debugger_raws)
         members.extend(frame_debugger_jsons)
+        members.extend(frame_previews)
         members = self._dedupe(members)
 
         return {
@@ -487,6 +503,7 @@ class ReportPackageExporter(object):
                 + snapshots
                 + frame_debugger_raws
                 + frame_debugger_jsons
+                + frame_previews
             ],
             "json_files": [
                 os.path.relpath(path, scene_dir).replace(os.sep, "/")

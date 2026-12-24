@@ -625,6 +625,8 @@ class UnityCapture(object):
                         self.files.append(
                             {"name": data["json_name"], "size": data["json_size"]}
                         )
+                    for asset in data.get("assets") or []:
+                        self.files.append(asset)
                     captures.append(
                         {
                             "file": data["file"],
@@ -637,6 +639,8 @@ class UnityCapture(object):
                             "event_count": data.get("event_count", 0),
                             "detail_count": data.get("detail_count"),
                             "details_complete": data.get("details_complete"),
+                            "assets": data.get("assets") or [],
+                            "preview": data.get("preview"),
                             "warning": data.get("warning"),
                         }
                     )

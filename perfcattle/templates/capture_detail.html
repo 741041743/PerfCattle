@@ -30,6 +30,7 @@ section{background:white;box-shadow:0 4px 16px #24406906;padding:20px;border:1px
 <main>
 <div class="hero"><div class="eyebrow">UNITY / {{ 'MEMORY PROFILER' if memory else 'FRAME DEBUGGER' }}</div>
 <h1>{{ title }}</h1><p>{{ scene }} · {{ name }}</p><p id="meta"></p><div class="metrics" id="metrics"></div></div>
+<section id="frame-preview" hidden><h2 id="frame-preview-title">{{ '帧截图' if cn else 'Frame screenshot' }}</h2><p id="frame-preview-meta"></p><img id="frame-preview-img" alt="" style="max-width:100%;height:auto;border-radius:10px;display:block;margin:10px 0"></section>
 <section id="leads"><h2>{{ '排查线索' if cn else 'Investigation leads' }}</h2><div class="clues" id="clues"></div></section>
 <div class="grid" id="grid"></div>
 <div id="detail"></div>
@@ -45,6 +46,7 @@ const data=JSON.parse(/Infinity|NaN/.test(source)
     ? source.replace(/"(?:[^"\\]|\\.)*"|-?Infinity|NaN/g, token=>token.startsWith('"')?token:JSON.stringify(token))
     : source) || {};
 const t=(zh,en)=>{{ cn|tojson }} ? zh : en;
+const SCENE={{ scene|tojson }}, NAME={{ name|tojson }}, OFFLINE={{ offline|tojson }};
 const $=id=>document.getElementById(id), dash='—', empty=t('暂无数据或无匹配项','No data or no matches');
 const rows=value=>Array.isArray(value)?value:[];
 const num=value=>Number.isFinite(value)?value.toLocaleString('en-US'):dash;
@@ -215,31 +217,56 @@ function memoryView(){
     rows(data.warnings).forEach(w=>el(info,'p',text(w)));raw(info,t('快照元数据与限制','Snapshot metadata & limitations'),{capture:data.capture,limitations:data.limitations,memory_stats:m,gfx_resources:data.gfx_resources});
 }
 function frameView(){
-    const s=data.summary||{}, events=rows(data.events).map((event,i)=>{
-        const d=event.detail||{}, shader=d.real_shader_name||d.original_shader_name||d.compute_shader_name||d.ray_tracing_shader_name;
+    const s=data.summary||{}, analysis=data.analysis||{}, astats=analysis.stats||{};
+    let passFilter=null, page=0, group=null;
+    const preview=data.preview;
+    if(preview && (preview.data_uri || (!OFFLINE && preview.file))){
+        const box=$('frame-preview'); box.hidden=false;
+        const img=$('frame-preview-img');
+        img.src=preview.data_uri || ('/apm/unity/download?scene='+encodeURIComponent(SCENE)+'&file='+encodeURIComponent(preview.file));
+        img.alt=preview.file||'frame screenshot';
+        $('frame-preview-meta').textContent=[preview.width&&preview.height?(preview.width+' × '+preview.height):null,preview.event_index!=null?t('事件 #','Event #')+preview.event_index:null].filter(Boolean).join(' · ');
+    }
+    const events=rows(data.events).map((event,i)=>{
+        const d=event.detail||{}, shaderName=d.real_shader_name||d.original_shader_name||d.compute_shader_name||d.ray_tracing_shader_name;
         const pass=d.pass_name||d.pass_light_mode||d.compute_shader_kernel_name||d.ray_tracing_shader_pass_name||d.shader_pass_index;
-        const row={event,index:event.index??i,type:event.type_name??event.type,shader:shader?shader+' / '+text(pass):null,mesh:d.mesh?.name,target:d.render_target_name,cause:d.batch_break_cause,draws:d.draw_call_count,vertices:d.vertex_count,indices:d.index_count,instances:d.instance_count};
+        const row={event,index:event.index??i,pass:event.pass??null,type:event.type_name??event.type,shader:event.shader||(shaderName?shaderName+' / '+text(pass):null),mesh:event.mesh_name||d.mesh?.name,target:event.render_target||d.render_target_name,cause:d.batch_break_cause,textureNames:rows(event.texture_names),draws:d.draw_call_count,vertices:d.vertex_count,indices:d.index_count,instances:d.instance_count};
         if(s.draw_types && !s.draw_types.includes(row.type)) {
             row.draws=row.vertices=row.indices=row.instances=row.cause=null;
         }
-        row.search=[row.index,row.type,event.name,row.shader,row.mesh,row.target,row.cause].join(' ').toLowerCase();return row;
+        row.search=[row.index,row.pass,row.type,event.name,row.shader,row.mesh,row.target,row.cause].concat(row.textureNames).join(' ').toLowerCase();return row;
     });
     const vertices=t('顶点','Vertices'), indices=t('索引','Indices'), instances=t('实例','Instances'), target=t('渲染目标','Render target'), cause=t('合批中断原因码','Batch break code'), eventTitle=t('渲染事件','Render events');
     metric(eventTitle,num(events.length));metric('Draw Calls',num(s.draw_calls));metric(vertices,num(s.vertices));metric(indices,num(s.indices));metric(instances,num(s.instances));metric('SetPass',num(s.setpass));metric(t('Pass 切换','Pass switches'),num(s.pass_switches));
+    metric(t('Pass 分组','Pass groups'),num(astats.render_passes));metric('Dispatch',num(astats.dispatches));metric(t('清屏','Clears'),num(astats.clears));metric(t('Shader 资源','Shaders'),num(astats.shaders));metric(t('纹理','Textures'),num(astats.textures));metric(t('网格','Meshes'),num(astats.meshes));
     el($('leads'),'p',t('DC 汇总绘制事件中的 Draws，不含清屏。顶点按事件上报值合计。Pass 切换不是 SetPass，计数不代表 GPU 耗时。','Draws exclude clears. Vertex totals use reported counts. Pass switches are not SetPass calls. Counts do not measure GPU time.'));
-    const box=panel($('detail'),eventTitle,t('点击事件展开状态。搜索序号、路径、类型、Shader、Mesh、目标或原因码。','Expand a row for state. Search index, path, type, shader, mesh, target or batch code.'));
+    el($('leads'),'p',t('Pass 分组、Shader/纹理/网格汇总由 FrameDebugger 事件在性能牛内原生推导。','Pass groups and Shader/texture/mesh summaries are derived natively from FrameDebugger events inside PerfCattle.'));
+    const passes=rows(analysis.passes).map((p,i)=>({...p,index:p.index??i,render_target:p.render_target||dash,dims:(p.width&&p.height)?p.width+'×'+p.height:dash,depth:p.has_depth_texture?t('有','Yes'):dash,range:(p.first_index??dash)+' – '+(p.last_index??dash)}));
+    function applyPass(row){
+        passFilter=row?row.index:null;group=null;input.value=filter.value='';page=0;draw();
+        if(row) box.scrollIntoView();
+    }
+    function applyTexture(row){
+        group={key:'texture',name:row.name,title:t('纹理','Texture')};passFilter=null;input.value=filter.value='';page=0;draw();box.scrollIntoView();
+    }
+    if(passes.length){
+        listing($('grid'),t('渲染 Pass 分组','Render pass groups'),passes,[[t('Pass','Pass'),'name'],[target,'render_target'],[t('尺寸','Size'),'dims'],[t('深度','Depth'),'depth'],[t('事件','Events'),'events',num],['Draws','draws',num],[vertices,'vertices',num],[t('清屏','Clears'),'clears',num],[t('序号范围','Index range'),'range']],t('按渲染目标/清屏变化推断；点击名称筛选事件。','Inferred from render target/clear changes; select a name to filter events.'),applyPass);
+    }
+    const box=panel($('detail'),eventTitle,t('点击事件展开状态。搜索序号、Pass、类型、Shader、Mesh、目标、纹理或原因码。','Expand a row for state. Search index, pass, type, shader, mesh, target, texture or batch code.'));
     const tools=el(box,'div',null,'tools'), input=search(tools,eventTitle), filter=el(tools,'select');
     filter.setAttribute('aria-label',type);el(filter,'option',t('全部类型','All types')).value='';
     for(const value of new Set(events.map(r=>text(r.type)))) el(filter,'option',value).value=value;
     const reset=button(tools,t('清空筛选','Clear filters'),()=>apply(null));
     const status=el(box,'div',null,'tools'), hits=el(status,'span',null,'hint'),pager=el(status,'div',null,'row pager');
-    const prev=button(pager,t('上一页','Previous'),()=>{page--;draw()}),number=el(pager,'span'),next=button(pager,t('下一页','Next'),()=>{page++;draw()});
-    const columns=[['#','index'],[type,'type'],['Shader / Pass','shader'],['Mesh','mesh'],[target,'target'],[cause,'cause'],['Draws','draws',num],[vertices,'vertices',num],[indices,'indices',num],[instances,'instances',num]];
-    const body=table(box,columns,'events');let page=0,group=null;
+    const prev=button(pager,t('上一页','Previous'),()=>{page--;draw()}),number=el(pager,'span'),next=button(pager,t('下一页','Next'),()=>{page++;draw();});
+    const columns=[['#','index'],[type,'type'],[t('Pass','Pass'),'pass',num],['Shader / Pass','shader'],['Mesh','mesh'],[target,'target'],[cause,'cause'],['Draws','draws',num],[vertices,'vertices',num],[indices,'indices',num],[instances,'instances',num]];
+    const body=table(box,columns,'events');
     function draw(){
-        const q=input.value.trim().toLowerCase(), matches=events.filter(r=>(!group||r[group.key]===group.name)&&(!filter.value||text(r.type)===filter.value)&&r.search.includes(q));
+        const q=input.value.trim().toLowerCase();
+        const matches=events.filter(r=>(passFilter==null||r.pass===passFilter)&&(!group||(group.key==='texture'?r.textureNames.includes(group.name):r[group.key]===group.name))&&(!filter.value||text(r.type)===filter.value)&&r.search.includes(q));
         const pages=Math.max(1,Math.ceil(matches.length/50));prev.disabled=page===0;next.disabled=page>=pages-1;number.textContent=(page+1)+' / '+pages;
-        hits.textContent=(group?group.title+' = '+group.name+' · ':'')+matches.length+' / '+events.length;
+        const labels=[];if(passFilter!=null) labels.push(t('Pass #','Pass #')+passFilter);if(group) labels.push(group.title+' = '+group.name);
+        hits.textContent=(labels.length?labels.join(' · ')+' · ':'')+matches.length+' / '+events.length;
         body.replaceChildren();body.parentNode.parentNode.scrollTop=0;
         for(const r of matches.slice(page*50,page*50+50)){
             const tr=el(body,'tr'), toggle=button(el(tr,'td'),'▸ '+r.index,null,'link');toggle.setAttribute('aria-expanded','false');
@@ -249,6 +276,30 @@ function frameView(){
                 if(!extra){
                     extra=document.createElement('tr');tr.after(extra);const td=el(extra,'td');td.colSpan=columns.length;
                     el(td,'strong',text(r.event.name));const d=r.event.detail||{};
+                    const pv=r.event.preview;
+                    if(pv && (pv.data_uri || (!OFFLINE && pv.file))){
+                        const img=document.createElement('img');
+                        img.src=pv.data_uri || ('/apm/unity/download?scene='+encodeURIComponent(SCENE)+'&file='+encodeURIComponent(pv.file));
+                        img.alt=pv.file||'event preview';
+                        img.style.maxWidth='420px';img.style.width='100%';img.style.height='auto';img.style.borderRadius='8px';img.style.margin='8px 0';
+                        td.append(img);
+                    }
+                    const mb=d.mesh&&d.mesh.bounds;
+                    if(mb&&mb.min&&mb.max) el(td,'p',t('Mesh 包围盒：','Mesh bounds: ')+'min('+mb.min.map(v=>Number(v).toFixed(2)).join(', ')+') max('+mb.max.map(v=>Number(v).toFixed(2)).join(', ')+')');
+                    if(r.pass!=null) el(td,'p',t('Pass：','Pass: ')+r.pass);
+                    if(r.textureNames.length) el(td,'p',t('绑定纹理：','Textures: ')+r.textureNames.join(', '));
+                    const si=d.shader_info;
+                    if(si&&typeof si==='object'){
+                        const items=[];
+                        if(rows(si.keywords).length) items.push(t('关键字','Keywords')+'='+rows(si.keywords).map(k=>k.name).filter(Boolean).join(','));
+                        if(rows(si.textures).length) items.push(t('纹理绑定','Texture bindings')+'='+rows(si.textures).map(x=>text(x.name)+'→'+text(x.texture_name)).join(','));
+                        const propNames=[];
+                        for(const [key,label] of [['floats','float'],['ints','int'],['vectors','vec'],['matrices','mat4']]){
+                            for(const prop of rows(si[key])) if(prop&&prop.name) propNames.push(label+':'+prop.name);
+                        }
+                        if(propNames.length) items.push(t('属性','Properties')+'='+propNames.join(','));
+                        if(items.length) el(td,'p',items.join(' · '));
+                    }
                     for(const key of ['render_target','mesh','blend_state','depth_state','stencil_state','raster_state','shader_info']) if(d[key]) raw(td,key,d[key]);
                     raw(td,t('完整事件','Complete event'),r.event);
                 }else extra.hidden=!extra.hidden;
@@ -257,7 +308,7 @@ function frameView(){
         }
         if(!matches.length) noRows(body,columns.length);
     }
-    function apply(value){group=value;input.value=filter.value='';page=0;draw();if(group) box.scrollIntoView()}
+    function apply(value){group=value;passFilter=null;input.value=filter.value='';page=0;draw();if(group) box.scrollIntoView()}
     input.oninput=filter.onchange=()=>{page=0;draw()};draw();
     for(const [key,title] of [['shader','Shader / Pass'],['mesh','Mesh'],['target',target],['cause',cause]]){
         const groups=new Map();
@@ -273,6 +324,16 @@ function frameView(){
         const peak=sorted.reduce((best,g)=>(g[by]??0)>(best?.[by]??0)?g:best,null);
         if(peak) clue(title,peak.name+' · '+num(peak[by])+' '+(by==='vertices'?vertices:by==='draws'?'DC':t('个事件','events')),()=>apply(peak));
     }
+    const textures=rows(analysis.textures).map(x=>({...x,props:rows(x.property_names).join(', ')||dash}));
+    if(textures.length){
+        listing($('grid'),t('纹理绑定','Texture bindings'),textures,[[t('纹理','Texture'),'name'],[t('Shader 属性','Shader properties'),'props'],[t('事件','Events'),'events',num],['Draws','draws',num]],t('来自 Shader 属性的纹理绑定；点击名称筛选事件。','Texture bindings from shader properties; select a name to filter events.'),applyTexture);
+        const peak=textures[0];
+        clue(t('最常用纹理','Most referenced texture'),peak.name+' · '+num(peak.events)+t(' 个事件',' events'),()=>applyTexture(peak));
+    }
+    const notes=panel($('detail'),t('分析范围与限制','Coverage & limitations'),t('以下分析由 FrameDebugger 事件在性能牛内原生推导。','Derived natively from FrameDebugger events inside PerfCattle.'));
+    rows(analysis.warnings).forEach(w=>el(notes,'p',text(w)));
+    rows(analysis.limitations).forEach(w=>el(notes,'p',text(w)));
+    if(astats&&Object.keys(astats).length) raw(notes,t('分析统计','Analysis stats'),astats);
 }
 const meta=data.capture||data;
 $('meta').textContent=[meta.product_name,meta.unity_version&&'Unity '+meta.unity_version,meta.platform,meta.scripting_backend,meta.captured_at && (meta.captured_at+(data.capture?" UTC":""))].filter(Boolean).join('   /   ');

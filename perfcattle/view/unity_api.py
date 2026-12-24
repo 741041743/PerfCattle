@@ -13,6 +13,7 @@ from perfcattle.core.platform import Platform
 from perfcattle.device.manager import Devices
 from perfcattle.report.manager import ReportStore
 from perfcattle.service.unity_capture import unity_capture
+from perfcattle.unity.frame_assets import screenshot_data_uri
 from perfcattle.unity.hotspots import HotspotError, get_hotspot_reader
 from perfcattle.unity.profiles import (
     default_areas,
@@ -416,6 +417,42 @@ def unityCaptureDetail(action):
     if action == 'data':
         return data
     offline = action == 'export'
+    if offline and kind == 'frame':
+        folder = path.parent
+
+        def _embed_preview(meta, budget):
+            if not isinstance(meta, dict):
+                return budget
+            filename = meta.get('file')
+            if (
+                not filename
+                or "/" in filename
+                or "\\" in filename
+                or ":" in filename
+                or chr(0) in filename
+            ):
+                return budget
+            candidate = folder / filename
+            if not candidate.is_file() or candidate.is_symlink():
+                return budget
+            try:
+                png = candidate.read_bytes()
+            except OSError:
+                return budget
+            if budget and len(png) > budget:
+                return budget
+            meta['data_uri'] = screenshot_data_uri(png)
+            return budget - len(png) if budget else 0
+
+        budget = 12 * 1024 * 1024
+        bid = data.get('preview') if isinstance(data, dict) else None
+        if isinstance(bid, dict) and bid.get('file'):
+            budget = _embed_preview(bid, budget)
+        for event in data.get('events') or []:
+            if isinstance(event, dict) and isinstance(event.get('preview'), dict):
+                budget = _embed_preview(event['preview'], budget)
+                if budget <= 0:
+                    break
     html = render_template('capture_detail.html', payload=data, name=path.name,
                            scene=scene, kind=kind, offline=offline, lan=_arg('lan', 'cn'))
     if offline:
