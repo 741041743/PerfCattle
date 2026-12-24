@@ -1232,6 +1232,34 @@ def _report_result_data():
     }
 
 
+def _install_wait_probe(service):
+    """Signal deterministically when a stop waiter blocks on the condition."""
+    waited = threading.Event()
+    original_wait = service._condition.wait
+
+    def probe(timeout=None):
+        waited.set()
+        return original_wait(timeout)
+
+    service._condition.wait = probe
+    return waited
+
+
+def _start_winning_notify_hook(service, options):
+    """Make a new start_apm win the lock immediately after the owner notifies."""
+    state = {"started": False, "session": None}
+    original_notify_all = service._condition.notify_all
+
+    def notify_then_start():
+        if not state["started"]:
+            state["started"] = True
+            state["session"] = service.start_apm(options)
+        return original_notify_all()
+
+    service._condition.notify_all = notify_then_start
+    return state
+
+
 def test_concurrent_stop_apm_finalizes_once_and_returns_same_report(
     tmp_path, fake_collectors
 ):
@@ -1262,12 +1290,13 @@ def test_concurrent_stop_apm_finalizes_once_and_returns_same_report(
     first = threading.Thread(target=call_stop)
     first.start()
     assert wait_for(entered.is_set)
+    waiter_waiting = _install_wait_probe(service)
     second = threading.Thread(target=call_stop)
     second.start()
     try:
         # The second caller must wait for the in-flight finalization rather
         # than finalizing the report a second time.
-        time.sleep(0.05)
+        assert wait_for(waiter_waiting.is_set)
         assert second.is_alive()
     finally:
         release.set()
@@ -1282,6 +1311,148 @@ def test_concurrent_stop_apm_finalizes_once_and_returns_same_report(
     assert len([c for c in store.calls if c[0] == "make_report"]) == 1
     assert len([e for e in events if e.kind == "report_complete"]) == 1
     assert service.is_running is False
+
+
+def test_stale_stop_waiter_does_not_stop_newly_started_session(
+    tmp_path, fake_collectors
+):
+    store = FakeStore(tmp_path / "report")
+    store.result_data["apm_test_scene"] = _report_result_data()
+    service, _, _, _ = make_service(tmp_path, store=store)
+    events = []
+    service.subscribe(events.append)
+    options = CaptureOptions(
+        platform="Android",
+        device="Pixel(Pixel 8)",
+        package="com.example.app",
+        interval=0.02,
+        metrics={"cpu": True},
+        baselines=False,
+    )
+    old_session = service.start_apm(options)
+    entered, release = _blocking_make_report(store)
+    waiter_waiting = _install_wait_probe(service)
+    start_state = _start_winning_notify_hook(service, options)
+    results = []
+    errors = []
+
+    def call_stop():
+        try:
+            results.append(service.stop_apm())
+        except Exception as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+
+    first = threading.Thread(target=call_stop)
+    first.start()
+    assert wait_for(entered.is_set)
+    second = threading.Thread(target=call_stop)
+    second.start()
+    try:
+        assert wait_for(waiter_waiting.is_set)
+        release.set()
+        first.join(5)
+        second.join(5)
+    finally:
+        release.set()
+        first.join(5)
+        second.join(5)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert errors == []
+    new_session = start_state["session"]
+    assert new_session is not None
+    assert new_session is not old_session
+    assert new_session.running is True
+    assert service.is_running is True
+    assert service.is_stopping is False
+    assert service.session is new_session
+    assert old_session.running is False
+    assert [r.scene for r in results] == ["apm_test_scene", "apm_test_scene"]
+    assert len([c for c in store.calls if c[0] == "make_report"]) == 1
+    assert len([e for e in events if e.kind == "report_complete"]) == 1
+    assert len([e for e in events if e.kind == "error"]) == 0
+
+    report = service.stop_apm()
+    assert report.scene == "apm_test_scene"
+    assert new_session.running is False
+    assert len([c for c in store.calls if c[0] == "make_report"]) == 2
+
+
+def test_stale_stop_waiter_raises_old_error_after_new_start(
+    tmp_path, fake_collectors
+):
+    store = FakeStore(tmp_path / "report")
+    store.result_data["apm_test_scene"] = _report_result_data()
+    service, _, _, _ = make_service(tmp_path, store=store)
+    options = CaptureOptions(
+        platform="Android",
+        device="Pixel(Pixel 8)",
+        package="com.example.app",
+        interval=0.02,
+        metrics={"cpu": True},
+        baselines=False,
+    )
+    old_session = service.start_apm(options)
+    entered = threading.Event()
+    release = threading.Event()
+    original = store.make_report
+    attempts = {"count": 0}
+
+    def blocked(**kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            store.calls.append(("make_report", kwargs))
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test release timeout")
+            raise RuntimeError("finalize boom")
+        return original(**kwargs)
+
+    store.make_report = blocked
+    waiter_waiting = _install_wait_probe(service)
+    start_state = _start_winning_notify_hook(service, options)
+    errors = []
+
+    def call_stop():
+        try:
+            service.stop_apm()
+        except Exception as exc:
+            errors.append(exc)
+
+    first = threading.Thread(target=call_stop)
+    first.start()
+    assert wait_for(entered.is_set)
+    second = threading.Thread(target=call_stop)
+    second.start()
+    try:
+        assert wait_for(waiter_waiting.is_set)
+        release.set()
+        first.join(5)
+        second.join(5)
+    finally:
+        release.set()
+        first.join(5)
+        second.join(5)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert len(errors) == 2
+    assert all(isinstance(err, RuntimeError) for err in errors)
+    assert all("finalize boom" in str(err) for err in errors)
+    new_session = start_state["session"]
+    assert new_session is not None
+    assert new_session is not old_session
+    assert new_session.running is True
+    assert service.is_running is True
+    assert service.session is new_session
+    assert attempts["count"] == 1
+    assert len([c for c in store.calls if c[0] == "make_report"]) == 1
+
+    report = service.stop_apm()
+    assert report.scene == "apm_test_scene"
+    assert new_session.running is False
+    assert attempts["count"] == 2
 
 
 def test_start_apm_rejected_while_stopping(tmp_path, fake_collectors):
@@ -1308,12 +1479,16 @@ def test_start_apm_rejected_while_stopping(tmp_path, fake_collectors):
         with pytest.raises(RuntimeError, match="stopping"):
             service.start_apm(options)
         assert service.is_stopping is True
+        assert service.is_running is False
+        # ``stopped`` means fully idle, not merely finishing the stop.
+        assert service.stopped is False
     finally:
         release.set()
         first.join(5)
     assert not first.is_alive()
     assert errors == []
     assert len([c for c in store.calls if c[0] == "make_report"]) == 1
+    assert service.stopped is True
 
     # Once the stop finishes a new session can start normally.
     service.start_apm(options)

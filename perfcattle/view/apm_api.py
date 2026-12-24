@@ -23,7 +23,7 @@ from perfcattle.application.samplers import (
     sample_memory_detail,
     sample_network,
     sample_thermal,
-    target_collector_kwargs as _target_collector_kwargs,
+    target_collector_kwargs,
 )
 from perfcattle.core.platform import Platform
 from perfcattle.core.settings_cache import ApmSettingsCache
@@ -358,7 +358,7 @@ def setNetWorkData():
         wifi = False if wifi_switch == "false" else True
         deviceId = d.getIdbyDevice(device, platform)
         network = Network.getObject(
-            **_target_collector_kwargs(pkgname, deviceId, platform, process)
+            **target_collector_kwargs(pkgname, deviceId, platform, process)
         )
         data = network.setAndroidNet(wifi=wifi)
         if data[0] is not None and data[1] is not None:
@@ -440,7 +440,7 @@ def setFileIOData():
         else:
             deviceId = d.getIdbyDevice(device, platform)
             file_io = FileIO.getObject(
-                **_target_collector_kwargs(pkgname, deviceId, platform, process)
+                **target_collector_kwargs(pkgname, deviceId, platform, process)
             )
             file_io.setAndroidFileIO()
         result = {
@@ -546,6 +546,10 @@ def getFps():
                 "fps": values["fps"],
                 "jank": values["jank"],
             }
+            if "status" in values:
+                result["metric_status"] = values["status"]
+            if values.get("error"):
+                result["msg"] = values["error"]
     except Exception as e:
         logger.error("get fps failed")
         logger.exception(e)

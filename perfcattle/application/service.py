@@ -13,7 +13,7 @@ import time
 
 from logzero import logger
 
-from perfcattle.application.events import AppEvent, EventBus
+from perfcattle.application.events import EventBus
 from perfcattle.application.models import (
     DEFAULT_METRICS,
     CaptureOptions,
@@ -85,6 +85,21 @@ def _normalize_enabled_metrics(metrics):
 
 def _metric_enabled(enabled, name):
     return name in enabled
+
+
+class _StopOperation:
+    """Outcome slot for one stop owner; waiters observe only this object.
+
+    Waiters never inspect or mutate the current session state, so a stale
+    waiter cannot take ownership of a session started after this stop ends.
+    """
+
+    def __init__(self, stop_id, session_seq):
+        self.stop_id = stop_id
+        self.session_seq = session_seq
+        self.done = False
+        self.report = None
+        self.error = None
 
 
 # ----------------------------------------------------------- shared helpers.
@@ -311,8 +326,9 @@ class PerfCattleService:
         self._lock = threading.RLock()
         self._condition = threading.Condition(self._lock)
         self._state = _STATE_IDLE
-        self._stop_active = False
-        self._stop_error = None
+        self._session_seq = 0
+        self._stop_seq = 0
+        self._active_stop = None
         self._thread = None
         self._stop_event = None
         self._options = None
@@ -343,7 +359,9 @@ class PerfCattleService:
 
     @property
     def stopped(self):
-        return not self.is_running
+        """True only when fully idle (not running and not still stopping)."""
+        with self._lock:
+            return self._state == _STATE_IDLE
 
     @property
     def session(self):
@@ -650,7 +668,7 @@ class PerfCattleService:
             self._options = options
             self._session_info = session
             self._target = target
-            self._stop_error = None
+            self._session_seq += 1
             self._state = _STATE_RUNNING
             try:
                 # Baselines mirror the UI's set/network, set/file_io, set/disk
@@ -844,28 +862,29 @@ class PerfCattleService:
     # ------------------------------------------------------------ stop
 
     def stop_apm(self):
-        is_waiter = False
         with self._condition:
             while True:
                 if self._state == _STATE_IDLE:
-                    if is_waiter and self._stop_error is not None:
-                        raise self._stop_error
                     return self._last_report or ReportInfo()
                 if self._state == _STATE_STOPPING:
-                    if self._stop_active:
-                        is_waiter = True
-                        self._condition.wait()
-                        continue
-                    if is_waiter:
-                        error = self._stop_error
-                        raise error or RuntimeError("APM stop did not complete")
+                    active = self._active_stop
+                    if active is not None:
+                        # Wait only for the exact operation joined here: once
+                        # it completes, return/raise its recorded result and
+                        # never inspect or modify a session that may have been
+                        # started since the owner transitioned back to IDLE.
+                        while not active.done:
+                            self._condition.wait()
+                        if active.error is not None:
+                            raise active.error
+                        return active.report or ReportInfo()
                     # A previous stop owner timed out while the sampler thread
                     # was alive: take over and retry the join/finalization.
-                    self._stop_active = True
-                else:  # RUNNING
-                    self._state = _STATE_STOPPING
-                    self._stop_active = True
-                self._stop_error = None
+                # RUNNING, or STOPPING without an active owner: become owner.
+                self._stop_seq += 1
+                operation = _StopOperation(self._stop_seq, self._session_seq)
+                self._active_stop = operation
+                self._state = _STATE_STOPPING
                 thread = self._thread
                 stop_event = self._stop_event
                 options = self._options
@@ -893,8 +912,10 @@ class PerfCattleService:
                 with self._condition:
                     # Keep STOPPING and the session fields so a retry can
                     # join the still-running thread before finalizing.
-                    self._stop_active = False
-                    self._stop_error = error
+                    operation.error = error
+                    operation.done = True
+                    if self._active_stop is operation:
+                        self._active_stop = None
                     self._condition.notify_all()
                 logger.warning("%s", error)
                 raise error
@@ -916,10 +937,12 @@ class PerfCattleService:
         except Exception as exc:
             with self._condition:
                 session.running = False
-                self._stop_error = exc
                 self._clear_session_locked()
                 self._state = _STATE_IDLE
-                self._stop_active = False
+                operation.error = exc
+                operation.done = True
+                if self._active_stop is operation:
+                    self._active_stop = None
                 self._condition.notify_all()
             self._publish(
                 "error",
@@ -939,8 +962,10 @@ class PerfCattleService:
             self._last_report = info
             self._clear_session_locked()
             self._state = _STATE_IDLE
-            self._stop_active = False
-            self._stop_error = None
+            operation.report = info
+            operation.done = True
+            if self._active_stop is operation:
+                self._active_stop = None
             self._condition.notify_all()
         self._publish(
             "report_complete",
