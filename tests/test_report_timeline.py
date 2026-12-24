@@ -138,8 +138,8 @@ def test_initialize_records_shared_time_origin():
     app.register_blueprint(apm_api_module.apm_api)
     client = app.test_client()
 
-    with patch.object(apm_api_module, "f") as report, patch.object(
-        apm_api_module, "_clear_collector_sessions"
+    with patch.object(apm_api_module, "f") as report, patch(
+        "perfcattle.application.service.clear_collector_sessions"
     ), patch.object(
         apm_api_module.IOSPerformance, "stop_requests"
     ), patch.object(

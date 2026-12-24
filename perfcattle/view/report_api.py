@@ -5,8 +5,6 @@ from perfcattle.application import PerfCattleService
 from perfcattle.application.service import (
     build_log_compare_handlers,
     build_log_data_handlers,
-    clear_collector_sessions as _clear_collector_sessions,
-    parse_process as _parse_process,
     remove_report_scenes,
     report_metadata,
 )
@@ -14,11 +12,7 @@ from perfcattle.core.platform import Platform
 from perfcattle.device.manager import Devices
 from perfcattle.report.manager import ReportStore
 from perfcattle.tools.http_utils import Method
-from perfcattle.collector.network import Network
-from perfcattle.collector.base import Target
-from perfcattle.collector.ios_perf import IOSPerformance
 from perfcattle.service.unity_capture import unity_capture
-from perfcattle.tools.recording import Scrcpy
 
 report_api = Blueprint("report_api", __name__)
 d = Devices()

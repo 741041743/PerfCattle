@@ -23,6 +23,7 @@ from perfcattle.application import (
     TargetInfo,
 )
 from perfcattle.core.metrics import MetricSample
+from perfcattle.core.platform import Platform
 from perfcattle.core.selection_cache import ApmSelectionCache
 
 
@@ -353,7 +354,11 @@ class FakeBattery:
     def getObject(cls, *args, **kwargs):
         if cls.error is not None:
             raise cls.error
-        return cls()
+        obj = cls()
+        obj.platform = kwargs.get(
+            "platform", args[0] if args else Platform.Android
+        )
+        return obj
 
     def recoverBattery(self):
         type(self).recovered += 1
@@ -502,6 +507,10 @@ def fake_collectors(monkeypatch):
         cls.cleared = 0
         if hasattr(cls, "last_kwargs"):
             cls.last_kwargs = None
+        if hasattr(cls, "recovered"):
+            cls.recovered = 0
+        if hasattr(cls, "stopped"):
+            cls.stopped = 0
         monkeypatch.setattr(service_module, name, cls)
     monkeypatch.setattr(service_module, "Energy", FakeEnergy)
     monkeypatch.setattr(
@@ -657,6 +666,81 @@ def test_list_devices_empty_and_error_and_invalid_platform(tmp_path):
     devices.error = RuntimeError("adb server not running")
     with pytest.raises(RuntimeError, match="adb server not running"):
         service.list_devices("Android")
+
+
+def test_list_packages_resolves_packages_for_any_device(tmp_path):
+    devices = FakeDevices()
+    devices.android_ids = ["serial-a", "serial-b"]
+    devices.android_displays = ["serial-a(Pixel 8)", "serial-b(Redmi)"]
+    devices.android_packages = {
+        "serial-a": ["com.example.a"],
+        "serial-b": ["com.example.b", "com.example.c"],
+    }
+    devices.device_id = "serial-b"
+    service, _, _, _ = make_service(tmp_path, devices=devices)
+
+    assert service.list_packages("Android", "serial-b(Redmi)") == [
+        "com.example.b",
+        "com.example.c",
+    ]
+    assert ("getIdbyDevice", "serial-b(Redmi)", "Android") in devices.calls
+    assert ("getPkgname", "serial-b") in devices.calls
+
+    devices.ios_packages = {"udid-2": ["com.example.ios.b"]}
+    devices.device_id = "udid-2"
+    assert service.list_packages("iOS", "udid-2") == ["com.example.ios.b"]
+    assert ("getPkgnameByiOS", "udid-2") in devices.calls
+
+    with pytest.raises(ValueError):
+        service.list_packages("Windows", "serial-b")
+    with pytest.raises(ValueError):
+        service.list_packages("Android", "")
+
+
+def test_list_packages_reports_device_lookup_failure(tmp_path):
+    devices = FakeDevices()
+    devices.device_id = None
+    service, _, _, _ = make_service(tmp_path, devices=devices)
+    with pytest.raises(ValueError, match="device"):
+        service.list_packages("Android", "missing(Model)")
+
+
+def test_describe_device_returns_packages_and_detail(tmp_path):
+    devices = FakeDevices()
+    devices.android_ids = ["serial-a", "serial-b"]
+    devices.android_displays = ["serial-a(Pixel 8)", "serial-b(Redmi)"]
+    devices.android_packages = {"serial-b": ["com.example.b"]}
+    devices.details = {"serial-b": {"name": "Redmi", "brand": "Xiaomi"}}
+    devices.device_id = "serial-b"
+    service, _, _, _ = make_service(tmp_path, devices=devices)
+
+    info = service.describe_device("Android", "serial-b(Redmi)")
+
+    assert isinstance(info, DeviceInfo)
+    assert info.device_id == "serial-b"
+    assert info.platform == "Android"
+    assert info.name == "Redmi"
+    assert info.display_name == "serial-b(Redmi)"
+    assert info.packages == ["com.example.b"]
+    assert info.detail == {"name": "Redmi", "brand": "Xiaomi"}
+
+    devices.ios_ids = ["udid-2"]
+    devices.ios_packages = {"udid-2": ["com.example.ios.b"]}
+    devices.details = {"udid-2": {"name": "iPhone 15"}}
+    devices.device_id = "udid-2"
+    ios_info = service.describe_device("iOS", "udid-2")
+
+    assert ios_info.device_id == "udid-2"
+    assert ios_info.platform == "iOS"
+    assert ios_info.name == "udid-2"
+    assert ios_info.display_name == "udid-2"
+    assert ios_info.packages == ["com.example.ios.b"]
+    assert ios_info.detail == {"name": "iPhone 15"}
+
+    with pytest.raises(ValueError):
+        service.describe_device("Windows", "udid-2")
+    with pytest.raises(ValueError):
+        service.describe_device("Android", "")
 
 
 # --------------------------------------------------------- select target
@@ -906,6 +990,106 @@ def test_start_apm_samples_all_metric_shapes(tmp_path, fake_collectors):
         service.stop_apm()
 
 
+def test_start_apm_samples_cpu_core_memory_detail_and_gpu_stats(
+    tmp_path, fake_collectors, monkeypatch
+):
+    service, _, store, _ = make_service(tmp_path)
+    seen = {}
+    done = threading.Event()
+
+    def on_event(event):
+        if event.kind == "metric":
+            seen[event.payload["metric"]] = event.payload["values"]
+            if {"cpu_core", "memory_detail", "gpu_stats"}.issubset(seen):
+                done.set()
+
+    service.subscribe(on_event)
+    captured = {}
+
+    def recording_factory(**kwargs):
+        captured.update(kwargs)
+        return FakeGpuStats()
+
+    monkeypatch.setattr(service_module, "create_gpu_stats", recording_factory)
+    monkeypatch.setattr(
+        FakeMemory, "detail", {"java_heap": 1, "native_heap": 2}
+    )
+    options = CaptureOptions(
+        platform="Android",
+        device="Pixel(Pixel 8)",
+        package="com.example.app",
+        process="123:com.example.app",
+        interval=0.02,
+        cores=2,
+        metrics={
+            "cpu_core": True,
+            "memory_detail": True,
+            "gpu_stats": True,
+        },
+        baselines=False,
+    )
+    service.start_apm(options)
+    try:
+        assert wait_for(done.is_set)
+        assert seen["cpu_core"] == {"coreCpuRate": [10.0, 20.0]}
+        assert seen["memory_detail"] == {
+            "available": True,
+            "memory_detail": {"java_heap": 1, "native_heap": 2},
+        }
+        assert seen["gpu_stats"] == {
+            "data": {"gpu_clock": 587.0, "gpu_bw_read": 1205.4}
+        }
+        assert captured["pid"] == "123"
+        assert captured["pkgName"] == "com.example.app"
+        assert captured["deviceId"] == "device-1"
+        log_calls = [c for c in store.calls if c[0] == "add_json_log"]
+        assert log_calls
+        assert log_calls[0][1] == "gpu_stats.log"
+        assert log_calls[0][2]["gpu_temp"]["status"] == "permission_denied"
+    finally:
+        service.stop_apm()
+
+
+def test_start_apm_samples_ios_battery_four_tuple_and_energy(
+    tmp_path, fake_collectors
+):
+    service, _, _, _ = make_service(tmp_path)
+    seen = {}
+    done = threading.Event()
+
+    def on_event(event):
+        if event.kind == "metric":
+            seen[event.payload["metric"]] = event.payload["values"]
+            if {"battery", "energy"}.issubset(seen):
+                done.set()
+
+    service.subscribe(on_event)
+    options = CaptureOptions(
+        platform="iOS",
+        device="udid-1",
+        package="com.example.ios",
+        interval=0.02,
+        metrics={"battery": True, "energy": True},
+        baselines=False,
+    )
+    service.start_apm(options)
+    try:
+        assert wait_for(done.is_set)
+        assert seen["battery"] == {
+            "temperature": 30.5,
+            "current": 100,
+            "voltage": 4000,
+            "power": 400,
+        }
+        assert seen["energy"] == {
+            "value": {"energy.cost": 1.5, "energy.cpu.cost": 0.5}
+        }
+        assert "memory_detail" not in seen
+        assert "cpu_core" not in seen
+    finally:
+        service.stop_apm()
+
+
 def test_start_apm_runs_baselines_for_enabled_metrics(tmp_path, fake_collectors):
     service, _, store, _ = make_service(tmp_path)
     options = CaptureOptions(
@@ -944,7 +1128,7 @@ def test_start_twice_raises_and_stop_returns_report_info(tmp_path, fake_collecto
         device="Pixel(Pixel 8)",
         package="com.example.app",
         interval=0.5,
-        metrics={"cpu": True},
+        metrics={"cpu": True, "network": True, "file_io": True},
         baselines=False,
     )
     session = service.start_apm(options)
@@ -1017,6 +1201,332 @@ def test_start_apm_validates_options_and_interval(tmp_path, fake_collectors):
                 metrics={"does_not_exist": True},
             )
         )
+
+
+# ------------------------------------------------ APM lifecycle/concurrency
+
+
+def _blocking_make_report(store):
+    entered = threading.Event()
+    release = threading.Event()
+    original = store.make_report
+
+    def blocked(**kwargs):
+        entered.set()
+        if not release.wait(5):
+            raise RuntimeError("test release timeout")
+        return original(**kwargs)
+
+    store.make_report = blocked
+    return entered, release
+
+
+def _report_result_data():
+    return {
+        "app": "com.example.app",
+        "platform": "Android",
+        "devices": "Pixel(Pixel 8)",
+        "ctime": "2026-01-01-00-00-00",
+        "model": "normal",
+        "video": 0,
+    }
+
+
+def test_concurrent_stop_apm_finalizes_once_and_returns_same_report(
+    tmp_path, fake_collectors
+):
+    store = FakeStore(tmp_path / "report")
+    store.result_data["apm_test_scene"] = _report_result_data()
+    service, _, _, _ = make_service(tmp_path, store=store)
+    events = []
+    service.subscribe(events.append)
+    options = CaptureOptions(
+        platform="Android",
+        device="Pixel(Pixel 8)",
+        package="com.example.app",
+        interval=0.02,
+        metrics={"cpu": True},
+        baselines=False,
+    )
+    service.start_apm(options)
+    entered, release = _blocking_make_report(store)
+    results = []
+    errors = []
+
+    def call_stop():
+        try:
+            results.append(service.stop_apm())
+        except Exception as exc:  # pragma: no cover - asserted empty
+            errors.append(exc)
+
+    first = threading.Thread(target=call_stop)
+    first.start()
+    assert wait_for(entered.is_set)
+    second = threading.Thread(target=call_stop)
+    second.start()
+    try:
+        # The second caller must wait for the in-flight finalization rather
+        # than finalizing the report a second time.
+        time.sleep(0.05)
+        assert second.is_alive()
+    finally:
+        release.set()
+        first.join(5)
+        second.join(5)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert errors == []
+    assert len(results) == 2
+    assert all(result.scene == "apm_test_scene" for result in results)
+    assert len([c for c in store.calls if c[0] == "make_report"]) == 1
+    assert len([e for e in events if e.kind == "report_complete"]) == 1
+    assert service.is_running is False
+
+
+def test_start_apm_rejected_while_stopping(tmp_path, fake_collectors):
+    store = FakeStore(tmp_path / "report")
+    store.result_data["apm_test_scene"] = _report_result_data()
+    service, _, _, _ = make_service(tmp_path, store=store)
+    options = CaptureOptions(
+        platform="Android",
+        device="Pixel(Pixel 8)",
+        package="com.example.app",
+        interval=0.02,
+        metrics={"cpu": True},
+        baselines=False,
+    )
+    service.start_apm(options)
+    entered, release = _blocking_make_report(store)
+    errors = []
+    first = threading.Thread(
+        target=lambda: _capture_error(service.stop_apm, errors)
+    )
+    first.start()
+    assert wait_for(entered.is_set)
+    try:
+        with pytest.raises(RuntimeError, match="stopping"):
+            service.start_apm(options)
+        assert service.is_stopping is True
+    finally:
+        release.set()
+        first.join(5)
+    assert not first.is_alive()
+    assert errors == []
+    assert len([c for c in store.calls if c[0] == "make_report"]) == 1
+
+    # Once the stop finishes a new session can start normally.
+    service.start_apm(options)
+    try:
+        assert service.is_running is True
+    finally:
+        service.stop_apm()
+
+
+def _capture_error(callback, errors):
+    try:
+        callback()
+    except Exception as exc:  # pragma: no cover - surfaced via assertion
+        errors.append(exc)
+
+
+def test_stop_apm_join_timeout_keeps_stopping_state_and_retry_finalizes(
+    tmp_path, fake_collectors, monkeypatch
+):
+    class SlowCPU(FakeCPU):
+        entered = threading.Event()
+        release = threading.Event()
+
+        @classmethod
+        def getObject(cls, *args, **kwargs):
+            cls.last_kwargs = kwargs
+            return cls()
+
+        def getCpuRate(self, noLog=False, unified=False):
+            type(self).entered.set()
+            type(self).release.wait(5)
+            return type(self).rate
+
+    monkeypatch.setattr(service_module, "CPU", SlowCPU)
+    monkeypatch.setattr(
+        service_module, "_stop_join_timeout", lambda options: 0.05
+    )
+    store = FakeStore(tmp_path / "report")
+    store.result_data["apm_test_scene"] = _report_result_data()
+    service, _, _, _ = make_service(tmp_path, store=store)
+    events = []
+    service.subscribe(events.append)
+    options = CaptureOptions(
+        platform="Android",
+        device="Pixel(Pixel 8)",
+        package="com.example.app",
+        interval=0.02,
+        metrics={"cpu": True},
+        baselines=False,
+    )
+    session = service.start_apm(options)
+    assert wait_for(SlowCPU.entered.is_set)
+    try:
+        with pytest.raises(RuntimeError, match="did not exit"):
+            service.stop_apm()
+        # The sampler is still alive: keep STOPPING state and do not finalize
+        # or clear the session while the old thread can still write logs.
+        assert service.is_stopping is True
+        assert service.session is session
+        assert session.running is True
+        assert not any(c[0] == "make_report" for c in store.calls)
+        assert not [e for e in events if e.kind == "report_complete"]
+
+        SlowCPU.release.set()
+        report = service.stop_apm()
+
+        assert report.scene == "apm_test_scene"
+        assert len([c for c in store.calls if c[0] == "make_report"]) == 1
+        assert len([e for e in events if e.kind == "report_complete"]) == 1
+        assert session.running is False
+        assert service.is_running is False
+        assert service.is_stopping is False
+        assert service.session is None
+    finally:
+        SlowCPU.release.set()
+
+
+def test_start_apm_rolls_back_when_thread_start_fails(
+    tmp_path, fake_collectors
+):
+    store = FakeStore(tmp_path / "report")
+    store.result_data["apm_test_scene"] = _report_result_data()
+    service, _, _, _ = make_service(tmp_path, store=store)
+    events = []
+    service.subscribe(events.append)
+
+    class FailingThread:
+        def start(self):
+            raise RuntimeError("thread start failed")
+
+        def is_alive(self):
+            return False
+
+    original = service_module.PerfCattleService._create_sampler_thread
+
+    def fake_create(self, *args):
+        return FailingThread()
+
+    service_module.PerfCattleService._create_sampler_thread = fake_create
+    options = CaptureOptions(
+        platform="Android",
+        device="Pixel(Pixel 8)",
+        package="com.example.app",
+        interval=0.02,
+        metrics={"cpu": True},
+        baselines=False,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="thread start failed"):
+            service.start_apm(options)
+        assert service.is_running is False
+        assert service.is_stopping is False
+        assert service.session is None
+        assert service.stopped is True
+        report = service.stop_apm()
+        assert isinstance(report, ReportInfo)
+        assert report.scene == ""
+        assert not any(c[0] == "make_report" for c in store.calls)
+        assert not [e for e in events if e.kind == "report_complete"]
+    finally:
+        service_module.PerfCattleService._create_sampler_thread = original
+
+    session = service.start_apm(options)
+    try:
+        assert service.is_running is True
+        assert session.running is True
+    finally:
+        service.stop_apm()
+
+
+def test_start_apm_rolls_back_when_baselines_raise(tmp_path, fake_collectors):
+    store = FakeStore(tmp_path / "report")
+    store.result_data["apm_test_scene"] = _report_result_data()
+    service, _, _, _ = make_service(tmp_path, store=store)
+    events = []
+    service.subscribe(events.append)
+    options = CaptureOptions(
+        platform="Android",
+        device="Pixel(Pixel 8)",
+        package="com.example.app",
+        interval=0.02,
+        metrics={"network": True},
+        baselines=True,
+    )
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("baseline exploded")
+
+    service._run_baselines = explode
+    try:
+        with pytest.raises(RuntimeError, match="baseline exploded"):
+            service.start_apm(options)
+    finally:
+        del service._run_baselines
+
+    assert service.is_running is False
+    assert service.session is None
+    report = service.stop_apm()
+    assert report.scene == ""
+    assert not any(c[0] == "make_report" for c in store.calls)
+    assert not [e for e in events if e.kind == "report_complete"]
+
+
+def test_stop_apm_skips_end_steps_for_disabled_metrics(
+    tmp_path, fake_collectors
+):
+    store = FakeStore(tmp_path / "report")
+    store.result_data["apm_test_scene"] = _report_result_data()
+    service, _, _, _ = make_service(tmp_path, store=store)
+    options = CaptureOptions(
+        platform="Android",
+        device="Pixel(Pixel 8)",
+        package="com.example.app",
+        interval=0.02,
+        metrics={"cpu": True},
+        baselines=False,
+    )
+    service.start_apm(options)
+    report = service.stop_apm()
+
+    assert report.scene == "apm_test_scene"
+    assert len([c for c in store.calls if c[0] == "make_report"]) == 1
+    assert not any(
+        c[:2] == ("record_net", "end") for c in store.calls
+    )
+    assert FakeFileIO.stopped == 0
+    assert FakeBattery.recovered == 0
+
+
+def test_stop_apm_isolates_failing_enabled_end_steps(
+    tmp_path, fake_collectors
+):
+    store = FakeStore(tmp_path / "report")
+    store.result_data["apm_test_scene"] = _report_result_data()
+    service, _, _, _ = make_service(tmp_path, store=store)
+    events = []
+    service.subscribe(events.append)
+    FakeNetwork.error = RuntimeError("network baseline failed")
+    options = CaptureOptions(
+        platform="Android",
+        device="Pixel(Pixel 8)",
+        package="com.example.app",
+        interval=0.02,
+        metrics={"cpu": True, "network": True},
+        baselines=False,
+    )
+    service.start_apm(options)
+    report = service.stop_apm()
+
+    assert report.scene == "apm_test_scene"
+    assert len([c for c in store.calls if c[0] == "make_report"]) == 1
+    assert len([e for e in events if e.kind == "report_complete"]) == 1
+    assert service.is_running is False
 
 
 # --------------------------------------------------------------- Unity
@@ -1222,6 +1732,66 @@ def test_load_report_and_export_report_reject_path_traversal(tmp_path, scene):
         service.load_report(scene)
     with pytest.raises(ValueError):
         service.export_report(scene, str(tmp_path / "out.zip"))
+
+
+def _make_directory_link(link, target, kind):
+    link = str(link)
+    target = str(target)
+    if kind == "symlink":
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except (OSError, NotImplementedError, AttributeError) as exc:
+            pytest.skip("symlinks unavailable: {}".format(exc))
+    elif kind == "junction":
+        if os.name != "nt":
+            pytest.skip("directory junctions are Windows-only")
+        try:
+            import _winapi
+
+            _winapi.CreateJunction(target, link)
+        except Exception as exc:
+            pytest.skip("junctions unavailable: {}".format(exc))
+    else:  # pragma: no cover - test bug
+        raise ValueError(kind)
+
+
+@pytest.mark.parametrize("link_kind", ["symlink", "junction"])
+def test_report_scene_rejects_escaping_links(tmp_path, link_kind):
+    report_dir = tmp_path / "report"
+    report_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "result.json").write_text(
+        json.dumps(_report_scene_result()), encoding="utf-8"
+    )
+    link = report_dir / "escaped"
+    _make_directory_link(link, outside, link_kind)
+    service, _, store, _ = make_service(
+        tmp_path, store=_real_store(report_dir)
+    )
+
+    with pytest.raises(ValueError):
+        service.load_report("escaped")
+    with pytest.raises(ValueError):
+        service.export_report("escaped", str(tmp_path / "out.zip"))
+
+    removed, failed = service_module.remove_report_scenes(store, ["escaped"])
+    assert removed == []
+    assert failed
+    assert failed[0]["scene"] == "escaped"
+    assert (outside / "result.json").is_file()
+
+
+def _report_scene_result():
+    return {
+        "app": "com.example",
+        "platform": "Android",
+        "model": "normal",
+        "devices": "Pixel(Pixel 8)",
+        "ctime": "2026-01-01-00-00-00",
+        "video": 0,
+        "cores": 8,
+    }
 
 
 def test_load_report_missing_scene_raises_value_error(tmp_path):

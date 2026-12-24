@@ -5,8 +5,6 @@ desktop UI can drive the same application flows without starting a web server.
 """
 from __future__ import annotations
 
-import datetime
-import json
 import math
 import os
 import shutil
@@ -17,12 +15,31 @@ from logzero import logger
 
 from perfcattle.application.events import AppEvent, EventBus
 from perfcattle.application.models import (
+    DEFAULT_METRICS,
     CaptureOptions,
     DeviceInfo,
     ReportData,
     ReportInfo,
     SessionInfo,
     TargetInfo,
+)
+from perfcattle.application.samplers import (
+    android_process,
+    parse_process,
+    sample_battery,
+    sample_cpu,
+    sample_cpu_core,
+    sample_disk,
+    sample_energy,
+    sample_file_io,
+    sample_fps,
+    sample_gpu,
+    sample_gpu_stats,
+    sample_memory,
+    sample_memory_detail,
+    sample_network,
+    sample_thermal,
+    target_collector_kwargs,
 )
 from perfcattle.collector.base import Target
 from perfcattle.collector.battery import Battery
@@ -37,7 +54,6 @@ from perfcattle.collector.ios_perf import IOSPerformance
 from perfcattle.collector.memory import Memory
 from perfcattle.collector.network import Network
 from perfcattle.collector.thermal import ThermalSensor
-from perfcattle.core.metrics import MetricSample, plottable_value
 from perfcattle.core.platform import Platform
 from perfcattle.core.selection_cache import ApmSelectionCache
 from perfcattle.device.manager import Devices
@@ -46,44 +62,32 @@ from perfcattle.report.manager import ReportStore
 from perfcattle.service.unity_capture import unity_capture
 from perfcattle.tools.recording import Scrcpy
 
-_MEMORY_DETAIL_KEYS = (
-    "java_heap", "native_heap", "code_pss", "stack_pss",
-    "graphics_pss", "private_pss", "system_pss",
-)
-
 _ANDROID_ONLY_METRICS = {"memory_detail", "cpu_core", "gpu_stats", "file_io"}
 _IOS_ONLY_METRICS = {"energy"}
 
 _STOP_JOIN_MIN_SECONDS = 2.0
+_STATE_IDLE = "IDLE"
+_STATE_RUNNING = "RUNNING"
+_STATE_STOPPING = "STOPPING"
 
 
-# ----------------------------------------------------------- shared helpers
+def _stop_join_timeout(options):
+    return max(_STOP_JOIN_MIN_SECONDS, float(options.interval) * 3.0 + 2.0)
 
 
-def parse_process(process):
-    """Split an Android ``"pid:process:name"`` selector into (pid, name)."""
-    if process and ":" in process:
-        return process.split(":", 1)
-    if process:
-        return process, None
-    return None, None
+def _normalize_enabled_metrics(metrics):
+    if metrics is None:
+        return set(DEFAULT_METRICS)
+    if isinstance(metrics, dict):
+        return {name for name, enabled in metrics.items() if enabled}
+    return set(metrics)
 
 
-def android_process(platform, process):
-    if process and platform == Platform.Android:
-        return parse_process(process)
-    return None, None
+def _metric_enabled(enabled, name):
+    return name in enabled
 
 
-def target_collector_kwargs(pkgname, device_id, platform, process):
-    pid, process_name = android_process(platform, process)
-    return {
-        "pkgName": pkgname,
-        "deviceId": device_id,
-        "platform": platform,
-        "pid": pid,
-        "processName": process_name,
-    }
+# ----------------------------------------------------------- shared helpers.
 
 
 def clear_collector_sessions():
@@ -155,6 +159,25 @@ def build_log_compare_handlers(store, platform, scene1, scene2):
     }
 
 
+def _is_junction(path):
+    checker = getattr(os.path, "isjunction", None)
+    if checker is None:
+        return False
+    try:
+        return bool(checker(path))
+    except OSError:
+        return False
+
+
+def _is_within_direct_child(target, root):
+    """True when ``target`` (following links) is a direct child of ``root``."""
+    root_real = os.path.realpath(root)
+    target_real = os.path.realpath(target)
+    return os.path.normcase(os.path.dirname(target_real)) == os.path.normcase(
+        root_real
+    )
+
+
 def resolve_scene_dir(report_dir, scene):
     """Validate ``scene`` as a direct child directory of ``report_dir``."""
     if (
@@ -168,10 +191,10 @@ def resolve_scene_dir(report_dir, scene):
     target = os.path.abspath(os.path.join(root, scene))
     if os.path.dirname(target) != root:
         raise ValueError("invalid scene")
-    if os.path.islink(target):
-        # A symlinked scene would escape the report root.
-        if os.path.dirname(os.path.realpath(target)) != os.path.realpath(root):
-            raise ValueError("invalid scene")
+    # Check the resolved path unconditionally: on Windows directory junctions
+    # are not reported by ``os.path.islink`` but still escape the report root.
+    if not _is_within_direct_child(target, root):
+        raise ValueError("invalid scene")
     if not os.path.isdir(target):
         raise ValueError("scene not found: {}".format(scene))
     return target
@@ -190,6 +213,10 @@ def remove_report_scenes(store, scenes):
                 or os.path.dirname(target) != report_dir
                 or os.path.commonpath([report_dir, target]) != report_dir
             ):
+                raise ValueError("invalid report scene")
+            if not _is_within_direct_child(target, report_dir):
+                raise ValueError("invalid report scene")
+            if os.path.islink(target) or _is_junction(target):
                 raise ValueError("invalid report scene")
             if os.path.isdir(target):
                 shutil.rmtree(target)
@@ -282,6 +309,10 @@ class PerfCattleService:
         )
         self.events = event_bus if event_bus is not None else EventBus()
         self._lock = threading.RLock()
+        self._condition = threading.Condition(self._lock)
+        self._state = _STATE_IDLE
+        self._stop_active = False
+        self._stop_error = None
         self._thread = None
         self._stop_event = None
         self._options = None
@@ -306,6 +337,11 @@ class PerfCattleService:
             return self._is_running_locked()
 
     @property
+    def is_stopping(self):
+        with self._lock:
+            return self._state == _STATE_STOPPING
+
+    @property
     def stopped(self):
         return not self.is_running
 
@@ -315,12 +351,14 @@ class PerfCattleService:
             return self._session_info
 
     def _is_running_locked(self):
-        return bool(
-            self._thread is not None
-            and self._thread.is_alive()
-            and self._stop_event is not None
-            and not self._stop_event.is_set()
-        )
+        return self._state == _STATE_RUNNING
+
+    def _clear_session_locked(self):
+        self._thread = None
+        self._stop_event = None
+        self._options = None
+        self._session_info = None
+        self._target = None
 
     # ---------------------------------------------------------- devices
 
@@ -334,6 +372,28 @@ class PerfCattleService:
         if text and text != str(device_id):
             return text
         return ""
+
+    def _resolve_device_id(self, device, platform):
+        try:
+            device_id = self.devices.getIdbyDevice(device, platform)
+        except Exception as exc:
+            raise ValueError("unable to resolve device: {}".format(exc)) from exc
+        if not device_id:
+            raise ValueError("unable to resolve device: {}".format(device))
+        return str(device_id)
+
+    def _packages_for(self, platform, device_id):
+        if platform == Platform.Android:
+            packages = self.devices.getPkgname(device_id)
+        else:
+            packages = self.devices.getPkgnameByiOS(device_id)
+        return list(packages or [])
+
+    def _detail_for(self, platform, device_id):
+        return dict(
+            self.devices.getDeviceDetail(deviceId=device_id, platform=platform)
+            or {}
+        )
 
     def list_devices(self, platform):
         platform = _validate_platform(platform)
@@ -358,13 +418,8 @@ class PerfCattleService:
                     )
                 )
             first_id = device_ids[0]
-            result[0].packages = list(self.devices.getPkgname(first_id) or [])
-            result[0].detail = dict(
-                self.devices.getDeviceDetail(
-                    deviceId=first_id, platform=platform
-                )
-                or {}
-            )
+            result[0].packages = self._packages_for(platform, first_id)
+            result[0].detail = self._detail_for(platform, first_id)
             return result
 
         device_ids = list(self.devices.getDeviceInfoByiOS() or [])
@@ -380,11 +435,55 @@ class PerfCattleService:
             for device_id in device_ids
         ]
         first_id = device_ids[0]
-        result[0].packages = list(self.devices.getPkgnameByiOS(first_id) or [])
-        result[0].detail = dict(
-            self.devices.getDeviceDetail(deviceId=first_id, platform=platform) or {}
-        )
+        result[0].packages = self._packages_for(platform, first_id)
+        result[0].detail = self._detail_for(platform, first_id)
         return result
+
+    def list_packages(self, platform, device):
+        """Return installed packages for any connected device (not just first)."""
+        platform = _validate_platform(platform)
+        device = _validate_device(device)
+        device_id = self._resolve_device_id(device, platform)
+        return self._packages_for(platform, device_id)
+
+    def describe_device(self, platform, device):
+        """Return one device with its packages and hardware detail populated."""
+        platform = _validate_platform(platform)
+        device = _validate_device(device)
+        device_id = self._resolve_device_id(device, platform)
+        display_name = device
+        name = device
+        if platform == Platform.Android:
+            try:
+                ids = list(self.devices.getDeviceIds() or [])
+                displays = list(self.devices.getDevices() or [])
+            except Exception:
+                ids, displays = [], []
+            matched = False
+            for index, item in enumerate(ids):
+                item_display = (
+                    displays[index]
+                    if index < len(displays)
+                    else str(item)
+                )
+                if str(item) == device_id or str(item_display) == device:
+                    display_name = str(item_display)
+                    name = self._android_name_from_display(item, item_display)
+                    matched = True
+                    break
+            if not matched:
+                name = self._android_name_from_display(device_id, display_name)
+        else:
+            display_name = str(device_id)
+            name = str(device_id)
+        return DeviceInfo(
+            device_id=device_id,
+            platform=platform,
+            name=name,
+            display_name=display_name,
+            packages=self._packages_for(platform, device_id),
+            detail=self._detail_for(platform, device_id),
+        )
 
     # ---------------------------------------------------------- selection
 
@@ -403,6 +502,10 @@ class PerfCattleService:
             ios_targets=ios_targets,
         )
 
+    def load_selection(self):
+        """Return all persisted APM selections."""
+        return self.selection_cache.load_all()
+
     def select_target(self, platform, device, package, process=None, *,
                       ios_targets=None):
         platform = _validate_platform(platform)
@@ -411,12 +514,7 @@ class PerfCattleService:
         process_value = None
         if process is not None and str(process).strip():
             process_value = str(process).strip()
-        try:
-            device_id = self.devices.getIdbyDevice(device, platform)
-        except Exception as exc:
-            raise ValueError("unable to resolve device: {}".format(exc)) from exc
-        if not device_id:
-            raise ValueError("unable to resolve device: {}".format(device))
+        device_id = self._resolve_device_id(device, platform)
 
         cache = self.save_selection(
             platform=platform,
@@ -475,12 +573,7 @@ class PerfCattleService:
             if options.process is not None and str(options.process).strip()
             else None
         )
-        try:
-            device_id = self.devices.getIdbyDevice(device, platform)
-        except Exception as exc:
-            raise ValueError("unable to resolve device: {}".format(exc)) from exc
-        if not device_id:
-            raise ValueError("unable to resolve device: {}".format(device))
+        device_id = self._resolve_device_id(device, platform)
         pid, process_name = android_process(platform, process)
         cores = _as_int(options.cores, 0)
         if cores <= 0:
@@ -508,6 +601,14 @@ class PerfCattleService:
             return False
         return True
 
+    def _create_sampler_thread(self, options, target, metrics, stop_event, session):
+        return threading.Thread(
+            target=self._sample_loop,
+            args=(options, target, metrics, stop_event, session),
+            name="perfcattle-apm-sampler",
+            daemon=True,
+        )
+
     def start_apm(self, options):
         target = self._resolve_capture_target(options)
         metrics = options.enabled_metrics()
@@ -518,10 +619,14 @@ class PerfCattleService:
         )
         active_metrics = list(active_metrics)
 
-        with self._lock:
-            if self._is_running_locked():
+        with self._condition:
+            if self._state == _STATE_RUNNING:
                 raise RuntimeError(
                     "APM capture is already running; call stop_apm() first"
+                )
+            if self._state == _STATE_STOPPING:
+                raise RuntimeError(
+                    "APM capture is stopping; wait for stop_apm() to finish"
                 )
             self.initialize()
             session = SessionInfo(
@@ -537,23 +642,30 @@ class PerfCattleService:
                 metrics=list(active_metrics),
             )
             stop_event = threading.Event()
-            thread = threading.Thread(
-                target=self._sample_loop,
-                args=(options, target, active_metrics, stop_event, session),
-                name="perfcattle-apm-sampler",
-                daemon=True,
+            thread = self._create_sampler_thread(
+                options, target, active_metrics, stop_event, session
             )
             self._thread = thread
             self._stop_event = stop_event
             self._options = options
             self._session_info = session
             self._target = target
-            # Baselines mirror the UI's set/network, set/file_io, set/disk and
-            # set/thermal calls before polling starts. Failures are logged but
-            # must not prevent collection.
-            if options.baselines:
-                self._run_baselines(options, target, metrics)
-            thread.start()
+            self._stop_error = None
+            self._state = _STATE_RUNNING
+            try:
+                # Baselines mirror the UI's set/network, set/file_io, set/disk
+                # and set/thermal calls before polling starts. Failures are
+                # logged but must not prevent collection.
+                if options.baselines:
+                    self._run_baselines(options, target, metrics)
+                thread.start()
+            except BaseException:
+                # Never leave a phantom session for stop_apm to finalize.
+                session.running = False
+                self._clear_session_locked()
+                self._state = _STATE_IDLE
+                self._condition.notify_all()
+                raise
         return session
 
     def _run_baselines(self, options, target, metrics):
@@ -652,169 +764,116 @@ class PerfCattleService:
 
     # -------------------------------------------------- sampling helpers
 
-    def _collector_kwargs(self, target):
-        return target_collector_kwargs(
-            target["package"], target["device_id"], target["platform"],
-            target["process"],
-        )
-
     def _sample_cpu(self, options, target):
-        collector = CPU.getObject(**self._collector_kwargs(target))
-        app_rate, sys_rate = collector.getCpuRate()
-        return {"appCpuRate": app_rate, "systemCpuRate": sys_rate}
+        return sample_cpu(
+            target["package"], target["device_id"], target["platform"],
+            target["process"], cpu_cls=CPU,
+        )
 
     def _sample_cpu_core(self, options, target):
-        collector = CPU.getObject(**self._collector_kwargs(target))
-        result = collector.getCoreCpuRate(cores=target.get("cores", 0))
-        return {"coreCpuRate": list(result or [])}
+        return sample_cpu_core(
+            target["package"], target["device_id"], target["platform"],
+            target["process"], cores=target.get("cores", 0), cpu_cls=CPU,
+        )
 
     def _sample_memory(self, options, target):
-        collector = Memory.getObject(**self._collector_kwargs(target))
-        total, swap = collector.getProcessMemory()
-        return {"totalPass": total, "swapPass": swap}
+        return sample_memory(
+            target["package"], target["device_id"], target["platform"],
+            target["process"], memory_cls=Memory,
+        )
 
     def _sample_memory_detail(self, options, target):
-        collector = Memory.getObject(**self._collector_kwargs(target))
-        detail = collector.getAndroidMemoryDetail()
-        return {
-            "available": detail is not None,
-            "memory_detail": detail or {key: None for key in _MEMORY_DETAIL_KEYS},
-        }
+        return sample_memory_detail(
+            target["package"], target["device_id"], target["platform"],
+            target["process"], memory_cls=Memory,
+        )
 
     def _sample_fps(self, options, target):
-        collector = FPS.getObject(
-            pkgName=target["package"],
-            deviceId=target["device_id"],
-            surfaceview=options.surfaceview,
-            platform=target["platform"],
+        return sample_fps(
+            target["package"], target["device_id"], target["platform"],
+            surfaceview=options.surfaceview, fps_cls=FPS,
         )
-        sample = collector.getFPS()
-        if isinstance(sample, MetricSample):
-            return {
-                "fps": sample.value,
-                "jank": None,
-                "status": sample.status.value,
-                "error": sample.error,
-            }
-        fps, jank = sample
-        return {"fps": fps, "jank": jank}
 
     def _sample_gpu(self, options, target):
-        collector = GPU.getObject(
-            pkgName=target["package"],
-            deviceId=target["device_id"],
-            platform=target["platform"],
+        return sample_gpu(
+            target["package"], target["device_id"], target["platform"],
+            gpu_cls=GPU,
         )
-        sample = collector.getGPU()
-        if isinstance(sample, MetricSample):
-            return {
-                "gpu": sample.value,
-                "status": sample.status.value,
-                "error": sample.error,
-            }
-        return {"gpu": sample}
 
     def _sample_gpu_stats(self, options, target):
-        stats = create_gpu_stats(
-            deviceId=target["device_id"],
-            pkgName=target["package"],
-            pid=target.get("pid"),
-            platform=target["platform"],
+        return sample_gpu_stats(
+            target["package"], target["device_id"], target["platform"],
+            pid=target.get("pid"), gpu_stats_factory=create_gpu_stats,
+            store=self.store,
         )
-        data = stats.sample() or {}
-        if data:
-            try:
-                apm_time = datetime.datetime.now().strftime("%H:%M:%S.%f")
-                self.store.add_json_log(
-                    os.path.join(self.store.report_dir, "gpu_stats.log"),
-                    apm_time,
-                    data,
-                )
-            except Exception as exc:
-                logger.debug("gpu_stats logging failed: %s", exc)
-        live = {}
-        for key, sample in data.items():
-            value = plottable_value(sample)
-            if value is not None:
-                live[key] = value
-        return {"data": live}
 
     def _sample_network(self, options, target):
-        collector = Network.getObject(**self._collector_kwargs(target))
-        data = collector.getNetWorkData(wifi=options.wifi, noLog=False)
-        return {
-            "upflow": data[0],
-            "downflow": data[1],
-            "source": getattr(collector, "last_source", None),
-            "scope": getattr(collector, "last_scope", None),
-            "sample_time": getattr(collector, "last_sample_time", None),
-            "fallback_reason": getattr(collector, "fallback_reason", None),
-        }
+        return sample_network(
+            target["package"], target["device_id"], target["platform"],
+            target["process"], wifi=options.wifi, network_cls=Network,
+            no_log=False,
+        )
 
     def _sample_battery(self, options, target):
-        collector = Battery.getObject(
-            deviceId=target["device_id"], platform=target["platform"]
+        return sample_battery(
+            target["device_id"], target["platform"], battery_cls=Battery,
         )
-        final = collector.getBattery()
-        if target["platform"] == Platform.Android:
-            return {"level": final[0], "temperature": final[1]}
-        return {
-            "temperature": final[0],
-            "current": final[1],
-            "voltage": final[2],
-            "power": final[3],
-        }
 
     def _sample_disk(self, options, target):
-        collector = Disk.getObject(
-            deviceId=target["device_id"], platform=target["platform"]
+        return sample_disk(
+            target["device_id"], target["platform"], disk_cls=Disk,
         )
-        value = collector.getDisk()
-        return {
-            "available": True,
-            "used": value.get("used"),
-            "free": value.get("free"),
-        }
 
     def _sample_file_io(self, options, target):
-        collector = FileIO.getObject(**self._collector_kwargs(target))
-        data = collector.getFileIOData(noLog=False)
-        return {
-            "read": data[0],
-            "write": data[1],
-            "sample_time": getattr(collector, "last_sample_time", None),
-            "source": getattr(collector, "last_source", None),
-            "scope": getattr(collector, "last_scope", None),
-            "fallback_reason": getattr(collector, "fallback_reason", None),
-        }
+        return sample_file_io(
+            target["package"], target["device_id"], target["platform"],
+            target["process"], file_io_cls=FileIO, no_log=False,
+        )
 
     def _sample_thermal(self, options, target):
-        collector = ThermalSensor.getObject(
-            deviceId=target["device_id"], platform=target["platform"]
+        return sample_thermal(
+            target["device_id"], target["platform"], no_log=False,
+            thermal_cls=ThermalSensor,
         )
-        sensors = collector.getThermalTemp(noLog=False) or []
-        return {"available": bool(sensors), "sensors": sensors}
 
     def _sample_energy(self, options, target):
-        collector = Energy(
-            deviceId=target["device_id"], packageName=target["package"]
+        return sample_energy(
+            target["device_id"], target["package"], energy_cls=Energy,
         )
-        return {"value": collector.getEnergy()}
 
     # ------------------------------------------------------------ stop
 
     def stop_apm(self):
-        with self._lock:
-            thread = self._thread
-            stop_event = self._stop_event
-            options = self._options
-            session = self._session_info
-            target = self._target
-            active = session is not None and options is not None and target is not None
-            if not active:
-                return self._last_report or ReportInfo()
-            if stop_event is not None:
-                stop_event.set()
+        is_waiter = False
+        with self._condition:
+            while True:
+                if self._state == _STATE_IDLE:
+                    if is_waiter and self._stop_error is not None:
+                        raise self._stop_error
+                    return self._last_report or ReportInfo()
+                if self._state == _STATE_STOPPING:
+                    if self._stop_active:
+                        is_waiter = True
+                        self._condition.wait()
+                        continue
+                    if is_waiter:
+                        error = self._stop_error
+                        raise error or RuntimeError("APM stop did not complete")
+                    # A previous stop owner timed out while the sampler thread
+                    # was alive: take over and retry the join/finalization.
+                    self._stop_active = True
+                else:  # RUNNING
+                    self._state = _STATE_STOPPING
+                    self._stop_active = True
+                self._stop_error = None
+                thread = self._thread
+                stop_event = self._stop_event
+                options = self._options
+                session = self._session_info
+                target = self._target
+                if stop_event is not None:
+                    stop_event.set()
+                break
 
         # Join outside the service lock so callbacks triggered by the sampler
         # can safely call back into the service.
@@ -823,22 +882,22 @@ class PerfCattleService:
             and thread.is_alive()
             and thread is not threading.current_thread()
         ):
-            timeout = max(
-                _STOP_JOIN_MIN_SECONDS,
-                float(options.interval) * 3.0 + 2.0,
-            )
+            timeout = _stop_join_timeout(options)
             thread.join(timeout)
             if thread.is_alive():
-                logger.warning(
-                    "APM sampler thread did not exit within %.1fs", timeout
+                error = RuntimeError(
+                    "APM sampler thread did not exit within {:.1f}s".format(
+                        timeout
+                    )
                 )
-
-        with self._lock:
-            self._thread = None
-            self._stop_event = None
-            self._options = None
-            self._session_info = None
-            self._target = None
+                with self._condition:
+                    # Keep STOPPING and the session fields so a retry can
+                    # join the still-running thread before finalizing.
+                    self._stop_active = False
+                    self._stop_error = error
+                    self._condition.notify_all()
+                logger.warning("%s", error)
+                raise error
 
         try:
             info = self.finalize_report(
@@ -852,8 +911,16 @@ class PerfCattleService:
                 record=options.record,
                 thermal=options.thermal,
                 device_id=target["device_id"],
+                metrics=options.enabled_metrics(),
             )
         except Exception as exc:
+            with self._condition:
+                session.running = False
+                self._stop_error = exc
+                self._clear_session_locked()
+                self._state = _STATE_IDLE
+                self._stop_active = False
+                self._condition.notify_all()
             self._publish(
                 "error",
                 {
@@ -864,14 +931,17 @@ class PerfCattleService:
                     "timestamp": time.time(),
                 },
             )
-            with self._lock:
-                session.running = False
             raise
 
-        with self._lock:
+        with self._condition:
             session.running = False
             session.scene = info.scene
             self._last_report = info
+            self._clear_session_locked()
+            self._state = _STATE_IDLE
+            self._stop_active = False
+            self._stop_error = None
+            self._condition.notify_all()
         self._publish(
             "report_complete",
             {
@@ -899,44 +969,83 @@ class PerfCattleService:
         network_process_start="",
         device_id=None,
         recover_battery=True,
+        metrics=None,
     ):
-        """Archive the current collection exactly like ``/apm/create/report``."""
+        """Archive the current collection exactly like ``/apm/create/report``.
+
+        ``metrics`` restricts the Android end-of-capture steps to the enabled
+        metrics (``None`` keeps the full flow used by the legacy route). Each
+        step is isolated so one failing collector cannot abort finalization.
+        """
         platform = _validate_platform(platform)
+        enabled = _normalize_enabled_metrics(metrics)
         video = 0
         if platform == Platform.iOS:
             IOSPerformance.stop_requests()
         if platform == Platform.Android and model == "normal":
             resolved_id = device_id or self.devices.getIdbyDevice(device, platform)
-            if recover_battery:
-                battery = Battery.getObject(deviceId=resolved_id)
-                battery.recoverBattery()
+
+            def step(name, action):
+                try:
+                    action()
+                except Exception as exc:
+                    logger.warning("finalize step %s failed: %s", name, exc)
+
+            if recover_battery and _metric_enabled(enabled, "battery"):
+                def recover():
+                    battery = Battery.getObject(deviceId=resolved_id)
+                    battery.recoverBattery()
+
+                step("battery", recover)
+
             pid, process_name = android_process(platform, process)
-            network = Network.getObject(
-                pkgName=package,
-                deviceId=resolved_id,
-                platform=platform,
-                pid=pid,
-                processName=process_name,
-            )
-            data = network.setAndroidNet(wifi=wifi)
-            if data[0] is not None and data[1] is not None:
-                self.store.record_net("end", data[0], data[1])
-            disk = Disk.getObject(deviceId=resolved_id)
-            disk.setCurrentDisk()
-            file_io = FileIO.getObject(
-                pkgName=package,
-                deviceId=resolved_id,
-                platform=platform,
-                pid=pid,
-                processName=process_name,
-            )
-            file_io.stop()
-            if thermal:
-                thermal_collector = ThermalSensor.getObject(deviceId=resolved_id)
-                thermal_collector.setCurrentThermalTemp()
+            if _metric_enabled(enabled, "network"):
+                def end_network():
+                    network = Network.getObject(
+                        pkgName=package,
+                        deviceId=resolved_id,
+                        platform=platform,
+                        pid=pid,
+                        processName=process_name,
+                    )
+                    data = network.setAndroidNet(wifi=wifi)
+                    if data[0] is not None and data[1] is not None:
+                        self.store.record_net("end", data[0], data[1])
+
+                step("network", end_network)
+            if _metric_enabled(enabled, "disk"):
+                step(
+                    "disk",
+                    lambda: Disk.getObject(
+                        deviceId=resolved_id
+                    ).setCurrentDisk(),
+                )
+            if _metric_enabled(enabled, "file_io"):
+                def stop_file_io():
+                    file_io = FileIO.getObject(
+                        pkgName=package,
+                        deviceId=resolved_id,
+                        platform=platform,
+                        pid=pid,
+                        processName=process_name,
+                    )
+                    file_io.stop()
+
+                step("file_io", stop_file_io)
+            if thermal and _metric_enabled(enabled, "thermal"):
+                step(
+                    "thermal",
+                    lambda: ThermalSensor.getObject(
+                        deviceId=resolved_id
+                    ).setCurrentThermalTemp(),
+                )
             if record:
-                video = 1 if Scrcpy.stop_record() else 0
-            clear_collector_sessions()
+                def stop_record():
+                    nonlocal video
+                    video = 1 if Scrcpy.stop_record() else 0
+
+                step("record", stop_record)
+            step("clear_sessions", clear_collector_sessions)
         try:
             self.unity.stop()
             self.unity.finalize()
@@ -1027,7 +1136,7 @@ class PerfCattleService:
         entries = []
         for name in names:
             path = os.path.join(report_dir, name)
-            if not os.path.isdir(path) or os.path.islink(path):
+            if not os.path.isdir(path) or os.path.islink(path) or _is_junction(path):
                 continue
             result_path = os.path.join(path, "result.json")
             if not os.path.isfile(result_path):

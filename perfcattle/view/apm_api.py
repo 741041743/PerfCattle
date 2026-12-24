@@ -1,20 +1,31 @@
 import datetime
 import json
-import os
 import requests
 from flask import Blueprint, request, g
 from logzero import logger
 from perfcattle import __version__
 from perfcattle.application import PerfCattleService
-from perfcattle.application.service import (
-    android_process as _android_process,
-    clear_collector_sessions as _clear_collector_sessions,
-    parse_process as _parse_process,
+from perfcattle.application.samplers import (
+    empty_memory_detail,
+    parse_process,
+    read_gpu_stats,
+    read_memory_detail,
+    sample_battery,
+    sample_cpu,
+    sample_cpu_core,
+    sample_disk,
+    sample_energy,
+    sample_file_io,
+    sample_fps,
+    sample_gpu,
+    sample_gpu_stats,
+    sample_memory,
+    sample_memory_detail,
+    sample_network,
+    sample_thermal,
     target_collector_kwargs as _target_collector_kwargs,
 )
 from perfcattle.core.platform import Platform
-from perfcattle.core.metrics import plottable_value
-from perfcattle.core.selection_cache import ApmSelectionCache
 from perfcattle.core.settings_cache import ApmSettingsCache
 from perfcattle.device.manager import Devices
 from perfcattle.report.manager import ReportStore
@@ -25,7 +36,7 @@ from perfcattle.collector.network import Network
 from perfcattle.collector.fps import FPS
 from perfcattle.collector.battery import Battery
 from perfcattle.collector.gpu import GPU
-from perfcattle.collector.gpu_stats import create_gpu_stats, clear_gpu_stats
+from perfcattle.collector.gpu_stats import create_gpu_stats
 from perfcattle.collector.energy import Energy
 from perfcattle.collector.disk import Disk
 from perfcattle.collector.file_io import FileIO
@@ -36,10 +47,6 @@ from perfcattle.collector.pk import CPU_PK, MEM_PK, Flow_PK, FileIO_PK, FPS_PK
 from perfcattle.service.unity_capture import unity_capture
 
 apm_api = Blueprint("apm_api", __name__)
-_MEMORY_DETAIL_KEYS = (
-    "java_heap", "native_heap", "code_pss", "stack_pss",
-    "graphics_pss", "private_pss", "system_pss",
-)
 
 d = Devices()
 f = ReportStore()
@@ -137,16 +144,16 @@ def apmSelection():
     """Persist APM target selection to local file."""
     try:
         if request.method == "GET":
-            return {"status": 1, "cache": ApmSelectionCache.load_all()}
+            return {"status": 1, "cache": _service().load_selection()}
 
         platform = request.form.get("platform") or request.args.get("platform")
         device = request.form.get("device") or request.args.get("device")
         package_name = _request_optional("packageName")
         process_name = _request_optional("processName")
         if not platform or not device:
-            return {"status": 1, "cache": ApmSelectionCache.load_all()}
+            return {"status": 1, "cache": _service().load_selection()}
         if package_name is not None and not str(package_name).strip():
-            return {"status": 1, "cache": ApmSelectionCache.load_all()}
+            return {"status": 1, "cache": _service().load_selection()}
         cache = _service().save_selection(
             platform=platform,
             device=device,
@@ -214,14 +221,13 @@ def getCpuRate():
         else:
             process = method._request(request, "process")
             deviceId = d.getIdbyDevice(device, platform)
-            cpu = CPU.getObject(
-                **_target_collector_kwargs(pkgname, deviceId, platform, process)
+            values = sample_cpu(
+                pkgname, deviceId, platform, process, cpu_cls=CPU
             )
-            appCpuRate, systemCpuRate = cpu.getCpuRate()
             result = {
                 "status": 1,
-                "appCpuRate": appCpuRate,
-                "systemCpuRate": systemCpuRate,
+                "appCpuRate": values["appCpuRate"],
+                "systemCpuRate": values["systemCpuRate"],
             }
     except Exception as e:
         logger.error("get cpu failed")
@@ -249,19 +255,21 @@ def getCoreCpuRate():
     try:
         cores = int(cores)
         deviceId = d.getIdbyDevice(device, platform)
-        corecpu = CPU.getObject(
-            **_target_collector_kwargs(pkgname, deviceId, platform, process)
+        values = sample_cpu_core(
+            pkgname, deviceId, platform, process, cores=cores, cpu_cls=CPU
         )
-        coreCpuRate = corecpu.getCoreCpuRate(cores)
-        result = {"status": 1, "coreCpuRate": coreCpuRate}
+        result = {"status": 1, "coreCpuRate": values["coreCpuRate"]}
     except Exception as e:
         logger.error("get core cpu failed")
         logger.exception(e)
-        coreCpuRate = list()
-        while cores > 0:
-            coreCpuRate.append(0)
-            cores = cores - 1
-        result = {"status": 1, "coreCpuRate": coreCpuRate}
+        try:
+            count = int(cores)
+        except (TypeError, ValueError):
+            count = 0
+        result = {
+            "status": 1,
+            "coreCpuRate": [0 for _ in range(max(count, 0))],
+        }
     return result
 
 
@@ -284,11 +292,14 @@ def getMemory():
         else:
             process = method._request(request, "process")
             deviceId = d.getIdbyDevice(device, platform)
-            mem = Memory.getObject(
-                **_target_collector_kwargs(pkgname, deviceId, platform, process)
+            values = sample_memory(
+                pkgname, deviceId, platform, process, memory_cls=Memory
             )
-            totalPass, swapPass = mem.getProcessMemory()
-            result = {"status": 1, "totalPass": totalPass, "swapPass": swapPass}
+            result = {
+                "status": 1,
+                "totalPass": values["totalPass"],
+                "swapPass": values["swapPass"],
+            }
     except Exception as e:
         logger.error("get memory data failed")
         logger.exception(e)
@@ -312,24 +323,15 @@ def getMemoryDetail():
     pkgname = method._request(request, "pkgname")
     device = method._request(request, "device")
     process = method._request(request, "process")
-    memory_detail = {}
     try:
         deviceId = d.getIdbyDevice(device, platform)
-        pid, processName = _parse_process(process)
-        memory = Memory.getObject(
-            pkgName=pkgname,
-            deviceId=deviceId,
-            platform=platform,
-            pid=pid,
-            processName=processName,
+        values = sample_memory_detail(
+            pkgname, deviceId, platform, process, memory_cls=Memory
         )
-        memory_detail = memory.getAndroidMemoryDetail()
         result = {
             "status": 1,
-            "available": memory_detail is not None,
-            "memory_detail": memory_detail or {
-                key: None for key in _MEMORY_DETAIL_KEYS
-            },
+            "available": values["available"],
+            "memory_detail": values["memory_detail"],
         }
     except Exception as e:
         logger.error("get memory detail data failed")
@@ -337,7 +339,7 @@ def getMemoryDetail():
         result = {
             "status": 1,
             "available": False,
-            "memory_detail": {key: None for key in _MEMORY_DETAIL_KEYS},
+            "memory_detail": empty_memory_detail(),
             "msg": str(e),
         }
     return result
@@ -389,18 +391,18 @@ def getNetWorkData():
         else:
             process = method._request(request, "process")
             deviceId = d.getIdbyDevice(device, platform)
-            network = Network.getObject(
-                **_target_collector_kwargs(pkgname, deviceId, platform, process)
+            values = sample_network(
+                pkgname, deviceId, platform, process, wifi=wifi,
+                network_cls=Network, no_log=False,
             )
-            data = network.getNetWorkData(wifi=wifi, noLog=False)
             result = {
                 "status": 1,
-                "upflow": data[0],
-                "downflow": data[1],
-                "source": getattr(network, "last_source", None),
-                "scope": getattr(network, "last_scope", None),
-                "sample_time": getattr(network, "last_sample_time", None),
-                "fallback_reason": getattr(network, "fallback_reason", None),
+                "upflow": values["upflow"],
+                "downflow": values["downflow"],
+                "source": values["source"],
+                "scope": values["scope"],
+                "sample_time": values["sample_time"],
+                "fallback_reason": values["fallback_reason"],
             }
     except Exception as e:
         logger.error("get network data failed")
@@ -478,18 +480,18 @@ def getFileIOData():
             }
         else:
             deviceId = d.getIdbyDevice(device, platform)
-            file_io = FileIO.getObject(
-                **_target_collector_kwargs(pkgname, deviceId, platform, process)
+            values = sample_file_io(
+                pkgname, deviceId, platform, process, file_io_cls=FileIO,
+                no_log=False,
             )
-            data = file_io.getFileIOData(noLog=False)
             result = {
                 "status": 1,
-                "read": data[0],
-                "write": data[1],
-                "sample_time": file_io.last_sample_time,
-                "source": getattr(file_io, "last_source", None),
-                "scope": getattr(file_io, "last_scope", None),
-                "fallback_reason": getattr(file_io, "fallback_reason", None),
+                "read": values["read"],
+                "write": values["write"],
+                "sample_time": values["sample_time"],
+                "source": values["source"],
+                "scope": values["scope"],
+                "fallback_reason": values["fallback_reason"],
             }
     except Exception as e:
         logger.error("get file io data failed")
@@ -535,14 +537,15 @@ def getFps():
             result = {"status": 1, "first": first, "second": second}
         else:
             deviceId = d.getIdbyDevice(device, platform)
-            fps_monitor = FPS.getObject(
-                pkgName=pkgname,
-                deviceId=deviceId,
-                surfaceview=surfaceview,
-                platform=platform,
+            values = sample_fps(
+                pkgname, deviceId, platform, surfaceview=surfaceview,
+                fps_cls=FPS,
             )
-            fps, jank = fps_monitor.getFPS()
-            result = {"status": 1, "fps": fps, "jank": jank}
+            result = {
+                "status": 1,
+                "fps": values["fps"],
+                "jank": values["jank"],
+            }
     except Exception as e:
         logger.error("get fps failed")
         logger.exception(e)
@@ -559,17 +562,20 @@ def getBattery():
     device = method._request(request, "device")
     try:
         deviceId = d.getIdbyDevice(device, platform)
-        battery_monitor = Battery.getObject(deviceId=deviceId, platform=platform)
-        final = battery_monitor.getBattery()
+        values = sample_battery(deviceId, platform, battery_cls=Battery)
         if platform == Platform.Android:
-            result = {"status": 1, "level": final[0], "temperature": final[1]}
+            result = {
+                "status": 1,
+                "level": values["level"],
+                "temperature": values["temperature"],
+            }
         else:
             result = {
                 "status": 1,
-                "temperature": final[0],
-                "current": final[1],
-                "voltage": final[2],
-                "power": final[3],
+                "temperature": values["temperature"],
+                "current": values["current"],
+                "voltage": values["voltage"],
+                "power": values["power"],
             }
     except Exception as e:
         logger.exception(e)
@@ -592,9 +598,12 @@ def getGpu():
     platform = method._request(request, "platform")
     try:
         deviceId = d.getIdbyDevice(device, platform)
-        gpu = GPU.getObject(pkgName=pkgname, deviceId=deviceId, platform=platform)
-        value = gpu.getGPU()
-        result = {"status": 1, "gpu": value}
+        values = sample_gpu(
+            pkgname, deviceId, platform, gpu_cls=GPU
+        )
+        result = {"status": 1, "gpu": values["gpu"]}
+        if values.get("error"):
+            result["msg"] = values["error"]
     except Exception as e:
         log_sample_error("gpu", device, e)
         if platform == Platform.iOS:
@@ -616,24 +625,14 @@ def getGpuStats():
         if platform != Platform.Android:
             result = {"status": 1, "data": {}, "msg": "not support ios"}
         else:
+            process = _request_optional("process")
+            pid = parse_process(process)[0]
             deviceId = d.getIdbyDevice(device, platform)
-            gpu = create_gpu_stats(
-                deviceId=deviceId, pkgName=pkgname, pid=None, platform=platform
+            values = sample_gpu_stats(
+                pkgname, deviceId, platform, pid=pid,
+                gpu_stats_factory=create_gpu_stats, store=f,
             )
-            data = gpu.sample()
-            if data:
-                apm_time = datetime.datetime.now().strftime("%H:%M:%S.%f")
-                f.add_json_log(
-                    os.path.join(f.report_dir, "gpu_stats.log"), apm_time, data
-                )
-            # The chart plots numbers: unwrap the structured samples (the log
-            # keeps them) and drop non-ok ones so a gap replaces a fake zero.
-            live = {}
-            for key, sample in data.items():
-                value = plottable_value(sample)
-                if value is not None:
-                    live[key] = value
-            result = {"status": 1, "data": live}
+            result = {"status": 1, "data": values["data"]}
     except Exception as e:
         logger.exception(e)
         result = {"status": 0, "msg": str(e), "data": {}}
@@ -648,9 +647,8 @@ def getEnergy():
     platform = method._request(request, "platform")
     try:
         deviceId = d.getIdbyDevice(device, platform)
-        enery = Energy(deviceId=deviceId, packageName=pkgname)
-        value = enery.getEnergy()
-        result = {"status": 1, "value": value}
+        values = sample_energy(deviceId, pkgname, energy_cls=Energy)
+        result = {"status": 1, "value": values["value"]}
     except (RuntimeError, TimeoutError) as exc:
         return _ios_sampling_error(exc)
     except Exception as e:
@@ -678,13 +676,12 @@ def getDisk():
     platform = method._request(request, "platform")
     try:
         deviceId = d.getIdbyDevice(device, platform)
-        disk = Disk.getObject(deviceId=deviceId, platform=platform)
-        value = disk.getDisk()
+        values = sample_disk(deviceId, platform, disk_cls=Disk)
         result = {
             "status": 1,
-            "available": True,
-            "used": value["used"],
-            "free": value["free"],
+            "available": values["available"],
+            "used": values["used"],
+            "free": values["free"],
         }
     except Exception as e:
         logger.exception(e)
@@ -733,12 +730,13 @@ def getThermal():
     no_log = _request_bool("noLog", True)
     try:
         deviceId = d.getIdbyDevice(device, platform)
-        thermal = ThermalSensor.getObject(deviceId=deviceId, platform=platform)
-        sensors = thermal.getThermalTemp(noLog=no_log) or []
+        values = sample_thermal(
+            deviceId, platform, no_log=no_log, thermal_cls=ThermalSensor
+        )
         result = {
             "status": 1,
-            "available": bool(sensors),
-            "sensors": sensors,
+            "available": values["available"],
+            "sensors": values["sensors"],
         }
     except Exception as e:
         logger.exception(e)
@@ -753,80 +751,99 @@ def apmCollect():
     deviceid = method._request(request, "deviceid")
     pkgname = method._request(request, "pkgname")
     target = method._request(request, "target")
+    process = _request_optional("process")
     try:
         match target:
             case Target.CPU:
-                cpu = CPU.getObject(
-                    pkgName=pkgname, deviceId=deviceid, platform=platform
+                values = sample_cpu(
+                    pkgname, deviceid, platform, process, cpu_cls=CPU,
+                    no_log=True,
                 )
-                appCpuRate, systemCpuRate = cpu.getCpuRate(noLog=True)
                 result = {
                     "status": 1,
-                    "appCpuRate": appCpuRate,
-                    "systemCpuRate": systemCpuRate,
+                    "appCpuRate": values["appCpuRate"],
+                    "systemCpuRate": values["systemCpuRate"],
                 }
             case Target.Memory:
-                mem = Memory.getObject(
-                    pkgName=pkgname, deviceId=deviceid, platform=platform
+                values = sample_memory(
+                    pkgname, deviceid, platform, process, memory_cls=Memory,
+                    no_log=True,
                 )
-                totalPass, swapPass = mem.getProcessMemory(noLog=True)
-                result = {"status": 1, "totalPass": totalPass, "swapPass": swapPass}
+                result = {
+                    "status": 1,
+                    "totalPass": values["totalPass"],
+                    "swapPass": values["swapPass"],
+                }
             case Target.MemoryDetail:
                 if platform == Platform.Android:
-                    mem = Memory.getObject(
-                        pkgName=pkgname, deviceId=deviceid, platform=platform
+                    data = read_memory_detail(
+                        pkgname, deviceid, platform, process,
+                        memory_cls=Memory, no_log=True,
                     )
-                    data = mem.getAndroidMemoryDetail(noLog=True)
                     result = {"status": 1, "data": data}
                 else:
                     result = {"status": 0, "msg": "not support ios"}
             case Target.Network:
-                network = Network.getObject(
-                    pkgName=pkgname, deviceId=deviceid, platform=platform
+                values = sample_network(
+                    pkgname, deviceid, platform, process, wifi=True,
+                    network_cls=Network, no_log=True,
                 )
-                data = network.getNetWorkData(wifi=True, noLog=True)
-                result = {"status": 1, "upflow": data[0], "downflow": data[1]}
-            case Target.FileIO:
-                file_io = FileIO.getObject(
-                    pkgName=pkgname, deviceId=deviceid, platform=platform
-                )
-                data = file_io.getFileIOData(noLog=True)
                 result = {
                     "status": 1,
-                    "read": data[0],
-                    "write": data[1],
-                    "sample_time": file_io.last_sample_time,
+                    "upflow": values["upflow"],
+                    "downflow": values["downflow"],
+                }
+            case Target.FileIO:
+                values = sample_file_io(
+                    pkgname, deviceid, platform, process, file_io_cls=FileIO,
+                    no_log=True,
+                )
+                result = {
+                    "status": 1,
+                    "read": values["read"],
+                    "write": values["write"],
+                    "sample_time": values["sample_time"],
                 }
             case Target.FPS:
-                fps_monitor = FPS.getObject(
-                    pkgName=pkgname, deviceId=deviceid, platform=platform
+                values = sample_fps(
+                    pkgname, deviceid, platform, surfaceview=True,
+                    fps_cls=FPS, no_log=True,
                 )
-                fps, jank = fps_monitor.getFPS(noLog=True)
-                result = {"status": 1, "fps": fps, "jank": jank}
+                result = {
+                    "status": 1,
+                    "fps": values["fps"],
+                    "jank": values["jank"],
+                }
             case Target.Battery:
-                battery_monitor = Battery.getObject(deviceId=deviceid, platform=platform)
-                final = battery_monitor.getBattery(noLog=True)
+                values = sample_battery(
+                    deviceid, platform, battery_cls=Battery, no_log=True
+                )
                 if platform == "Android":
-                    result = {"status": 1, "level": final[0], "temperature": final[1]}
+                    result = {
+                        "status": 1,
+                        "level": values["level"],
+                        "temperature": values["temperature"],
+                    }
                 else:
                     result = {
                         "status": 1,
-                        "temperature": final[0],
-                        "current": final[1],
-                        "voltage": final[2],
-                        "power": final[3],
+                        "temperature": values["temperature"],
+                        "current": values["current"],
+                        "voltage": values["voltage"],
+                        "power": values["power"],
                     }
             case Target.GPU:
-                gpu = GPU.getObject(
-                    pkgName=pkgname, deviceId=deviceid, platform=platform
+                values = sample_gpu(
+                    pkgname, deviceid, platform, gpu_cls=GPU
                 )
-                final = gpu.getGPU()
-                result = {"status": 1, "gpu": final}
+                result = {"status": 1, "gpu": values["gpu"]}
             case Target.GPU_STATS:
-                stats = create_gpu_stats(
-                    deviceId=deviceid, pkgName=pkgname, pid=None, platform=platform
+                pid = parse_process(process)[0]
+                data = read_gpu_stats(
+                    pkgname, deviceid, platform, pid=pid,
+                    gpu_stats_factory=create_gpu_stats,
                 )
-                result = {"status": 1, "data": stats.sample()}
+                result = {"status": 1, "data": data}
             case _:
                 result = {"status": 0, "msg": "no this target"}
     except Exception as e:

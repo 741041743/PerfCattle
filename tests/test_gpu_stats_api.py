@@ -66,6 +66,38 @@ def test_gpu_stats_endpoint_returns_plottable_numbers():
     assert "gpu_temp" not in payload["data"]
 
 
+def test_gpu_stats_endpoint_passes_process_pid_to_collector():
+    captured = {}
+
+    def fake_create_gpu_stats(**kwargs):
+        captured.update(kwargs)
+        return FakeGpuStats(structured_samples())
+
+    with patch(
+        "perfcattle.view.apm_api.d.getIdbyDevice", return_value="abc123"
+    ), patch(
+        "perfcattle.view.apm_api.create_gpu_stats",
+        side_effect=fake_create_gpu_stats,
+    ), patch(
+        "perfcattle.view.apm_api.f.add_json_log"
+    ):
+        response = make_client().get(
+            "/apm/gpu/stats",
+            query_string={
+                "platform": "Android",
+                "device": "demo",
+                "pkgname": "com.example.app",
+                "process": "123:com.example.app",
+            },
+        )
+
+    assert response.json["status"] == 1
+    assert captured["pid"] == "123"
+    assert captured["deviceId"] == "abc123"
+    assert captured["pkgName"] == "com.example.app"
+    assert captured["platform"] == "Android"
+
+
 def test_gpu_stats_endpoint_keeps_structured_samples_in_the_log():
     with patch(
         "perfcattle.view.apm_api.d.getIdbyDevice", return_value="abc123"
