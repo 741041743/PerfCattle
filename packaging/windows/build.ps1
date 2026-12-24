@@ -55,6 +55,27 @@ function Resolve-CommandPath {
     Fail "$Label not found. Tried: $($Candidates -join ', ')"
 }
 
+function Invoke-NativeCapture {
+    # Capture stdout/stderr without turning stderr into a terminating
+    # NativeCommandError under Windows PowerShell 5.1, so callers can inspect
+    # the exit code and print their intended Fail message.
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments
+    )
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $FilePath @Arguments 2>&1
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previous
+    }
+    $text = (($output | ForEach-Object { $_.ToString() }) -join "`n").Trim()
+    return [pscustomobject]@{ ExitCode = $exitCode; Text = $text }
+}
+
 function Find-CMake {
     $candidates = New-Object System.Collections.Generic.List[string]
     if ($env:PC_CMAKE) { [void]$candidates.Add($env:PC_CMAKE) }
@@ -66,8 +87,8 @@ function Find-CMake {
     foreach ($candidate in $candidates) {
         if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
         if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
-        $null = & $candidate --version 2>&1
-        if ($LASTEXITCODE -eq 0) { return (Resolve-Path -LiteralPath $candidate).Path }
+        $probe = Invoke-NativeCapture -FilePath $candidate -Arguments @('--version')
+        if ($probe.ExitCode -eq 0) { return (Resolve-Path -LiteralPath $candidate).Path }
     }
     Fail 'CMake not found (install CMake >= 3.25 or set PC_CMAKE)'
 }
@@ -81,8 +102,8 @@ function Find-Ninja {
     foreach ($candidate in $candidates) {
         if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
         if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
-        $null = & $candidate --version 2>&1
-        if ($LASTEXITCODE -eq 0) { return (Resolve-Path -LiteralPath $candidate).Path }
+        $probe = Invoke-NativeCapture -FilePath $candidate -Arguments @('--version')
+        if ($probe.ExitCode -eq 0) { return (Resolve-Path -LiteralPath $candidate).Path }
     }
     return $null
 }
@@ -95,8 +116,8 @@ function Find-Python {
     foreach ($candidate in $candidates) {
         if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
         if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
-        $null = & $candidate --version 2>&1
-        if ($LASTEXITCODE -eq 0) { return (Resolve-Path -LiteralPath $candidate).Path }
+        $probe = Invoke-NativeCapture -FilePath $candidate -Arguments @('--version')
+        if ($probe.ExitCode -eq 0) { return (Resolve-Path -LiteralPath $candidate).Path }
     }
     Fail 'Python not found (install Python 3.13 or set PC_PYTHON)'
 }
@@ -111,9 +132,17 @@ try {
         $toolchainCheck = Join-Path $RepoRoot 'scripts\check_native_toolchain.ps1'
         if (Test-Path -LiteralPath $toolchainCheck -PathType Leaf) {
             Write-Host "`n-- Checking native toolchain"
-            & powershell -NoProfile -ExecutionPolicy Bypass -File $toolchainCheck
-            if ($LASTEXITCODE -ne 0) {
-                Fail "native toolchain check failed (exit $LASTEXITCODE)"
+            $previous = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & powershell -NoProfile -ExecutionPolicy Bypass -File $toolchainCheck
+                $toolchainExit = $LASTEXITCODE
+            }
+            finally {
+                $ErrorActionPreference = $previous
+            }
+            if ($toolchainExit -ne 0) {
+                Fail "native toolchain check failed (exit $toolchainExit)"
             }
         }
 
@@ -139,12 +168,28 @@ try {
                 $configureArgs += "-DCMAKE_MAKE_PROGRAM=$ninja"
             }
         }
-        & $cmake @configureArgs
-        if ($LASTEXITCODE -ne 0) { Fail "CMake configure failed (exit $LASTEXITCODE)" }
+        $previous = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $cmake @configureArgs
+            $configureExit = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $previous
+        }
+        if ($configureExit -ne 0) { Fail "CMake configure failed (exit $configureExit)" }
 
         Write-Host "`n-- Building native GPU engine"
-        & $cmake --build $NativeBuildDir --config $Configuration
-        if ($LASTEXITCODE -ne 0) { Fail "CMake build failed (exit $LASTEXITCODE)" }
+        $previous = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $cmake --build $NativeBuildDir --config $Configuration
+            $buildExit = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $previous
+        }
+        if ($buildExit -ne 0) { Fail "CMake build failed (exit $buildExit)" }
     }
     else {
         Write-Host "`n-- Skipping native build (-SkipNativeBuild)"
@@ -159,10 +204,11 @@ try {
 
     # ---------------------------------------------------------- Python / PyInstaller
     $python = Find-Python
-    $pyInstallerVersion = & $python -m PyInstaller --version 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    $pyInstallerProbe = Invoke-NativeCapture -FilePath $python -Arguments @('-m', 'PyInstaller', '--version')
+    if ($pyInstallerProbe.ExitCode -ne 0) {
         Fail "PyInstaller is not installed for $python (pip install 'pyinstaller>=6')"
     }
+    $pyInstallerVersion = $pyInstallerProbe.Text
     Write-Host "`n-- Python: $python"
     Write-Host "-- PyInstaller: $pyInstallerVersion"
 
@@ -173,8 +219,16 @@ try {
     }
 
     Write-Host "`n-- Running PyInstaller"
-    & $python -m PyInstaller $specPath --noconfirm --clean --distpath $DistDir --workpath $WorkDir
-    if ($LASTEXITCODE -ne 0) { Fail "PyInstaller failed (exit $LASTEXITCODE)" }
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $python -m PyInstaller $specPath --noconfirm --clean --distpath $DistDir --workpath $WorkDir
+        $pyInstallerExit = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($pyInstallerExit -ne 0) { Fail "PyInstaller failed (exit $pyInstallerExit)" }
 
     # ---------------------------------------------------------- layout verification
     $appDir = Join-Path $DistDir 'PerfCattle'
@@ -244,9 +298,9 @@ try {
     }
 
     # ------------------------------------------------------------- portable zip
-    $versionText = & $python -c "from perfcattle import __version__; print(__version__)" 2>&1
-    if ($LASTEXITCODE -ne 0) { Fail "could not read perfcattle version: $versionText" }
-    $version = ([string]$versionText).Trim()
+    $versionProbe = Invoke-NativeCapture -FilePath $python -Arguments @('-c', 'from perfcattle import __version__; print(__version__)')
+    if ($versionProbe.ExitCode -ne 0) { Fail "could not read perfcattle version: $($versionProbe.Text)" }
+    $version = ([string]$versionProbe.Text).Trim()
     if ([string]::IsNullOrWhiteSpace($version)) { Fail 'perfcattle version is empty' }
 
     $zipPath = Join-Path $DistDir ("PerfCattle-{0}-windows-x64.zip" -f $version)

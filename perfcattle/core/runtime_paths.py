@@ -56,16 +56,73 @@ def _home_dir() -> Path:
 
 
 def _looks_writable(path: Path) -> bool:
-    """Best-effort writability check that does not create directories."""
+    """Check writability with a real probe file (does not create ``path``).
+
+    ``os.access(path, os.W_OK)`` is unreliable on Windows: it ignores ACLs and
+    returns ``True`` for directories that reject writes, which would make the
+    frozen fallback miss unwritable ``%LOCALAPPDATA%`` locations. When ``path``
+    does not exist yet the probe runs in its nearest existing parent, so
+    ``data_dir()`` stays side-effect free until ``prepare_runtime()`` creates
+    the chosen directories.
+    """
     try:
         if path.exists():
-            return path.is_dir() and os.access(str(path), os.W_OK)
-        parent = path.parent
-        while not parent.exists() and parent != parent.parent:
-            parent = parent.parent
-        return parent.is_dir() and os.access(str(parent), os.W_OK)
+            if not path.is_dir():
+                return False
+            target = path
+        else:
+            target = path
+            while not target.exists() and target != target.parent:
+                target = target.parent
+            if not target.is_dir():
+                return False
+        if not os.access(str(target), os.W_OK):
+            return False
+        probe = target / ".perfcattle-write-test-{}-{}".format(
+            os.getpid(), uuid.uuid4().hex
+        )
+        try:
+            with open(probe, "w", encoding="utf-8") as handle:
+                handle.write("ok")
+        except OSError:
+            return False
+        try:
+            probe.unlink()
+        except OSError:
+            try:
+                if probe.exists():
+                    probe.unlink()
+            except OSError:
+                pass
+        return True
     except OSError:
         return False
+
+
+def _fallback_data_dir() -> Path:
+    """Writable per-user fallback used when ``%LOCALAPPDATA%`` is unusable."""
+    return _home_dir() / _APP_DIR_NAME
+
+
+def _probe_selectable_dir(path: Path) -> bool:
+    """Verify ``path`` can be created and written, leaving it as found."""
+    existed = path.exists()
+    try:
+        ensure_writable(path)
+    except (RuntimePathError, OSError):
+        if not existed:
+            try:
+                path.rmdir()
+            except OSError:
+                pass
+        return False
+    if not existed:
+        try:
+            path.rmdir()
+        except OSError:
+            # A concurrent writer or unusual directory contents: leave it.
+            pass
+    return True
 
 
 def data_dir() -> Path:
@@ -82,9 +139,9 @@ def data_dir() -> Path:
         local_appdata = os.environ.get(_LOCALAPPDATA)
         if local_appdata and local_appdata.strip():
             primary = Path(local_appdata.strip()) / _APP_DIR_NAME
-            if _looks_writable(primary):
+            if _looks_writable(primary) and _probe_selectable_dir(primary):
                 return primary
-        return _home_dir() / _APP_DIR_NAME
+        return _fallback_data_dir()
     return Path(os.getcwd())
 
 
@@ -182,9 +239,29 @@ def prepare_runtime() -> dict:
     report = report_dir()
     config = config_dir()
     if active:
-        ensure_writable(data)
-        ensure_writable(report)
-        ensure_writable(config)
+        try:
+            ensure_writable(data)
+            ensure_writable(report)
+            ensure_writable(config)
+        except (RuntimePathError, OSError):
+            # The probe can succeed and creation still fail (ACL changes,
+            # concurrent cleanup, legacy read-only PerfCattle folder). Fall
+            # back only when the paths were derived, never for explicit
+            # PERFCATTLE_* overrides.
+            if (
+                is_frozen()
+                and _env_path(ENV_HOME) is None
+                and _env_path(ENV_REPORT_DIR) is None
+                and _env_path(ENV_CONFIG_DIR) is None
+            ):
+                data = _fallback_data_dir()
+                report = data / "report"
+                config = data / "config"
+                ensure_writable(data)
+                ensure_writable(report)
+                ensure_writable(config)
+            else:
+                raise
         os.environ[ENV_HOME] = str(data)
         os.environ[ENV_REPORT_DIR] = str(report)
         os.environ[ENV_CONFIG_DIR] = str(config)

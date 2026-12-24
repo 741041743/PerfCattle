@@ -32,9 +32,34 @@ NATIVE_BINARIES = (
 )
 
 
+REQUIRE_GPU_PROBE = os.environ.get("PERFCATTLE_REQUIRE_GPU_PROBE", "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+
+
+def _assert_self_test_gpu_probe(payload):
+    """A legitimate unavailable probe still succeeds; opt in to require True."""
+    probe = payload["gpu_probe"]
+    assert isinstance(probe, dict)
+    available = probe.get("available")
+    assert isinstance(available, bool)
+    if REQUIRE_GPU_PROBE:
+        assert available is True, probe
+
+
 @pytest.fixture
 def isolated_perfcattle_env(monkeypatch):
-    """Remove PERFCATTLE_* env vars and restore os.environ after the test."""
+    """Remove PERFCATTLE_* env vars and restore env + cache class state."""
+    from perfcattle.core.selection_cache import ApmSelectionCache
+    from perfcattle.core.settings_cache import ApmSettingsCache
+
+    cache_classes = (ApmSelectionCache, ApmSettingsCache)
+    saved_caches = [
+        (cls, cls.CONFIG_DIR, cls.CACHE_PATH) for cls in cache_classes
+    ]
     saved = {
         key: value
         for key, value in os.environ.items()
@@ -43,12 +68,17 @@ def isolated_perfcattle_env(monkeypatch):
     for key in list(os.environ):
         if key.startswith("PERFCATTLE_"):
             monkeypatch.delenv(key, raising=False)
-    yield monkeypatch
-    for key in list(os.environ):
-        if key.startswith("PERFCATTLE_") and key not in saved:
-            os.environ.pop(key, None)
-    for key, value in saved.items():
-        os.environ[key] = value
+    try:
+        yield monkeypatch
+    finally:
+        for key in list(os.environ):
+            if key.startswith("PERFCATTLE_") and key not in saved:
+                os.environ.pop(key, None)
+        for key, value in saved.items():
+            os.environ[key] = value
+        for cls, config_dir, cache_path in saved_caches:
+            cls.CONFIG_DIR = config_dir
+            cls.CACHE_PATH = cache_path
 
 
 def _not_frozen(monkeypatch):
@@ -135,6 +165,79 @@ def test_frozen_runtime_paths_fall_back_to_home_when_localappdata_unusable(
 
     monkeypatch.delenv("LOCALAPPDATA", raising=False)
     assert runtime_paths.data_dir() == fake_home / "PerfCattle"
+
+
+def test_frozen_runtime_paths_fall_back_when_localappdata_write_probe_fails(
+    monkeypatch, tmp_path, isolated_perfcattle_env
+):
+    _not_frozen(monkeypatch)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "app" / "_internal"), raising=False)
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(runtime_paths, "_home_dir", lambda: fake_home)
+    local = tmp_path / "localappdata"
+    local.mkdir()
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    # On Windows os.access reports writable even when ACLs reject writes.
+    monkeypatch.setattr(runtime_paths.os, "access", lambda *args, **kwargs: True)
+    real_open = open
+    local_prefix = str(local) + os.sep
+
+    def deny_local_writes(file, *args, **kwargs):
+        path_text = os.fspath(file)
+        if isinstance(path_text, str) and path_text.startswith(local_prefix):
+            raise PermissionError(13, "Access is denied", path_text)
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", deny_local_writes)
+
+    primary = local / "PerfCattle"
+    assert runtime_paths.data_dir() == fake_home / "PerfCattle"
+    assert not primary.exists()
+
+    prepared = runtime_paths.prepare_runtime()
+    assert prepared["active"] is True
+    assert prepared["data_dir"] == str(fake_home / "PerfCattle")
+    assert prepared["report_dir"] == str(fake_home / "PerfCattle" / "report")
+    assert prepared["config_dir"] == str(fake_home / "PerfCattle" / "config")
+    assert (fake_home / "PerfCattle" / "report").is_dir()
+    assert (fake_home / "PerfCattle" / "config").is_dir()
+    assert os.environ["PERFCATTLE_HOME"] == str(fake_home / "PerfCattle")
+    assert not primary.exists()
+
+
+def test_frozen_prepare_runtime_falls_back_when_primary_creation_fails(
+    monkeypatch, tmp_path, isolated_perfcattle_env
+):
+    _not_frozen(monkeypatch)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "app" / "_internal"), raising=False)
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(runtime_paths, "_home_dir", lambda: fake_home)
+    local = tmp_path / "localappdata"
+    local.mkdir()
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+
+    primary = local / "PerfCattle"
+    real_ensure = runtime_paths.ensure_writable
+
+    def fail_primary(path):
+        target = Path(path)
+        if target == primary or primary in target.parents:
+            raise RuntimePathError("simulated ACL denial: '{}'".format(target))
+        return real_ensure(path)
+
+    monkeypatch.setattr(runtime_paths, "ensure_writable", fail_primary)
+    # Bypass the selection-time probe to exercise the prepare_runtime() catch.
+    monkeypatch.setattr(runtime_paths, "_probe_selectable_dir", lambda path: True)
+
+    prepared = runtime_paths.prepare_runtime()
+    assert prepared["data_dir"] == str(fake_home / "PerfCattle")
+    assert prepared["report_dir"] == str(fake_home / "PerfCattle" / "report")
+    assert prepared["config_dir"] == str(fake_home / "PerfCattle" / "config")
+    assert (fake_home / "PerfCattle" / "report").is_dir()
+    assert os.environ["PERFCATTLE_HOME"] == str(fake_home / "PerfCattle")
+    assert not primary.exists()
 
 
 def test_env_overrides_win_in_frozen_and_dev_modes(
@@ -490,11 +593,47 @@ def test_source_self_test_runs_headless_and_creates_runtime_dirs(tmp_path):
     assert Path(payload["config_dir"]) == home / "config"
     assert (home / "report").is_dir()
     assert (home / "config").is_dir()
-    assert isinstance(payload["gpu_probe"], dict)
-    assert isinstance(payload["gpu_probe"]["available"], bool)
-    assert payload["gpu_probe"]["available"] is True
+    _assert_self_test_gpu_probe(payload)
     # No legacy report directory is created in the working directory.
     assert not (cwd / "report").exists()
+
+
+@pytest.mark.skipif(
+    not (NATIVE_BUILD / "gpu_capture.exe").is_file(),
+    reason="native GPU engine is not built",
+)
+def test_source_self_test_without_home_reports_legacy_dirs_without_creating(
+    tmp_path,
+):
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    env = dict(os.environ)
+    for key in list(env):
+        if key.startswith("PERFCATTLE_"):
+            env.pop(key, None)
+    env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    env["HOME"] = str(home)
+    env["USERPROFILE"] = str(home)
+    result = subprocess.run(
+        [sys.executable, "-m", "perfcattle.desktop", "--self-test"],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout.strip().splitlines()[-1])
+    assert payload["ok"] is True
+    assert payload["frozen"] is False
+    assert Path(payload["data_dir"]) == cwd
+    assert Path(payload["report_dir"]) == cwd / "report"
+    assert Path(payload["config_dir"]) == home / ".perfcattle"
+    _assert_self_test_gpu_probe(payload)
+    assert not (cwd / "report").exists()
+    assert not (home / ".perfcattle").exists()
 
 
 def test_self_test_failure_paths_report_nonzero_with_json(tmp_path):
@@ -524,6 +663,32 @@ def test_self_test_failure_paths_report_nonzero_with_json(tmp_path):
     assert str(blocker) in payload["error"]
     stderr_payload = json.loads(result.stderr.strip().splitlines()[-1])
     assert stderr_payload["ok"] is False
+
+
+def test_self_test_flag_detected_for_sys_argv_and_programmatic_args(monkeypatch):
+    from perfcattle.desktop import app as desktop_app
+
+    calls = []
+
+    def fake_self_test(args):
+        calls.append(list(args))
+        return 0
+
+    monkeypatch.setattr(desktop_app, "_run_self_test", fake_self_test)
+
+    assert desktop_app.main(["--self-test"]) == 0
+    assert (
+        desktop_app.main(
+            ["PerfCattle.exe", "--self-test", "--self-test-output", "x.json"]
+        )
+        == 0
+    )
+    assert desktop_app.main(["--self-test-output", "x.json", "--self-test"]) == 0
+    assert calls == [
+        ["--self-test"],
+        ["PerfCattle.exe", "--self-test", "--self-test-output", "x.json"],
+        ["--self-test-output", "x.json", "--self-test"],
+    ]
 
 
 def test_self_test_output_file_is_written(tmp_path):
@@ -615,9 +780,7 @@ def test_built_executable_self_test_succeeds(tmp_path):
     assert Path(payload["report_dir"]) == home / "report"
     assert Path(payload["config_dir"]) == home / "config"
     assert (home / "report").is_dir()
-    assert isinstance(payload["gpu_probe"], dict)
-    assert isinstance(payload["gpu_probe"]["available"], bool)
-    assert payload["gpu_probe"]["available"] is True
+    _assert_self_test_gpu_probe(payload)
 
 
 @pytest.mark.skipif(not DIST_EXE.is_file(), reason="packaged build not present in dist/")

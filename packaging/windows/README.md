@@ -28,6 +28,11 @@ PerfCattle/
     PySide6/...                    # Qt libraries + plugins/platforms/qwindows.dll
 ```
 
+The `_internal/docs/` entry from the task layout is intentionally not bundled:
+the repository has no user-facing runtime documentation assets (the packaging
+documentation is this README in the source tree). Add a docs data entry to
+`perfcattle.spec` if such assets are introduced.
+
 The app resolves the native engine from `sys._MEIPASS/native/gpu_engine` (which
 is `_internal/native/gpu_engine`) and also checks `<exe>/_internal/native/gpu_engine`
 and `<exe>/native/gpu_engine`. `PERFCATTLE_GPU_BIN_DIR`, `PERFCATTLE_GPU_LIB` and
@@ -138,6 +143,11 @@ Example result:
   on stderr.
 * `--self-test` never creates a `QApplication`, so it runs headless/CI without
   a desktop session.
+* Running `--self-test` from source **without** `PERFCATTLE_HOME` reports the
+  legacy `cwd/report` and `~/.perfcattle` paths but does not create them (the
+  legacy service import is isolated in a temporary directory that is removed
+  afterwards). Set `PERFCATTLE_HOME` (as above) to have the smoke test create
+  and verify writable runtime directories.
 
 ## Signing (release prerequisite)
 

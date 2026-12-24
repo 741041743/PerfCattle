@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
+import tempfile
 import traceback
 
 PYSIDE_MISSING_MESSAGE = (
@@ -56,6 +58,25 @@ def _parse_self_test_args(args):
     return output_path
 
 
+def _redirect_inactive_self_test_dirs():
+    """Keep source-mode smoke imports from creating cwd/report or ~/.perfcattle."""
+    root = tempfile.mkdtemp(prefix="perfcattle-self-test-")
+    keys = ("PERFCATTLE_REPORT_DIR", "PERFCATTLE_CONFIG_DIR")
+    previous = {key: os.environ.get(key) for key in keys}
+    os.environ["PERFCATTLE_REPORT_DIR"] = os.path.join(root, "report")
+    os.environ["PERFCATTLE_CONFIG_DIR"] = os.path.join(root, "config")
+    return root, previous
+
+
+def _restore_self_test_dirs(root, previous):
+    for key, value in previous.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    shutil.rmtree(root, ignore_errors=True)
+
+
 def _write_output_file(path, line):
     if not path:
         return None
@@ -85,12 +106,23 @@ def _run_self_test(args):
 
     output_path = _parse_self_test_args(args)
     result = {"ok": False, "version": __version__}
+    redirect = None
 
     try:
-        runtime_paths.prepare_runtime()
-        data = runtime_paths.ensure_writable(runtime_paths.data_dir())
-        report = runtime_paths.ensure_writable(runtime_paths.report_dir())
-        config = runtime_paths.ensure_writable(runtime_paths.config_dir())
+        prepared = runtime_paths.prepare_runtime()
+        if prepared["active"]:
+            data = runtime_paths.ensure_writable(prepared["data_dir"])
+            report = runtime_paths.ensure_writable(prepared["report_dir"])
+            config = runtime_paths.ensure_writable(prepared["config_dir"])
+        else:
+            # Source-mode smoke without PERFCATTLE_HOME keeps the legacy
+            # defaults without creating cwd/report or ~/.perfcattle. The
+            # imported service still constructs a legacy ReportStore, so
+            # redirect its report/config paths to a temporary directory.
+            data = prepared["data_dir"]
+            report = prepared["report_dir"]
+            config = prepared["config_dir"]
+            redirect = _redirect_inactive_self_test_dirs()
         result.update(
             {
                 "frozen": runtime_paths.is_frozen(),
@@ -121,9 +153,14 @@ def _run_self_test(args):
                     service.gpu_shutdown()
                 except Exception:
                     pass
+            if redirect is not None:
+                _restore_self_test_dirs(*redirect)
+                redirect = None
         result["ok"] = bool(probe_completed)
         exit_code = 0 if probe_completed else 1
     except Exception as exc:
+        if redirect is not None:
+            _restore_self_test_dirs(*redirect)
         result["error"] = str(exc)
         line = json.dumps(result, ensure_ascii=False)
         _write_line("stderr", line)
@@ -141,7 +178,7 @@ def _run_self_test(args):
 def main(argv=None):
     """Run the desktop application and return a process exit code."""
     args = list(sys.argv if argv is None else argv)
-    if SELF_TEST_FLAG in args[1:] or args == [SELF_TEST_FLAG]:
+    if SELF_TEST_FLAG in args:
         return _run_self_test(args)
 
     try:
