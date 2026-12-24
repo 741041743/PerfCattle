@@ -1,0 +1,291 @@
+"""Responsive grid of live metric cards keyed by metric name."""
+from __future__ import annotations
+
+import math
+
+from PySide6.QtWidgets import QGridLayout, QSizePolicy, QWidget
+
+from .metric_card import MetricCard
+
+#: Display titles for the sampler metric names.
+METRIC_TITLES = {
+    "cpu": "CPU",
+    "cpu_core": "CPU 核心",
+    "memory": "内存",
+    "memory_detail": "内存明细",
+    "fps": "FPS",
+    "gpu": "GPU",
+    "gpu_stats": "GPU 状态",
+    "network": "网络",
+    "battery": "电量",
+    "disk": "磁盘",
+    "file_io": "文件 IO",
+    "thermal": "温度",
+    "energy": "能耗",
+}
+
+
+def _number(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        try:
+            number = float(str(value).strip())
+        except (TypeError, ValueError):
+            return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def _fmt(value, decimals=1):
+    number = _number(value)
+    if number is None:
+        return "--"
+    if abs(number - round(number)) < 1e-9:
+        return str(int(round(number)))
+    return ("{:.%df}" % decimals).format(number).rstrip("0").rstrip(".")
+
+
+def _thermal_celsius(raw):
+    number = _number(raw)
+    if number is None:
+        return None
+    celsius = number / 1000.0 if abs(number) > 1000 else number
+    if celsius < 5 or celsius > 150:
+        return None
+    return celsius
+
+
+def format_metric(name, values):
+    """Return ``(value_text, unit, subtitle)`` for one metric payload's values."""
+    values = values if isinstance(values, dict) else {}
+
+    if name == "cpu":
+        app = _fmt(values.get("appCpuRate"), 1)
+        system = _fmt(values.get("systemCpuRate"), 1)
+        subtitle = "系统 {}%".format(system) if system != "--" else ""
+        return app, "%", subtitle
+
+    if name == "cpu_core":
+        cores = values.get("coreCpuRate") or []
+        numbers = [number for number in (_number(item) for item in cores) if number is not None]
+        if not numbers:
+            return "--", "%", ""
+        average = sum(numbers) / len(numbers)
+        parts = " / ".join(_fmt(number, 1) for number in numbers[:8])
+        return _fmt(average, 1), "%", "核心: {} %".format(parts)
+
+    if name == "memory":
+        total = _fmt(values.get("totalPass"), 1)
+        swap = _fmt(values.get("swapPass"), 1)
+        subtitle = "Swap {} MB".format(swap) if swap != "--" else ""
+        return total, "MB", subtitle
+
+    if name == "memory_detail":
+        detail = values.get("memory_detail")
+        detail = detail if isinstance(detail, dict) else {}
+        if not values.get("available", bool(detail)):
+            return "--", "MB", "不可用"
+        main = detail.get("private_pss")
+        if main is None:
+            main = detail.get("java_heap")
+        java = _fmt(detail.get("java_heap"), 1)
+        native = _fmt(detail.get("native_heap"), 1)
+        subtitle = "Java {} MB · Native {} MB".format(java, native)
+        return _fmt(main, 1), "MB", subtitle
+
+    if name == "fps":
+        fps = _fmt(values.get("fps"), 1)
+        parts = []
+        jank = values.get("jank")
+        if jank is not None:
+            parts.append("Jank {}".format(_fmt(jank, 1)))
+        if values.get("error"):
+            parts.append(str(values.get("error")))
+        elif values.get("status") not in (None, "", "ok", "OK"):
+            parts.append(str(values.get("status")))
+        return fps, "fps", " · ".join(parts)
+
+    if name == "gpu":
+        gpu = _fmt(values.get("gpu"), 1)
+        parts = []
+        if values.get("error"):
+            parts.append(str(values.get("error")))
+        elif values.get("status") not in (None, "", "ok", "OK"):
+            parts.append(str(values.get("status")))
+        return gpu, "%", " · ".join(parts)
+
+    if name == "gpu_stats":
+        data = values.get("data")
+        data = data if isinstance(data, dict) else values
+        if "gpu_clock" in data:
+            main, unit = _fmt(data.get("gpu_clock"), 1), "MHz"
+        elif "gpu_mem_app" in data:
+            main, unit = _fmt(data.get("gpu_mem_app"), 1), "MB"
+        elif "gpu_mem_total" in data:
+            main, unit = _fmt(data.get("gpu_mem_total"), 1), "MB"
+        elif "gpu_load" in data:
+            main, unit = _fmt(data.get("gpu_load"), 1), "%"
+        else:
+            scalar = next(
+                (value for value in data.values() if _number(value) is not None),
+                None,
+            )
+            main, unit = _fmt(scalar, 1), ""
+        parts = []
+        if "gpu_mem_app" in data:
+            parts.append("显存 {} MB".format(_fmt(data.get("gpu_mem_app"), 1)))
+        if "gpu_load" in data:
+            parts.append("负载 {}%".format(_fmt(data.get("gpu_load"), 1)))
+        if "gpu_bw_read" in data:
+            parts.append("读 {} KB".format(_fmt(data.get("gpu_bw_read"), 1)))
+        return main, unit, " · ".join(parts)
+
+    if name == "network":
+        up = _fmt(values.get("upflow"), 1)
+        down = _fmt(values.get("downflow"), 1)
+        if up == "--" and down == "--":
+            return "--", "KB", ""
+        return "↑{} ↓{}".format(up, down), "KB", ""
+
+    if name == "battery":
+        if "level" in values:
+            level = _fmt(values.get("level"), 1)
+            temperature = _fmt(values.get("temperature"), 1)
+            subtitle = (
+                "温度 {} °C".format(temperature)
+                if temperature != "--"
+                else ""
+            )
+            return level, "%", subtitle
+        temperature = _fmt(values.get("temperature"), 1)
+        parts = []
+        if values.get("current") is not None:
+            parts.append("电流 {} mA".format(_fmt(values.get("current"), 1)))
+        if values.get("voltage") is not None:
+            parts.append("电压 {} V".format(_fmt(values.get("voltage"), 2)))
+        return temperature, "°C", " · ".join(parts)
+
+    if name == "disk":
+        used = _number(values.get("used"))
+        free = _number(values.get("free"))
+        used_text = _fmt(used / 1024.0, 1) if used is not None else "--"
+        subtitle = (
+            "可用 {} MB".format(_fmt(free / 1024.0, 1))
+            if free is not None
+            else ""
+        )
+        return used_text, "MB", subtitle
+
+    if name == "file_io":
+        read = _fmt(values.get("read"), 1)
+        write = _fmt(values.get("write"), 1)
+        if read == "--" and write == "--":
+            return "--", "KB", ""
+        return "读 {} · 写 {}".format(read, write), "KB", ""
+
+    if name == "thermal":
+        sensors = values.get("sensors") or []
+        readings = []
+        for sensor in sensors:
+            if not isinstance(sensor, dict):
+                continue
+            celsius = _thermal_celsius(sensor.get("temp"))
+            if celsius is None:
+                celsius = _thermal_celsius(sensor.get("celsius"))
+            if celsius is None:
+                continue
+            label = sensor.get("name") or sensor.get("type") or sensor.get("zone") or "sensor"
+            readings.append((str(label), celsius))
+        if not readings:
+            return "--", "°C", ""
+        hottest = max(celsius for _, celsius in readings)
+        subtitle = " · ".join(
+            "{} {:.1f}°C".format(label, celsius)
+            for label, celsius in readings[:4]
+        )
+        return _fmt(hottest, 1), "°C", subtitle
+
+    if name == "energy":
+        value = values.get("value")
+        if isinstance(value, dict):
+            numbers = [
+                number
+                for number in (_number(item) for item in value.values())
+                if number is not None
+            ]
+            total = sum(numbers) if numbers else None
+            subtitle = "{} 项".format(len(numbers)) if numbers else ""
+            return _fmt(total, 2), "", subtitle
+        if isinstance(value, (list, tuple)):
+            numbers = [
+                number
+                for number in (_number(item) for item in value)
+                if number is not None
+            ]
+            return _fmt(sum(numbers) if numbers else None, 2), "", ""
+        return _fmt(value, 2), "", ""
+
+    # Unknown/future metrics: show the first scalar value found.
+    if "value" in values:
+        return _fmt(values.get("value"), 2), "", ""
+    for key, value in values.items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return _fmt(value, 2), "", str(key)
+    return "--", "", ""
+
+
+class MetricGrid(QWidget):
+    """Grid of :class:`MetricCard` widgets keyed by metric name."""
+
+    COLUMNS = 3
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("metricGrid")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._layout = QGridLayout(self)
+        self._layout.setContentsMargins(8, 8, 8, 8)
+        self._layout.setHorizontalSpacing(8)
+        self._layout.setVerticalSpacing(8)
+        self.cards = {}
+        self._order = []
+
+    def card(self, name):
+        return self.cards.get(name)
+
+    def metric_card(self, name):
+        """Return the card for ``name`` (or ``None``)."""
+        return self.cards.get(name)
+
+    def metric_value(self, name):
+        """Return the formatted value text for ``name`` (or ``None``)."""
+        card = self.cards.get(name)
+        return card.value if card is not None else None
+
+    def update_metric(self, name, payload):
+        """Create or update the card for ``name`` from an event/values payload."""
+        if not name:
+            return None
+        if not isinstance(payload, dict):
+            payload = getattr(payload, "payload", None) or {}
+        if not isinstance(payload, dict):
+            payload = {}
+        values = payload.get("values")
+        if not isinstance(values, dict):
+            values = payload
+        card = self.cards.get(name)
+        if card is None:
+            card = MetricCard(METRIC_TITLES.get(name, str(name)), self)
+            index = len(self._order)
+            row = index // self.COLUMNS
+            column = index % self.COLUMNS
+            self._layout.addWidget(card, row, column)
+            self.cards[name] = card
+            self._order.append(name)
+        value, unit, subtitle = format_metric(name, values)
+        card.set_value(value, unit, subtitle=subtitle)
+        return card

@@ -26,6 +26,7 @@ setuptools.setup(
         "pyfiglet",
         "psutil",
         "opencv-python",
+        "PySide6-Essentials>=6.5",
     ],
     version=__version__,
     long_description=long_description,
