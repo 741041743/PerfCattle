@@ -1,0 +1,190 @@
+{
+  "adapter": {
+    "description": "Synthetic GPU",
+    "device_id": 9348,
+    "vendor_id": 4318
+  },
+  "api": "d3d11",
+  "complete": true,
+  "events": [
+    {
+      "details": {
+        "color": [
+          0.1,
+          0.2,
+          0.3,
+          1.0
+        ],
+        "rtv": 2
+      },
+      "index": 0,
+      "kind": "clear",
+      "name": "clear rtv",
+      "timestamp_ns": 1500
+    },
+    {
+      "details": {
+        "indices": 36,
+        "instances": 1,
+        "topology": "triangle_list",
+        "vertices": 0
+      },
+      "index": 1,
+      "kind": "draw",
+      "name": "draw indexed",
+      "timestamp_ns": 2000
+    },
+    {
+      "details": {
+        "groups_x": 1,
+        "groups_y": 1,
+        "groups_z": 1
+      },
+      "index": 2,
+      "kind": "dispatch",
+      "name": "dispatch",
+      "timestamp_ns": 2500
+    },
+    {
+      "details": {
+        "sync_interval": 1
+      },
+      "index": 3,
+      "kind": "present",
+      "name": "present",
+      "timestamp_ns": 3000
+    }
+  ],
+  "format": "perfcattle-gpu-capture",
+  "format_version": 1,
+  "frame": {
+    "begin_ns": 1000,
+    "end_ns": 13345,
+    "index": 7
+  },
+  "replay": {
+    "summary": {
+      "api": "d3d11",
+      "complete": true,
+      "dispatches": 1,
+      "draw_calls": 1,
+      "event_count": 4,
+      "events_by_kind": {
+        "clear": 1,
+        "dispatch": 1,
+        "draw": 1,
+        "present": 1
+      },
+      "frame_duration_ns": 12345,
+      "resource_count": 7,
+      "resources_by_kind": {
+        "buffer": 2,
+        "rtv": 1,
+        "shader": 2,
+        "swapchain": 1,
+        "texture2d": 1
+      },
+      "warning_count": 0
+    },
+    "supported": false,
+    "thumbnail": null,
+    "unsupported": [
+      "gpu_command_replay",
+      "render_target_thumbnail_readback"
+    ],
+    "warnings": [
+      "D3D11 GPU command replay is not supported for capture format v1; exporting captured events and resources only"
+    ]
+  },
+  "resources": [
+    {
+      "depth": 1,
+      "details": {},
+      "format": "DXGI_FORMAT_R8G8B8A8_UNORM",
+      "height": 1080,
+      "id": 1,
+      "kind": "texture2d",
+      "length": 0,
+      "name": "albedo",
+      "stride": 0,
+      "width": 1920
+    },
+    {
+      "depth": 0,
+      "details": {},
+      "format": "DXGI_FORMAT_R8G8B8A8_UNORM",
+      "height": 1080,
+      "id": 2,
+      "kind": "rtv",
+      "length": 0,
+      "name": "backbuffer_rtv",
+      "stride": 0,
+      "width": 1920
+    },
+    {
+      "depth": 0,
+      "details": {},
+      "format": "",
+      "height": 0,
+      "id": 3,
+      "kind": "buffer",
+      "length": 4096,
+      "name": "vertex_buffer",
+      "stride": 32,
+      "width": 0
+    },
+    {
+      "depth": 0,
+      "details": {},
+      "format": "",
+      "height": 0,
+      "id": 4,
+      "kind": "buffer",
+      "length": 1024,
+      "name": "index_buffer",
+      "stride": 4,
+      "width": 0
+    },
+    {
+      "depth": 0,
+      "details": {
+        "stage": "vs"
+      },
+      "format": "",
+      "height": 0,
+      "id": 5,
+      "kind": "shader",
+      "length": 0,
+      "name": "vs_triangle",
+      "stride": 0,
+      "width": 0
+    },
+    {
+      "depth": 0,
+      "details": {
+        "stage": "ps"
+      },
+      "format": "",
+      "height": 0,
+      "id": 6,
+      "kind": "shader",
+      "length": 0,
+      "name": "ps_triangle",
+      "stride": 0,
+      "width": 0
+    },
+    {
+      "depth": 0,
+      "details": {},
+      "format": "",
+      "height": 1080,
+      "id": 7,
+      "kind": "swapchain",
+      "length": 0,
+      "name": "backbuffer",
+      "stride": 0,
+      "width": 1920
+    }
+  ],
+  "warnings": []
+}

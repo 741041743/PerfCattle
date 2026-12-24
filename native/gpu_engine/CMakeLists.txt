@@ -49,11 +49,15 @@ add_library(perfcattle_gpu_capture STATIC
   capture/capture_schema.cpp
   capture/capture_writer.cpp
   replay/capture_reader.cpp
+  replay/d3d11_replay.cpp
 )
 target_include_directories(perfcattle_gpu_capture PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/capture
   ${CMAKE_CURRENT_SOURCE_DIR}/replay
   ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_link_libraries(perfcattle_gpu_capture PUBLIC
+  perfcattle_gpu_common
 )
 
 add_library(perfcattle_gpu_control STATIC
@@ -156,13 +160,21 @@ target_link_libraries(d3d11_triangle PRIVATE
   ${D3DCOMPILER_LIB}
 )
 
-# gpu_replay currently only prints the compile-time schema version and does not
-# call into the engine, so it does not link perfcattle_gpu (or load its DLL).
+# gpu_replay exports capture JSON through the static capture/replay libraries
+# and does not link perfcattle_gpu (or load its DLL).
 add_executable(gpu_replay
   cli/gpu_replay_main.cpp
 )
 target_include_directories(gpu_replay PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/common
+  ${CMAKE_CURRENT_SOURCE_DIR}/capture
+  ${CMAKE_CURRENT_SOURCE_DIR}/replay
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_link_libraries(gpu_replay PRIVATE
+  perfcattle_gpu_capture
+  perfcattle_gpu_common
 )
 
 if(BUILD_TESTING)
@@ -260,6 +272,17 @@ if(BUILD_TESTING)
   pc_add_cli_contract_test(gpu_capture_rejects_invalid_numbers gpu_capture
                            invalid_numbers)
   pc_add_cli_contract_test(gpu_replay_rejects_unknown_args gpu_replay invalid)
+
+  add_executable(test_replay
+    tests/test_replay.cpp
+  )
+  target_link_libraries(test_replay PRIVATE
+    perfcattle_gpu_capture
+    perfcattle_gpu_common
+    GTest::gtest_main
+  )
+  add_dependencies(test_replay gpu_replay)
+  add_test(NAME test_replay COMMAND test_replay)
 
   add_executable(test_d3d11_e2e
     tests/test_d3d11_e2e.cpp

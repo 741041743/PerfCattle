@@ -97,6 +97,74 @@ It is intended to be passed to CMake as `CMAKE_CXX_COMPILER`. Manual example:
 scripts\zig-cxx.cmd main.cpp -o out.exe -L "C:/Program Files (x86)/Windows Kits/10/Lib/10.0.22621.0/um/x64" -ld3d11 -ldxgi -ld3dcompiler
 ```
 
+## Replay/export CLI: `gpu_replay`
+
+Capture format v1 stores event/resource records and frame metadata only (no GPU
+command stream and no pixel data). `gpu_replay` therefore performs a
+deterministic capture analysis/export rather than GPU command re-execution:
+`replay.supported` is always `false`, and the exported JSON carries explicit
+replay limitations instead of fabricated results.
+
+```powershell
+# Print a small JSON summary to stdout
+native/build/gpu_replay.exe --input <capture dir>
+
+# Also export a self-contained JSON file (parent directories are created)
+native/build/gpu_replay.exe --input <capture dir> --json <output.json>
+
+# Print the schema version (1)
+native/build/gpu_replay.exe --version
+```
+
+`--input <dir> --json <out>` exits 0 and prints, for example:
+
+```json
+{"json":"out.json","complete":true,"events":4,"replay_supported":false}
+```
+
+The exported file keeps every capture format v1 field at top level
+(`format`, `format_version`, `api`, `adapter`, `frame`, `resources`,
+`events`, `warnings`, `complete`), so `perfcattle.gpu.schema.validate_capture`
+accepts it unchanged, and adds a top-level `replay` object:
+
+```json
+"replay": {
+  "supported": false,
+  "summary": {
+    "api": "d3d11",
+    "complete": true,
+    "event_count": 4,
+    "events_by_kind": {"clear": 1, "dispatch": 1, "draw": 1, "present": 1},
+    "resource_count": 7,
+    "resources_by_kind": {"buffer": 2, "rtv": 1, "shader": 2, "swapchain": 1, "texture2d": 1},
+    "draw_calls": 1,
+    "dispatches": 1,
+    "frame_duration_ns": 12345,
+    "warning_count": 0
+  },
+  "unsupported": ["gpu_command_replay", "render_target_thumbnail_readback"],
+  "warnings": [
+    "D3D11 GPU command replay is not supported for capture format v1; exporting captured events and resources only"
+  ],
+  "thumbnail": null
+}
+```
+
+Notes:
+
+- `summary.warning_count` counts the original capture warnings (`warnings`);
+  `replay.warnings` lists replay limitations (and `thumbnail` is always `null`).
+- In C++ (`replay/d3d11_replay.h`), `replay_capture()` with
+  `ReplayOptions::include_thumbnail = true` appends a warning that render-target
+  thumbnail readback is unavailable instead of fabricating pixels.
+- The export is written to a temporary sibling and renamed into place; on any
+  error no partial output is left behind and a pre-existing output file is
+  untouched. `gpu_replay` links the static capture/replay libraries and does not
+  load `perfcattle_gpu.dll`.
+- The committed fixture `tests/fixtures/gpu_d3d11_expected.json` is produced
+  deterministically from the synthetic capture in `tests/test_replay.cpp`:
+  `PERFCATTLE_FIXTURE_DIR=tests/fixtures native/build/test_replay.exe --gtest_filter=*GeneratesExpectedFixture*`.
+
 ## Configure, build, and test (used by later tasks)
 
 Add the tool directories to `PATH` for the current shell (or invoke full paths):
