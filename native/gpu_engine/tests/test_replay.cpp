@@ -434,6 +434,64 @@ TEST(ReplayExport, OverwritesExistingOutputAndCreatesParentDirectories) {
   EXPECT_TRUE(exported.contains("replay"));
 }
 
+TEST(ReplayExport, FailsDuringReplacePreservesExistingOutputAndCleansTemp) {
+  TempDir dir("export_replace_failure");
+  ASSERT_NO_FATAL_FAILURE(write_synthetic_capture(dir.path() / "capture"));
+  // A directory at the output path cannot be replaced by a regular file, so
+  // MoveFileExW fails after the temp file has been written.
+  const fs::path blocking_output = dir.path() / "blocked.json";
+  ASSERT_TRUE(fs::create_directories(blocking_output));
+
+  EXPECT_EQ(
+      perfcattle::export_capture_json(dir.path() / "capture", blocking_output),
+      PC_ERR_IO);
+  EXPECT_FALSE(std::string(perfcattle::last_error()).empty());
+  EXPECT_TRUE(fs::is_directory(blocking_output));
+  fs::path temp_path = blocking_output;
+  temp_path += ".tmp";
+  EXPECT_FALSE(fs::exists(temp_path));
+}
+
+TEST(ReplayExport, ReportsClearErrorWhenParentPathIsFile) {
+  TempDir dir("export_parent_file");
+  ASSERT_NO_FATAL_FAILURE(write_synthetic_capture(dir.path() / "capture"));
+  const fs::path parent_file = dir.path() / "not_a_directory";
+  ASSERT_NO_FATAL_FAILURE(write_text_file(parent_file, "file content"));
+  const fs::path out_path = parent_file / "out.json";
+
+  EXPECT_EQ(perfcattle::export_capture_json(dir.path() / "capture", out_path),
+            PC_ERR_IO);
+  const std::string error = perfcattle::last_error();
+  EXPECT_FALSE(error.empty());
+  EXPECT_NE(error.find("not_a_directory"), std::string::npos) << error;
+  EXPECT_EQ(read_file(parent_file), "file content");
+}
+
+TEST(ReplayExport, WarningCountStaysInSyncWithTopLevelWarnings) {
+  TempDir dir("export_warnings");
+  ASSERT_NO_FATAL_FAILURE(write_synthetic_capture(dir.path(), true));
+  const fs::path out_path = dir.path() / "out.json";
+
+  ASSERT_EQ(perfcattle::export_capture_json(dir.path(), out_path), PC_OK)
+      << perfcattle::last_error();
+  nlohmann::json exported;
+  ASSERT_NO_THROW(exported = nlohmann::json::parse(read_file(out_path)));
+
+  ASSERT_TRUE(exported.at("warnings").is_array());
+  ASSERT_EQ(exported.at("warnings").size(), 1u);
+  EXPECT_EQ(exported.at("warnings")[0], "synthetic capture warning");
+
+  const nlohmann::json& replay = exported.at("replay");
+  EXPECT_EQ(replay.at("summary").at("warning_count"), 1);
+  ASSERT_EQ(replay.at("warnings").size(), 1u);
+  EXPECT_EQ(replay.at("warnings")[0], kUnsupportedReplayWarning);
+
+  ReplaySummary summary;
+  ASSERT_EQ(perfcattle::replay_capture(dir.path(), ReplayOptions{}, &summary),
+            PC_OK);
+  EXPECT_EQ(summary.warning_count, exported.at("warnings").size());
+}
+
 TEST(ReplayExport, FailsCleanlyWithoutPartialOutput) {
   TempDir dir("export_failure");
   const fs::path out_path = dir.path() / "out.json";
@@ -531,6 +589,19 @@ TEST(ReplayExport, CliRejectsMissingValuesAndInvalidCapture) {
   EXPECT_NE(bad_input.exit_code, 0u);
   EXPECT_FALSE(bad_input.err.empty());
   EXPECT_FALSE(fs::exists(dir.path() / "should_not_exist.json"));
+
+  ASSERT_NO_FATAL_FAILURE(write_synthetic_capture(dir.path() / "capture"));
+  CliResult empty_json = run_cli(
+      dir.path() / "o3.txt", dir.path() / "e3.txt",
+      quote_arg(executable_dir() / L"gpu_replay.exe") + L" --input " +
+          quote_arg(dir.path() / "capture") + L" --json \"\"");
+  ASSERT_TRUE(empty_json.launched) << empty_json.err;
+  EXPECT_NE(empty_json.exit_code, 0u);
+  EXPECT_NE(empty_json.err.find("empty value for --json"), std::string::npos)
+      << empty_json.err;
+  EXPECT_NE(empty_json.err.find("usage:"), std::string::npos)
+      << empty_json.err;
+  EXPECT_EQ(empty_json.out, "");
 }
 
 TEST(ReplayExport, GeneratesExpectedFixtureWhenRequested) {

@@ -66,9 +66,10 @@ int replay_capture(const std::filesystem::path& capture,
  *     warnings, and thumbnail=null.
  *
  * Missing parent directories of `output_json` are created. The file is
- * written to a temporary sibling and renamed into place (replacing any
- * existing file at `output_json`); on failure no partial output is left
- * behind and any pre-existing output is untouched. Returns PC_OK on success,
+ * written to a temporary sibling and atomically replaces `output_json`
+ * (MoveFileExW with MOVEFILE_REPLACE_EXISTING on Windows); on any failure the
+ * temporary file is removed, no partial output is left behind, and any
+ * pre-existing output is untouched. Returns PC_OK on success,
  * PC_ERR_NOT_FOUND when `capture` does not exist, PC_ERR_INVALID_ARGUMENT for
  * an empty output path or invalid capture, PC_ERR_IO for filesystem write/rename
  * failures, and PC_ERR_INTERNAL for serialization failures. last_error is set

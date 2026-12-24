@@ -5,6 +5,16 @@
 
 #include <nlohmann/json.hpp>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <exception>
 #include <fstream>
 #include <string>
@@ -122,6 +132,33 @@ nlohmann::json replay_section_to_json(const ReplaySummary& summary) {
   };
 }
 
+/* Atomically replaces `target` with the completed `source` file. On Windows
+ * MoveFileExW with MOVEFILE_REPLACE_EXISTING swaps the existing target without
+ * deleting it first, so a failed replace leaves the previous file intact. */
+bool replace_file_atomically(const std::filesystem::path& source,
+                             const std::filesystem::path& target,
+                             std::string* error_message) {
+#if defined(_WIN32)
+  if (MoveFileExW(source.c_str(), target.c_str(),
+                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    return true;
+  }
+  const DWORD error = GetLastError();
+  const std::error_code ec(static_cast<int>(error), std::system_category());
+  *error_message =
+      ec.message() + " (win32 error " + std::to_string(error) + ")";
+  return false;
+#else
+  std::error_code ec;
+  std::filesystem::rename(source, target, ec);
+  if (!ec) {
+    return true;
+  }
+  *error_message = ec.message();
+  return false;
+#endif
+}
+
 void clear_summary_counts(ReplaySummary& summary) {
   summary.event_count = 0;
   summary.events_by_kind.clear();
@@ -188,10 +225,19 @@ int export_capture_json(const std::filesystem::path& capture,
     std::error_code create_ec;
     std::filesystem::create_directories(parent, create_ec);
     std::error_code dir_ec;
-    if (!std::filesystem::is_directory(parent, dir_ec) || dir_ec) {
+    const bool parent_is_directory =
+        std::filesystem::is_directory(parent, dir_ec);
+    if (dir_ec || !parent_is_directory) {
+      std::string reason;
+      if (create_ec) {
+        reason = create_ec.message();
+      } else if (dir_ec) {
+        reason = dir_ec.message();
+      } else {
+        reason = "path exists and is not a directory";
+      }
       set_last_error("failed to create output directory '" + parent.string() +
-                     "': " +
-                     (create_ec ? create_ec.message() : dir_ec.message()));
+                     "': " + reason);
       return PC_ERR_IO;
     }
   }
@@ -217,22 +263,14 @@ int export_capture_json(const std::filesystem::path& capture,
     }
   }
 
-  // Rename the completed temporary file into place. std::filesystem::rename
-  // replaces an existing target on most platforms; if the implementation
-  // refuses, remove the target and retry once.
-  std::error_code rename_ec;
-  std::filesystem::rename(temp_path, output_json, rename_ec);
-  if (rename_ec) {
-    std::error_code remove_ec;
-    std::filesystem::remove(output_json, remove_ec);
-    rename_ec.clear();
-    std::filesystem::rename(temp_path, output_json, rename_ec);
-  }
-  if (rename_ec) {
+  // Atomically replace the target with the completed temporary file. On
+  // failure the pre-existing target stays intact and the temp file is removed.
+  std::string replace_error;
+  if (!replace_file_atomically(temp_path, output_json, &replace_error)) {
     std::error_code cleanup_ec;
     std::filesystem::remove(temp_path, cleanup_ec);
     set_last_error("failed to finalize output JSON '" + output_json.string() +
-                   "': " + rename_ec.message());
+                   "': " + replace_error);
     return PC_ERR_IO;
   }
 

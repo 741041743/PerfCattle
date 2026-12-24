@@ -193,9 +193,7 @@ def test_native_cli_export_matches_fixture_contract(tmp_path):
     exported = load_capture_json(out_path)
     assert validate_capture(exported) == []
     fixture = _load_fixture()
-    assert exported["replay"]["summary"] == fixture["replay"]["summary"]
-    assert exported["replay"]["supported"] is False
-    assert exported["replay"]["warnings"]
-    assert exported["replay"]["thumbnail"] is None
-    assert exported["replay"]["unsupported"] == fixture["replay"]["unsupported"]
-    assert summarize_capture(exported)["draw_count"] == 1
+    # Compare the whole document structurally: dict equality ignores object
+    # key ordering (the exporter emits sorted keys) while list order stays
+    # significant. Any drift in capture fields or the replay section fails.
+    assert exported == fixture

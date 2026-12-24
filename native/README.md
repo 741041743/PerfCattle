@@ -119,8 +119,11 @@ native/build/gpu_replay.exe --version
 `--input <dir> --json <out>` exits 0 and prints, for example:
 
 ```json
-{"json":"out.json","complete":true,"events":4,"replay_supported":false}
+{"complete":true,"events":4,"json":"out.json","replay_supported":false}
 ```
+
+JSON object keys are emitted in alphabetical order (`nlohmann::json` default),
+so the stdout and export examples in this section follow that ordering.
 
 The exported file keeps every capture format v1 field at top level
 (`format`, `format_version`, `api`, `adapter`, `frame`, `resources`,
@@ -129,24 +132,24 @@ accepts it unchanged, and adds a top-level `replay` object:
 
 ```json
 "replay": {
-  "supported": false,
   "summary": {
     "api": "d3d11",
     "complete": true,
+    "dispatches": 1,
+    "draw_calls": 1,
     "event_count": 4,
     "events_by_kind": {"clear": 1, "dispatch": 1, "draw": 1, "present": 1},
+    "frame_duration_ns": 12345,
     "resource_count": 7,
     "resources_by_kind": {"buffer": 2, "rtv": 1, "shader": 2, "swapchain": 1, "texture2d": 1},
-    "draw_calls": 1,
-    "dispatches": 1,
-    "frame_duration_ns": 12345,
     "warning_count": 0
   },
+  "supported": false,
+  "thumbnail": null,
   "unsupported": ["gpu_command_replay", "render_target_thumbnail_readback"],
   "warnings": [
     "D3D11 GPU command replay is not supported for capture format v1; exporting captured events and resources only"
-  ],
-  "thumbnail": null
+  ]
 }
 ```
 
@@ -157,10 +160,11 @@ Notes:
 - In C++ (`replay/d3d11_replay.h`), `replay_capture()` with
   `ReplayOptions::include_thumbnail = true` appends a warning that render-target
   thumbnail readback is unavailable instead of fabricating pixels.
-- The export is written to a temporary sibling and renamed into place; on any
-  error no partial output is left behind and a pre-existing output file is
-  untouched. `gpu_replay` links the static capture/replay libraries and does not
-  load `perfcattle_gpu.dll`.
+- The export is written to a temporary sibling and atomically replaces the
+  target (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING` on Windows); on any
+  error the temporary file is removed, no partial output is left behind, and a
+  pre-existing output file is untouched. `gpu_replay` links the static
+  capture/replay libraries and does not load `perfcattle_gpu.dll`.
 - The committed fixture `tests/fixtures/gpu_d3d11_expected.json` is produced
   deterministically from the synthetic capture in `tests/test_replay.cpp`:
   `PERFCATTLE_FIXTURE_DIR=tests/fixtures native/build/test_replay.exe --gtest_filter=*GeneratesExpectedFixture*`.

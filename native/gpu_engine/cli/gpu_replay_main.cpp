@@ -18,6 +18,7 @@ const char* kUsage =
 int replay_main(int argc, char** argv) {
   std::string input;
   std::string json_output;
+  bool has_json = false;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -33,6 +34,11 @@ int replay_main(int argc, char** argv) {
         return 1;
       }
       json_output = argv[++i];
+      if (json_output.empty()) {
+        std::cerr << "gpu_replay: empty value for --json\n" << kUsage;
+        return 1;
+      }
+      has_json = true;
     } else {
       std::cerr << "gpu_replay: unknown argument: " << arg << "\n" << kUsage;
       return 1;
@@ -56,7 +62,7 @@ int replay_main(int argc, char** argv) {
     return 1;
   }
 
-  if (!json_output.empty()) {
+  if (has_json) {
     const int export_result = perfcattle::export_capture_json(
         capture_path, std::filesystem::path(json_output));
     if (export_result != PC_OK) {
@@ -68,7 +74,7 @@ int replay_main(int argc, char** argv) {
   }
 
   nlohmann::json report = nlohmann::json::object();
-  if (!json_output.empty()) {
+  if (has_json) {
     report["json"] = json_output;
   }
   report["complete"] = summary.complete;
