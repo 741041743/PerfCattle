@@ -44,6 +44,17 @@ target_include_directories(perfcattle_gpu_common PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/common
 )
 
+add_library(perfcattle_gpu_capture STATIC
+  capture/capture_schema.cpp
+  capture/capture_writer.cpp
+  replay/capture_reader.cpp
+)
+target_include_directories(perfcattle_gpu_capture PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/capture
+  ${CMAKE_CURRENT_SOURCE_DIR}/replay
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+
 add_library(perfcattle_gpu SHARED
   common/gpu_abi.cpp
 )
@@ -60,6 +71,7 @@ target_include_directories(perfcattle_gpu PRIVATE
 )
 target_link_libraries(perfcattle_gpu PRIVATE
   perfcattle_gpu_common
+  perfcattle_gpu_capture
   ${D3D11_LIB}
   ${DXGI_LIB}
 )
@@ -97,6 +109,15 @@ if(BUILD_TESTING)
     GTest::gtest_main
   )
   add_test(NAME test_result COMMAND test_result)
+
+  add_executable(test_capture_schema
+    tests/test_capture_schema.cpp
+  )
+  target_link_libraries(test_capture_schema PRIVATE
+    perfcattle_gpu_capture
+    GTest::gtest_main
+  )
+  add_test(NAME test_capture_schema COMMAND test_capture_schema)
 
   function(pc_add_cli_contract_test name cli mode)
     add_test(
