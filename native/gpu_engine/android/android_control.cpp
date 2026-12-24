@@ -5,6 +5,7 @@
 #include <cctype>
 #include <exception>
 #include <iterator>
+#include <set>
 #include <sstream>
 
 namespace perfcattle {
@@ -361,8 +362,11 @@ AndroidCapturePlan BuildAndroidCapturePlan(
       options.api.empty() ? std::string(kAndroidApiVulkan) : options.api;
   plan.serial = options.serial;
   plan.package = options.package;
-  plan.api = api == kAndroidApiGles ? std::string(kAndroidApiGles)
-                                    : std::string(kAndroidApiVulkan);
+  plan.api = api;
+  if (!IsSupportedAndroidGpuApi(api)) {
+    // Reject unknown APIs explicitly instead of coercing them to Vulkan.
+    return plan;
+  }
   plan.remote_dir = options.remote_dir.empty()
                         ? AndroidCaptureDirectory(options.package)
                         : options.remote_dir;
@@ -478,6 +482,63 @@ AndroidCapturePlan BuildAndroidCapturePlan(
         BuildShellCommand(adb, serial, "getprop " + prop));
   }
   return plan;
+}
+
+nlohmann::json AndroidSnapshotToJson(const AndroidDeviceSnapshot& snapshot,
+                                     const std::string& api) {
+  if (!snapshot.captured && snapshot.settings.empty() &&
+      snapshot.properties.empty()) {
+    return nullptr;
+  }
+  nlohmann::json out = {
+      {"settings", nlohmann::json::object()},
+      {"properties", nlohmann::json::object()},
+  };
+  std::set<std::string> written_settings;
+  std::set<std::string> written_properties;
+  auto emit_setting = [&](const std::string& key, const std::string& value) {
+    if (AndroidSettingIsUnset(value)) {
+      out["settings"][key] = nullptr;
+    } else {
+      out["settings"][key] = AndroidTrim(value);
+    }
+    written_settings.insert(key);
+  };
+  auto emit_property = [&](const std::string& key, const std::string& value) {
+    if (AndroidPropertyIsUnset(value)) {
+      out["properties"][key] = nullptr;
+    } else {
+      out["properties"][key] = AndroidTrim(value);
+    }
+    written_properties.insert(key);
+  };
+  if (IsSupportedAndroidGpuApi(api)) {
+    // Emit the full key set for the selected API with null for entries that
+    // were absent/unset, so the JSON shape is stable for consumers.
+    for (const std::string& key : AndroidApiSettings(api)) {
+      const auto it = snapshot.settings.find(key);
+      emit_setting(key, it == snapshot.settings.end() ? std::string()
+                                                       : it->second);
+    }
+    for (const std::string& key : AndroidApiProperties(api)) {
+      const auto it = snapshot.properties.find(key);
+      emit_property(key, it == snapshot.properties.end() ? std::string()
+                                                          : it->second);
+    }
+  }
+  // Preserve any additional keys present in the snapshot (for example a
+  // snapshot file captured for another API).
+  for (const auto& entry : snapshot.settings) {
+    if (written_settings.count(entry.first) == 0) {
+      emit_setting(entry.first, entry.second);
+    }
+  }
+  for (const auto& entry : snapshot.properties) {
+    if (written_properties.count(entry.first) == 0) {
+      emit_property(entry.first, entry.second);
+    }
+  }
+  return out;
 }
 
 std::vector<std::vector<std::string>> BuildAndroidRestoreCommands(

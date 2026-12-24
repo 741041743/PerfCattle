@@ -38,40 +38,6 @@ const char* const kAllAndroidProperties[] = {
     "debug.gles.layers",
 };
 
-nlohmann::json snapshot_to_json(const perfcattle::AndroidDeviceSnapshot& snapshot) {
-  if (!snapshot.captured && snapshot.settings.empty() &&
-      snapshot.properties.empty()) {
-    return nullptr;
-  }
-  nlohmann::json out = {
-      {"settings", nlohmann::json::object()},
-      {"properties", nlohmann::json::object()},
-  };
-  for (const char* key : kAllAndroidSettings) {
-    const auto it = snapshot.settings.find(key);
-    if (it == snapshot.settings.end()) {
-      continue;
-    }
-    if (perfcattle::AndroidSettingIsUnset(it->second)) {
-      out["settings"][key] = nullptr;
-    } else {
-      out["settings"][key] = perfcattle::AndroidTrim(it->second);
-    }
-  }
-  for (const char* prop : kAllAndroidProperties) {
-    const auto it = snapshot.properties.find(prop);
-    if (it == snapshot.properties.end()) {
-      continue;
-    }
-    if (perfcattle::AndroidPropertyIsUnset(it->second)) {
-      out["properties"][prop] = nullptr;
-    } else {
-      out["properties"][prop] = perfcattle::AndroidTrim(it->second);
-    }
-  }
-  return out;
-}
-
 bool load_snapshot_file(const std::string& path,
                         perfcattle::AndroidDeviceSnapshot* snapshot,
                         std::string* error) {
@@ -256,7 +222,7 @@ int cleanup_command(int argc, char** argv) {
       {"serial", cleanup.serial},
       {"package", cleanup.package},
       {"api", api},
-      {"snapshot", snapshot_to_json(cleanup.snapshot)},
+      {"snapshot", perfcattle::AndroidSnapshotToJson(cleanup.snapshot, api)},
       {"errors", cleanup.errors},
       {"verified_settings", cleanup.verified_settings},
       {"verified_properties", cleanup.verified_properties},
@@ -342,12 +308,14 @@ int capture_command(int argc, char** argv) {
       {"events_by_kind", capture.events_by_kind},
       {"resources_by_kind", capture.resources_by_kind},
       {"warnings", capture.warnings},
-      {"snapshot", snapshot_to_json(capture.snapshot)},
+      {"snapshot", perfcattle::AndroidSnapshotToJson(capture.snapshot,
+                                                     options.api)},
       {"cleanup",
        {
            {"ok", capture.cleanup.ok},
            {"executed", capture.cleanup.executed},
-           {"snapshot", snapshot_to_json(capture.cleanup.snapshot)},
+           {"snapshot", perfcattle::AndroidSnapshotToJson(
+                            capture.cleanup.snapshot, options.api)},
            {"errors", capture.cleanup.errors},
            {"verified_settings", capture.cleanup.verified_settings},
            {"verified_properties", capture.cleanup.verified_properties},

@@ -1403,6 +1403,69 @@ TEST(AndroidControl, GlesPlanBuilderAndRestore) {
   EXPECT_EQ(InferAndroidApiFromSnapshot(snapshot), "gles");
 }
 
+TEST(AndroidControl, PlanBuilderRejectsUnknownApiInsteadOfCoercing) {
+  AndroidCapturePlanOptions options;
+  options.adb = "adb.exe";
+  options.serial = "SERIAL1";
+  options.package = "com.perfcattle.gltest";
+  options.layer_apk = "C:/apks/layer.apk";
+  options.app_apk = "C:/apks/app.apk";
+  options.api = "metal";
+  const AndroidCapturePlan plan = BuildAndroidCapturePlan(options);
+  EXPECT_EQ(plan.api, "metal");
+  EXPECT_TRUE(plan.install_layer.empty());
+  EXPECT_TRUE(plan.install_app.empty());
+  EXPECT_TRUE(plan.mkdir_capture_dir.empty());
+  EXPECT_TRUE(plan.set_settings.empty());
+  EXPECT_TRUE(plan.set_properties.empty());
+  EXPECT_TRUE(plan.force_stop.empty());
+  EXPECT_TRUE(plan.start_activity.empty());
+  EXPECT_TRUE(plan.snapshot_settings.empty());
+  EXPECT_TRUE(plan.snapshot_properties.empty());
+  EXPECT_TRUE(plan.snapshot_commands.empty());
+  EXPECT_TRUE(plan.verify_commands.empty());
+}
+
+TEST(AndroidControl, SnapshotJsonEmitsFullApiKeySetWithNulls) {
+  AndroidDeviceSnapshot snapshot;
+  snapshot.captured = true;
+  snapshot.settings["gpu_debug_app"] = " com.perfcattle.gltest ";
+  snapshot.properties["debug.perfcattle.frames"] = "3";
+
+  const nlohmann::json gles =
+      AndroidSnapshotToJson(snapshot, kAndroidApiGles);
+  ASSERT_TRUE(gles.is_object());
+  ASSERT_TRUE(gles["settings"].is_object());
+  ASSERT_EQ(gles["settings"].size(), 4u);
+  EXPECT_TRUE(gles["settings"]["enable_gpu_debug_layers"].is_null());
+  EXPECT_EQ(gles["settings"]["gpu_debug_app"], "com.perfcattle.gltest");
+  EXPECT_TRUE(gles["settings"]["gpu_debug_layer_app"].is_null());
+  EXPECT_TRUE(gles["settings"]["gpu_debug_layers_gles"].is_null());
+  EXPECT_FALSE(gles["settings"].contains("gpu_debug_layers"));
+  ASSERT_TRUE(gles["properties"].is_object());
+  ASSERT_EQ(gles["properties"].size(), 3u);
+  EXPECT_TRUE(gles["properties"]["debug.gles.layers"].is_null());
+  EXPECT_TRUE(gles["properties"]["debug.perfcattle.capture_dir"].is_null());
+  EXPECT_EQ(gles["properties"]["debug.perfcattle.frames"], "3");
+
+  const nlohmann::json vulkan =
+      AndroidSnapshotToJson(snapshot, kAndroidApiVulkan);
+  ASSERT_EQ(vulkan["settings"].size(), 4u);
+  EXPECT_TRUE(vulkan["settings"]["gpu_debug_layers"].is_null());
+  EXPECT_FALSE(vulkan["settings"].contains("gpu_debug_layers_gles"));
+  ASSERT_EQ(vulkan["properties"].size(), 2u);
+  EXPECT_FALSE(vulkan["properties"].contains("debug.gles.layers"));
+
+  snapshot.settings["gpu_debug_layers_gles"] = "libGLESLayer_extra.so";
+  const nlohmann::json extra =
+      AndroidSnapshotToJson(snapshot, kAndroidApiGles);
+  EXPECT_EQ(extra["settings"]["gpu_debug_layers_gles"],
+            "libGLESLayer_extra.so");
+
+  AndroidDeviceSnapshot empty;
+  EXPECT_TRUE(AndroidSnapshotToJson(empty, kAndroidApiGles).is_null());
+}
+
 TEST(AndroidDeployer, GlesCaptureSnapshotsRestoresAndKeepsVulkanKey) {
   TempDir dir;
   const fs::path layer = dir.path / "perfcattle-gleslayer.apk";

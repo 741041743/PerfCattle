@@ -106,6 +106,7 @@ uint32_t g_requested_frames = 1;
 bool g_capture_started = false;
 bool g_capture_start_failed = false;
 bool g_adapter_queried = false;
+bool g_adapter_querying = false;
 bool g_finished_logged = false;
 
 const void* g_layer_id = nullptr;
@@ -132,13 +133,16 @@ std::atomic<PFN_eglSwapBuffers> g_next_eglSwapBuffers{nullptr};
 std::atomic<PFN_eglSwapBuffersWithDamageKHR>
     g_next_eglSwapBuffersWithDamageKHR{nullptr};
 
-/* Heap-allocated and intentionally leaked so teardown/destructors can never
- * observe an already-destroyed static state object. */
-perfcattle::GlesCaptureState& state() {
+/* Heap-allocated and intentionally leaked in production so teardown/destructors
+ * can never observe an already-destroyed static state object. The host test
+ * build resets the slot between tests. */
+perfcattle::GlesCaptureState*& state_slot() {
   static perfcattle::GlesCaptureState* instance =
       new perfcattle::GlesCaptureState();
-  return *instance;
+  return instance;
 }
+
+perfcattle::GlesCaptureState& state() { return *state_slot(); }
 
 std::string read_android_property(const char* name) {
   char buffer[PROP_VALUE_MAX] = {};
@@ -215,14 +219,20 @@ bool tracking_enabled() {
 }
 
 void* resolve_next_proc(const char* name) {
-  void* result = nullptr;
+  // Copy the chain context under the lock, then invoke the external loader
+  // callback without holding g_mutex so it can safely call back into
+  // AndroidGLESLayer_GetProcAddress / Initialize on any thread.
+  const void* layer_id = nullptr;
+  void* (*next_layer_proc)(void*, const char*) = nullptr;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_next_layer_proc != nullptr && g_layer_id != nullptr) {
-      result = g_next_layer_proc(const_cast<void*>(g_layer_id), name);
-    }
+    layer_id = g_layer_id;
+    next_layer_proc = g_next_layer_proc;
   }
-  return result;
+  if (next_layer_proc == nullptr || layer_id == nullptr) {
+    return nullptr;
+  }
+  return next_layer_proc(const_cast<void*>(layer_id), name);
 }
 
 std::string gl_string(PFN_glGetString fn, GLenum name) {
@@ -237,15 +247,19 @@ std::string gl_string(PFN_glGetString fn, GLenum name) {
 }
 
 /* Queries GL_VENDOR / GL_RENDERER / GL_VERSION. Only safe while a GL context is
- * current. Never throws. */
+ * current; callers must not request it for eglMakeCurrent(EGL_NO_CONTEXT).
+ * g_adapter_queried is latched only once a non-empty description was produced,
+ * so an attempt without a usable context (or a failed glGetString) is retried
+ * on a later call. Never throws. */
 void query_adapter() {
   {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_adapter_queried) {
+    if (g_adapter_queried || g_adapter_querying) {
       return;
     }
-    g_adapter_queried = true;
+    g_adapter_querying = true;
   }
+  bool success = false;
   try {
     PFN_glGetString fn = g_next_glGetString.load(std::memory_order_acquire);
     if (fn == nullptr) {
@@ -274,57 +288,65 @@ void query_adapter() {
       adapter.device_id = 0u;
       adapter.description = description;
       state().set_adapter(adapter);
+      success = true;
     }
   } catch (...) {
     log_error("failed to query GL adapter description");
   }
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_adapter_querying = false;
+  if (success) {
+    g_adapter_queried = true;
+  }
 }
 
-/* Starts the capture on the first intercepted call. When `query_adapter` is
- * true a GL context is expected to be current so GL_* strings can be read. */
+/* Starts the capture on the first intercepted call. The check-and-begin is done
+ * atomically under g_mutex so concurrent first calls cannot both attempt to
+ * open the capture (or latch g_capture_start_failed). When `query_adapter` is
+ * true a GL context is expected to be current so GL_* strings can be read;
+ * the adapter is queried after the lock is released. */
 void ensure_capture_started(bool query_adapter_requested) {
-  {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_enabled || g_capture_start_failed) {
-      return;
-    }
-    if (g_capture_started) {
-      if (!query_adapter_requested || g_adapter_queried) {
-        return;
-      }
-    } else {
-      g_capture_started = true;
-    }
-  }
+  bool started_now = false;
+  bool failed_now = false;
+  std::string failure;
   try {
-    bool need_begin = false;
-    uint32_t frames = 1u;
     {
       std::lock_guard<std::mutex> lock(g_mutex);
-      need_begin = !state().capture_active() && !state().capture_finished();
-      frames = g_requested_frames;
-    }
-    if (!need_begin) {
-      if (query_adapter_requested) {
-        query_adapter();
+      if (!g_enabled || g_capture_start_failed) {
+        return;
       }
+      if (!g_capture_started) {
+        g_capture_started = true;
+        if (!state().capture_active() && !state().capture_finished()) {
+          if (state().begin_capture(g_requested_frames)) {
+            started_now = true;
+          } else if (!state().capture_active() &&
+                     !state().capture_finished()) {
+            g_capture_start_failed = true;
+            failed_now = true;
+            failure = state().last_error();
+          }
+          // A failed begin while the state is already active/finished is a
+          // benign race (another path won); never latch failure for it.
+        }
+      }
+    }
+    if (failed_now) {
+      log_error("PerfCattle GLES layer failed to open capture: " + failure);
       return;
+    }
+    if (started_now) {
+      log_info("PerfCattle GLES layer capture started");
     }
     if (query_adapter_requested) {
       query_adapter();
     }
-    if (!state().begin_capture(frames)) {
-      std::lock_guard<std::mutex> lock(g_mutex);
-      g_capture_start_failed = true;
-      log_error("PerfCattle GLES layer failed to open capture: " +
-                state().last_error());
-    } else {
-      log_info("PerfCattle GLES layer capture started");
-    }
   } catch (...) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    g_capture_start_failed = true;
-    log_error("PerfCattle GLES layer failed to start capture (exception)");
+    if (!g_capture_start_failed) {
+      g_capture_start_failed = true;
+      log_error("PerfCattle GLES layer failed to start capture (exception)");
+    }
   }
 }
 
@@ -737,7 +759,8 @@ EGLBoolean Wrapper_eglMakeCurrent(EGLDisplay display, EGLSurface draw,
                                       : EGL_FALSE;
   try {
     if (result == EGL_TRUE) {
-      ensure_capture_started(true);
+      // Only a context-binding make-current has GL state to query.
+      ensure_capture_started(context != EGL_NO_CONTEXT);
       if (tracking_enabled()) {
         register_display(display);
         uint32_t context_id = 0u;
@@ -779,7 +802,9 @@ EGLBoolean Wrapper_eglSwapBuffers(EGLDisplay display, EGLSurface surface) {
       g_next_eglSwapBuffers.load(std::memory_order_acquire);
   EGLBoolean result =
       next != nullptr ? next(display, surface) : static_cast<EGLBoolean>(0);
-  record_present_guarded("eglSwapBuffers", display, surface, 0u);
+  if (next != nullptr && result == EGL_TRUE) {
+    record_present_guarded("eglSwapBuffers", display, surface, 0u);
+  }
   return result;
 }
 
@@ -792,10 +817,12 @@ EGLBoolean Wrapper_eglSwapBuffersWithDamageKHR(EGLDisplay display,
   EGLBoolean result =
       next != nullptr ? next(display, surface, rects, n_rects)
                       : static_cast<EGLBoolean>(0);
-  const uint32_t rect_count =
-      n_rects > 0 ? static_cast<uint32_t>(n_rects) : 0u;
-  record_present_guarded("eglSwapBuffersWithDamageKHR", display, surface,
-                         rect_count);
+  if (next != nullptr && result == EGL_TRUE) {
+    const uint32_t rect_count =
+        n_rects > 0 ? static_cast<uint32_t>(n_rects) : 0u;
+    record_present_guarded("eglSwapBuffersWithDamageKHR", display, surface,
+                           rect_count);
+  }
   return result;
 }
 
@@ -803,7 +830,13 @@ EGLBoolean Wrapper_eglSwapBuffersWithDamageKHR(EGLDisplay display,
 
 /* ================================================= Android GLES layer ABI */
 
-extern "C" __attribute__((visibility("default"))) void*
+#if defined(__ANDROID__)
+#define PERFCATTLE_GLES_EXPORT __attribute__((visibility("default")))
+#else
+#define PERFCATTLE_GLES_EXPORT
+#endif
+
+extern "C" PERFCATTLE_GLES_EXPORT void*
 AndroidGLESLayer_Initialize(
     const void* layer_id,
     void* (*get_next_layer_proc_address)(void*, const char*)) {
@@ -818,8 +851,8 @@ AndroidGLESLayer_Initialize(
   return nullptr;
 }
 
-extern "C" __attribute__((visibility("default"))) void*
-AndroidGLESLayer_GetProcAddress(const char* name, void* next) {
+extern "C" PERFCATTLE_GLES_EXPORT void* AndroidGLESLayer_GetProcAddress(
+    const char* name, void* next) {
   if (name == nullptr) {
     return next;
   }
@@ -829,17 +862,26 @@ AndroidGLESLayer_GetProcAddress(const char* name, void* next) {
       return next;
     }
     if (std::strcmp(name, "glGetString") == 0) {
+      if (next == nullptr) {
+        return nullptr;
+      }
       g_next_glGetString.store(reinterpret_cast<PFN_glGetString>(next),
                                std::memory_order_release);
       return next;
     }
     if (std::strcmp(name, "eglQuerySurface") == 0) {
+      if (next == nullptr) {
+        return nullptr;
+      }
       g_next_eglQuerySurface.store(reinterpret_cast<PFN_eglQuerySurface>(next),
                                    std::memory_order_release);
       return next;
     }
 #define PERFCATTLE_GLES_INTERCEPT(NAME, TYPE, SLOT, WRAPPER)              \
   if (std::strcmp(name, #NAME) == 0) {                                   \
+    if (next == nullptr) {                                               \
+      return nullptr;                                                    \
+    }                                                                    \
     SLOT.store(reinterpret_cast<TYPE>(next), std::memory_order_release); \
     return reinterpret_cast<void*>(&WRAPPER);                            \
   }
@@ -873,28 +915,43 @@ AndroidGLESLayer_GetProcAddress(const char* name, void* next) {
                               Wrapper_glDrawElementsInstanced)
 #undef PERFCATTLE_GLES_INTERCEPT
     if (std::strcmp(name, "eglCreateWindowSurface") == 0) {
+      if (next == nullptr) {
+        return nullptr;
+      }
       g_next_eglCreateWindowSurface.store(
           reinterpret_cast<PFN_eglCreateWindowSurface>(next),
           std::memory_order_release);
       return reinterpret_cast<void*>(&Wrapper_eglCreateWindowSurface);
     }
     if (std::strcmp(name, "eglCreateContext") == 0) {
+      if (next == nullptr) {
+        return nullptr;
+      }
       g_next_eglCreateContext.store(
           reinterpret_cast<PFN_eglCreateContext>(next),
           std::memory_order_release);
       return reinterpret_cast<void*>(&Wrapper_eglCreateContext);
     }
     if (std::strcmp(name, "eglMakeCurrent") == 0) {
+      if (next == nullptr) {
+        return nullptr;
+      }
       g_next_eglMakeCurrent.store(reinterpret_cast<PFN_eglMakeCurrent>(next),
                                   std::memory_order_release);
       return reinterpret_cast<void*>(&Wrapper_eglMakeCurrent);
     }
     if (std::strcmp(name, "eglSwapBuffers") == 0) {
+      if (next == nullptr) {
+        return nullptr;
+      }
       g_next_eglSwapBuffers.store(reinterpret_cast<PFN_eglSwapBuffers>(next),
                                   std::memory_order_release);
       return reinterpret_cast<void*>(&Wrapper_eglSwapBuffers);
     }
     if (std::strcmp(name, "eglSwapBuffersWithDamageKHR") == 0) {
+      if (next == nullptr) {
+        return nullptr;
+      }
       g_next_eglSwapBuffersWithDamageKHR.store(
           reinterpret_cast<PFN_eglSwapBuffersWithDamageKHR>(next),
           std::memory_order_release);
@@ -906,6 +963,7 @@ AndroidGLESLayer_GetProcAddress(const char* name, void* next) {
   return next;
 }
 
+#ifndef PERFCATTLE_GLES_LAYER_TESTING
 __attribute__((destructor)) static void perfcattle_gles_layer_fini() {
   try {
     if (state().capture_active()) {
@@ -916,3 +974,44 @@ __attribute__((destructor)) static void perfcattle_gles_layer_fini() {
   } catch (...) {
   }
 }
+#endif
+
+#ifdef PERFCATTLE_GLES_LAYER_TESTING
+/* Host-test-only seam: resets all layer globals and the capture state. */
+extern "C" void PerfCattleGlesLayer_ResetForTesting() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_configured = false;
+  g_enabled = false;
+  g_capture_dir.clear();
+  g_requested_frames = 1u;
+  g_capture_started = false;
+  g_capture_start_failed = false;
+  g_adapter_queried = false;
+  g_adapter_querying = false;
+  g_finished_logged = false;
+  g_layer_id = nullptr;
+  g_next_layer_proc = nullptr;
+  g_next_glGetString.store(nullptr, std::memory_order_release);
+  g_next_eglQuerySurface.store(nullptr, std::memory_order_release);
+  g_next_glClear.store(nullptr, std::memory_order_release);
+  g_next_glClearColor.store(nullptr, std::memory_order_release);
+  g_next_glClearDepthf.store(nullptr, std::memory_order_release);
+  g_next_glClearStencil.store(nullptr, std::memory_order_release);
+  g_next_glViewport.store(nullptr, std::memory_order_release);
+  g_next_glUseProgram.store(nullptr, std::memory_order_release);
+  g_next_glBindBuffer.store(nullptr, std::memory_order_release);
+  g_next_glBindFramebuffer.store(nullptr, std::memory_order_release);
+  g_next_glDrawArrays.store(nullptr, std::memory_order_release);
+  g_next_glDrawElements.store(nullptr, std::memory_order_release);
+  g_next_glDrawArraysInstanced.store(nullptr, std::memory_order_release);
+  g_next_glDrawElementsInstanced.store(nullptr, std::memory_order_release);
+  g_next_eglCreateWindowSurface.store(nullptr, std::memory_order_release);
+  g_next_eglCreateContext.store(nullptr, std::memory_order_release);
+  g_next_eglMakeCurrent.store(nullptr, std::memory_order_release);
+  g_next_eglSwapBuffers.store(nullptr, std::memory_order_release);
+  g_next_eglSwapBuffersWithDamageKHR.store(nullptr,
+                                           std::memory_order_release);
+  delete state_slot();
+  state_slot() = new perfcattle::GlesCaptureState();
+}
+#endif

@@ -1,6 +1,8 @@
 #ifndef PERFCATTLE_GPU_ANDROID_ANDROID_CONTROL_H
 #define PERFCATTLE_GPU_ANDROID_ANDROID_CONTROL_H
 
+#include <nlohmann/json.hpp>
+
 #include <cstdint>
 #include <map>
 #include <string>
@@ -61,6 +63,13 @@ struct AndroidDeviceSnapshot {
   std::map<std::string, std::string> settings;
   std::map<std::string, std::string> properties;
 };
+
+/* Serializes a device snapshot for CLI JSON output. For a supported `api`,
+ * every key of that API is emitted with `null` for absent/unset entries
+ * (additional keys present in the snapshot are preserved). Returns null when
+ * the snapshot is empty and not captured. */
+nlohmann::json AndroidSnapshotToJson(const AndroidDeviceSnapshot& snapshot,
+                                     const std::string& api);
 
 bool AndroidSettingIsUnset(const std::string& value);
 bool AndroidPropertyIsUnset(const std::string& value);

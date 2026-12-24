@@ -74,7 +74,11 @@ class GlesCaptureState {
 
   /* GLES binding state. Updated regardless of whether a capture is active,
    * because applications bind state before/around the capture window. IDs are
-   * stable resource IDs returned by register_resource(); 0 means "unbound". */
+   * stable resource IDs returned by register_resource(); 0 means "unbound".
+   * Limitation: this is a single global binding state per process (mirroring
+   * the layer's single set of per-function next pointers). Binding a different
+   * context resets it, so alternating or concurrent contexts can lose
+   * bindings for calls made on the other context. */
   void bind_context(uint64_t context_id);
   void bind_program(uint32_t program_id);
   void bind_buffer(uint32_t target, uint32_t buffer_id);

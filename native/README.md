@@ -346,8 +346,11 @@ cleans up in a `finally`-equivalent path. Unknown API names are rejected with
 an explicit error at every layer (Python, C++ controller, CLI) with no silent
 fallback. Both Python and C++ expose the snapshot in their JSON/result protocol
 (`snapshot.settings` / `snapshot.properties`, with `null` for previously unset
-entries); `gpu_android cleanup --snapshot FILE` restores from that JSON
-(inferring `api="gles"` from GLES-only snapshots when `--api` is omitted).
+entries); the C++ CLI emits the full key set for the selected API with `null`
+for absent/unset entries (preserving any extra keys already in a snapshot file)
+so consumers see a stable JSON shape. `gpu_android cleanup --snapshot FILE`
+restores from that JSON (inferring `api="gles"` from GLES-only snapshots when
+`--api` is omitted).
 
 ### Cleanup
 
@@ -461,7 +464,10 @@ The layer exports:
   returns `next` unchanged for every non-intercepted entry point (and for
   *every* entry point when `debug.perfcattle.capture_dir` is empty/absent, so
   the layer is inert with zero per-call wrappers). Intercepted names store
-  `next` and return the wrapper.
+  `next` and return the wrapper; if `next` is `nullptr` (entry point not
+  supported by the chain/driver) the layer returns `nullptr` without installing
+  a wrapper or overwriting any previously stored `next`, so application
+  capability detection is unchanged.
 
 Discovery uses the standard Android GPU debug layer settings: `enable_gpu_debug_layers=1`,
 `gpu_debug_app=<target package>` (debuggable), and `gpu_debug_layer_app=<layer
@@ -531,7 +537,15 @@ with `api: "gles"`, adapter `vendor_id=0`, `device_id=0`, and description from
   after `debug.perfcattle.frames` presents the writer is finalized with
   `complete=true`. Bindings are tracked across calls and reset on context
   changes (`eglMakeCurrent`). A layer destructor finalizes an unfinished active
-  capture as incomplete with a warning.
+  capture as incomplete with a warning. A present is recorded only when the
+  forwarded swap returned `EGL_TRUE` (a failed swap does not consume a frame
+  or finalize the capture). Capture start is atomic under the layer mutex, so
+  concurrent first calls start exactly one capture and never latch a spurious
+  failure. Adapter metadata is queried only when a GL context is current
+  (never for `eglMakeCurrent(..., EGL_NO_CONTEXT)`), and an empty
+  `glGetString` result does not latch the query permanently; it is retried on a
+  later call. `next`-pointer resolution invokes the loader callback outside the
+  layer mutex so callbacks may re-enter the layer API.
 
 Build the test app and layer APK with `build_android.ps1` (artifacts listed
 above): `perfcattle-gleslayer.apk` (`com.perfcattle.gleslayer`,
@@ -548,8 +562,15 @@ above): `perfcattle-gleslayer.apk` (`com.perfcattle.gleslayer`,
   capture files) and reference the layer package in `<queries>` for package
   visibility. `capture_dir` is limited to 91 chars by the system property.
 - First intercepted GL call starts the capture; adapter metadata is queried
-  from `glGetString` once a GL context is current (it can be empty if no context
-  was ever current). Surface dimensions require `eglQuerySurface`.
+  from `glGetString` once a GL context is current. If no context was ever
+  current or `glGetString` returned empty strings, the adapter is retried on
+  later calls and may remain empty if no usable context is ever current.
+  Surface dimensions require `eglQuerySurface`.
+- Binding state is a single global state per process, reset whenever
+  `eglMakeCurrent` binds a different context. Applications that alternate or
+  use multiple contexts concurrently may lose bindings for calls made on the
+  other context (the layer's per-function `next` pointers are likewise a single
+  connection/process-global set, standard for the GLES layer ABI in practice).
 - Non-zero framebuffer/program/buffer objects are registered when bound; the
   default framebuffer (`0`) and already-bound state before the layer loads are
   not registered.

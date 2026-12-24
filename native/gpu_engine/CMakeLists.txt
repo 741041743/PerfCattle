@@ -381,6 +381,28 @@ if(BUILD_TESTING)
   )
   add_test(NAME test_gles_records COMMAND test_gles_records)
 
+  # Host tests for the Android GLES layer ABI, wrappers and lifecycle using
+  # stub Android/EGL/GLES headers and a test-only reset seam.
+  add_executable(test_gles_layer
+    tests/test_gles_layer.cpp
+    gles/egl_hook.cpp
+  )
+  target_compile_definitions(test_gles_layer PRIVATE
+    PERFCATTLE_GLES_LAYER_TESTING
+  )
+  target_include_directories(test_gles_layer PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/gles_layer_stubs
+    ${CMAKE_CURRENT_SOURCE_DIR}/gles
+    ${CMAKE_CURRENT_SOURCE_DIR}/capture
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+  )
+  target_link_libraries(test_gles_layer PRIVATE
+    perfcattle_gpu_gles_state
+    perfcattle_gpu_capture
+    GTest::gtest_main
+  )
+  add_test(NAME test_gles_layer COMMAND test_gles_layer)
+
   add_executable(test_android_deployer
     tests/test_android_deployer.cpp
   )
