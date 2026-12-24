@@ -263,6 +263,8 @@ class CtypesGpuLibrary:
         lib.pc_gpu_last_error.restype = ctypes.c_char_p
         lib.pc_gpu_probe_d3d11.argtypes = []
         lib.pc_gpu_probe_d3d11.restype = ctypes.c_int
+        lib.pc_gpu_probe_d3d12.argtypes = []
+        lib.pc_gpu_probe_d3d12.restype = ctypes.c_int
         lib.pc_gpu_start_capture.argtypes = [
             ctypes.c_char_p,
             ctypes.c_char_p,
@@ -305,6 +307,9 @@ class CtypesGpuLibrary:
 
     def probe_d3d11(self) -> int:
         return int(self._lib.pc_gpu_probe_d3d11())
+
+    def probe_d3d12(self) -> int:
+        return int(self._lib.pc_gpu_probe_d3d12())
 
     def start_capture(
         self,
@@ -663,6 +668,21 @@ class NativeGpuBridge:
                     code=PC_ERR_INVALID_ARGUMENT,
                 )
             payload["handshake_timeout_ms"] = value
+        if "api" in options and options["api"] is not None:
+            value = options["api"]
+            if not isinstance(value, str):
+                raise GpuBridgeError(
+                    "invalid GPU option api: must be a string",
+                    code=PC_ERR_INVALID_ARGUMENT,
+                )
+            normalized_api = value.strip().lower()
+            if normalized_api not in ("d3d11", "d3d12"):
+                raise GpuBridgeError(
+                    "unsupported GPU API for desktop capture: {!r} "
+                    "(supported: 'd3d11', 'd3d12')".format(value),
+                    code=PC_ERR_INVALID_ARGUMENT,
+                )
+            payload["api"] = normalized_api
         if "hook_dll" in options and options["hook_dll"] is not None:
             value = options["hook_dll"]
             if isinstance(value, os.PathLike):
@@ -946,21 +966,24 @@ class NativeGpuBridge:
         cancel_event: threading.Event | None = None,
     ) -> dict:
         normalized = str(api or "").strip().lower()
-        if normalized != "d3d11":
+        if normalized not in ("d3d11", "d3d12"):
             raise GpuBridgeError(
-                "unsupported GPU API for probe: {!r} (only 'd3d11' is supported)".format(
-                    api
-                ),
+                "unsupported GPU API for probe: {!r} (supported: 'd3d11', "
+                "'d3d12')".format(api),
                 code=PC_ERR_INVALID_ARGUMENT,
             )
-        command = [*self.capture_command(), "--probe-d3d11"]
+        probe_flag = "--probe-d3d12" if normalized == "d3d12" else "--probe-d3d11"
+        label = "D3D12" if normalized == "d3d12" else "D3D11"
+        command = [*self.capture_command(), probe_flag]
         result = self._run_command(
             command,
             timeout=self._probe_timeout,
             cancel_event=cancel_event,
         )
         self._check_cli_result(
-            result, operation="GPU D3D11 probe", timeout=self._probe_timeout
+            result,
+            operation="GPU {} probe".format(label),
+            timeout=self._probe_timeout,
         )
         text = (result.stdout or "").strip()
         try:

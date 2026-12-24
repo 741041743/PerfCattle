@@ -184,10 +184,16 @@ distribution:
 
 ## Scope and limitations
 
-* The native GPU capture engine currently supports **D3D11 capture on Windows**
+* The native GPU capture engine supports **D3D11 and D3D12 capture on Windows**
   via the injected `perfcattle_gpu_hook.dll` (local target process launched by
-  the app). D3D12, Vulkan, OpenGL and Android Vulkan capture are future phases
-  and are not included in this package.
+  the app), selected with `PERFCATTLE_GPU_API=d3d11|d3d12` / the capture
+  `--api` option (default `d3d11`). D3D12 capture is observation-only (same
+  format v1 event/resource records and JSON export contract as D3D11; no
+  command replay or pixel readback), hooks `D3D12CreateDevice` / DXGI
+  factories / swapchains / `ID3D12Device` / command list / command queue calls,
+  and reports explicit unsupported errors for unknown APIs. Vulkan, OpenGL and
+  GLES desktop capture are future phases and are not included in this package
+  (Android Vulkan capture tooling is bundled separately for Android flows).
 * Capture is initiated from the desktop application; the hook DLL is injected
   into the selected local executable, not into system-wide processes.
 * No RenderDoc dependency and no external Python runtime are required for the

@@ -49,6 +49,7 @@ PC_EXPORT uint32_t pc_gpu_engine_version(void);
  * errors produced by its own API calls. */
 PC_EXPORT const char* pc_gpu_last_error(void);
 PC_EXPORT int pc_gpu_probe_d3d11(void);
+PC_EXPORT int pc_gpu_probe_d3d12(void);
 PC_EXPORT int pc_gpu_start_capture(const char* target_exe, const char* target_args,
                                    const char* output_path, const char* options_json,
                                    uint32_t* session_id);

@@ -1,5 +1,6 @@
 #include "target_process.h"
 
+#include "gpu_api.h"
 #include "pipe_protocol.h"
 #include "result.h"
 
@@ -78,6 +79,7 @@ std::wstring uppercase_wide(const std::wstring& value) {
 
 bool build_target_environment(const std::wstring& pipe_name,
                               const std::wstring& capture_path,
+                              const std::wstring& api_name,
                               std::vector<wchar_t>& block, std::string& error) {
   LPWCH environment = GetEnvironmentStringsW();
   if (environment == nullptr) {
@@ -115,6 +117,8 @@ bool build_target_environment(const std::wstring& pipe_name,
       std::make_pair(std::wstring(L"PERFCATTLE_GPU_PIPE"), pipe_name);
   entries[L"PERFCATTLE_GPU_CAPTURE"] =
       std::make_pair(std::wstring(L"PERFCATTLE_GPU_CAPTURE"), capture_path);
+  entries[L"PERFCATTLE_GPU_API"] =
+      std::make_pair(std::wstring(L"PERFCATTLE_GPU_API"), api_name);
 
   size_t total_length = 0;
   for (const auto& item : entries) {
@@ -268,6 +272,13 @@ int launch_d3d11_target(const std::wstring& exe, const std::wstring& args,
     set_last_error("TargetSession output pointer must not be null");
     return PC_ERR_INVALID_ARGUMENT;
   }
+  GpuBackend backend = GpuBackend::D3D11;
+  std::string api_error;
+  if (!resolve_gpu_backend_option(options.api, backend, api_error)) {
+    set_last_error(api_error);
+    return PC_ERR_INVALID_ARGUMENT;
+  }
+  const std::string api_name = gpu_backend_name(backend);
   if (!options.hook_dll.empty()) {
     std::error_code hook_ec;
     const bool hook_exists = std::filesystem::exists(options.hook_dll, hook_ec);
@@ -329,9 +340,10 @@ int launch_d3d11_target(const std::wstring& exe, const std::wstring& args,
                                win32_error_string(GetLastError()));
   }
 
+  const std::wstring api_wide(api_name.begin(), api_name.end());
   std::string env_error;
-  if (!build_target_environment(pipe_name, capture_path.wstring(), env_block,
-                                env_error)) {
+  if (!build_target_environment(pipe_name, capture_path.wstring(), api_wide,
+                                env_block, env_error)) {
     return fail(PC_ERR_INTERNAL, "failed to build target environment: " +
                                      env_error);
   }

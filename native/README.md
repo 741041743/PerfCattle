@@ -2,7 +2,7 @@
 
 This directory contains the native C++ GPU engine (`native/gpu_engine/`) and its
 Windows toolchain documentation. The engine is built with CMake + Ninja and
-links against D3D11/DXGI/D3DCompiler from the Windows SDK.
+links against D3D11/D3D12/DXGI/D3DCompiler from the Windows SDK.
 
 ## Verified installed toolchain (this development machine)
 
@@ -393,6 +393,102 @@ skipped so CI stays green.
   `ok=false` with details and does not hide the original error.
 - Observation-only: the layer never changes call arguments or return values and
   swallows capture/writer errors (logging to logcat tag `PerfCattleVkLayer`).
+
+## Windows D3D12 capture backend
+
+The Windows desktop capture hook DLL (`perfcattle_gpu_hook.dll`) supports two
+independent observation-only backends. The backend is selected in the launched
+target environment with `PERFCATTLE_GPU_API=d3d11|d3d12` (default `d3d11` for
+backward compatibility). Only the selected backend's hooks are installed:
+`api=d3d11` never installs D3D12 hooks and `api=d3d12` never installs D3D11
+hooks. Unknown or unsupported values (for example `gles`, `vulkan`, `metal`)
+fail explicitly during launch/CLI validation and in the hook worker (an Error
+message is sent on the control pipe) instead of silently falling back. The
+same selection is exposed as:
+
+```powershell
+native/build/gpu_capture.exe --probe-d3d11      # {"available": true|false}
+native/build/gpu_capture.exe --probe-d3d12      # {"available": true|false}
+native/build/gpu_capture.exe --exe game.exe --output capture_dir --api d3d12 --frames 1
+```
+
+C ABI: `pc_gpu_probe_d3d12()` performs a real `D3D12CreateDevice` probe
+(hardware, then WARP via `IDXGIFactory4::EnumWarpAdapter`) and returns
+`PC_OK` or `PC_ERR_UNAVAILABLE` with `pc_gpu_last_error()`. `pc_gpu_start_capture`
+accepts `"api": "d3d11"|"d3d12"` in `options_json` (written to
+`PERFCATTLE_GPU_API` in the target environment). Python
+`NativeGpuBridge.probe("d3d12")` / `GpuCaptureController` options `"api"`
+validate the same values and raise an explicit unsupported-API error otherwise.
+
+### Components
+
+| Path | Purpose |
+| --- | --- |
+| `native/gpu_engine/d3d12/d3d12_capture_state.{h,cpp}` | GPU-free, thread-safe recorder (`Api::D3D12`): resources, command-list bindings, events, frame boundary at Present; unit-tested without a device |
+| `native/gpu_engine/d3d12/d3d12_proxy.{h,cpp}` | Per-object vtable interposition (QueryInterface-probed slot sizes, teardown restore with VirtualQuery guards) and observation hooks |
+| `native/gpu_engine/d3d12/d3d12_hook.{h,cpp}` | Worker, IAT/EAT patching of `D3D12CreateDevice` and `CreateDXGIFactory*` (name and ordinal imports), teardown/verify, testable `D3D12PatchRegistry` |
+| `native/gpu_engine/common/hook_entry.cpp` | Shared DLL entry point that resolves `PERFCATTLE_GPU_API` and dispatches to exactly one worker |
+| `native/gpu_engine/common/gpu_api.{h,cpp}` | Backend option parsing/defaulting/validation shared by hook DLL, controller and ABI |
+| `native/gpu_engine/tests/d3d12_triangle.cpp` | Synthetic hidden-window D3D12 target (hardware with WARP fallback, flip swapchain, RTV heap, root signature, graphics PSO, 3 frames) |
+
+### Hook scope (observation only)
+
+Every hook calls the real implementation first and never changes arguments or
+return values except for forwarding through the saved real function:
+
+- `D3D12CreateDevice`, `CreateDXGIFactory` / `CreateDXGIFactory1` /
+  `CreateDXGIFactory2` (IAT + EAT redirection; both named and ordinal imports
+  such as `D3D12CreateDevice` ordinal 101 are handled). Internal DXGI factories
+  created by `D3D12CreateDevice` itself are passed through without interposition.
+- `ID3D12Device`: `CreateCommandQueue`, `CreateCommandAllocator`,
+  `CreateCommandList`, `CreateCommittedResource`, `CreateGraphicsPipelineState`,
+  `CreateComputePipelineState`, `CreateRootSignature`, `CreateDescriptorHeap`,
+  `CreateRenderTargetView`, `CreateDepthStencilView`.
+- `ID3D12CommandQueue`: `ExecuteCommandLists`.
+- `ID3D12GraphicsCommandList`: `Reset`, `IASetPrimitiveTopology`,
+  `DrawInstanced`, `DrawIndexedInstanced`, `Dispatch`, `SetPipelineState`,
+  `ResourceBarrier`, `SetDescriptorHeaps`, `SetGraphicsRootSignature`,
+  `SetComputeRootSignature`, `OMSetRenderTargets`, `ClearRenderTargetView`,
+  `ClearDepthStencilView`, and (when `ID3D12GraphicsCommandList4` is present)
+  `BeginRenderPass` / `EndRenderPass`.
+- `IDXGISwapChain(1+)`: `Present`, `Present1`, `GetBuffer`.
+- `IDXGIFactory(2+)`: `CreateSwapChain`, `CreateSwapChainForHwnd`,
+  `CreateSwapChainForComposition`.
+
+Captures use the shared format v1 with `api: "d3d12"`. Resources have kinds
+`swapchain`, `texture2d`/`buffer`/texture1d/3d (from `CreateCommittedResource`
+and swapchain `GetBuffer`), `rtv`/`dsv`, `command_queue`, `command_allocator`,
+`command_list`, `descriptor_heap`, `root_signature` and `pipeline_state`
+(`details.type` `graphics`/`compute`). Events have kinds `clear`, `draw`,
+`dispatch`, `barrier`, `execute_command_lists`, `render_pass` and `present`
+(the frame boundary; the writer is finalized `complete=true` after the
+triggered number of presents). Adapter vendor/device/description come from
+DXGI (`IDXGIDevice` when available, otherwise `GetAdapterLuid` matched against
+`IDXGIFactory1::EnumAdapters1`).
+
+### Limitations
+
+- Only `D3D12CreateDevice` and DXGI factory/swapchain objects created through
+  imports resolved before injection are observed. Direct `GetProcAddress` after
+  injection, dynamically loaded modules after injection, and
+  `CreateCommittedResource1/2`/placed or reserved resources are not
+  intercepted in this slice; `CreateHeap`/descriptor copies are not tracked.
+- D3D12 command-list bindings are tracked per list pointer and cleared on
+  `Reset`. Resources/bindings created before Trigger are flushed at capture
+  start; one capture per process is supported (a second Trigger is rejected
+  explicitly).
+- Descriptor views are keyed by their CPU descriptor handle address captured at
+  `CreateRenderTargetView`/`CreateDepthStencilView`; descriptors copied to
+  other handles are not correlated.
+- Observation only: no pixel data and no command stream are stored.
+  `gpu_replay.exe --input <capture dir> --json <out>` exports the same JSON
+  contract for D3D12 captures as for D3D11/Vulkan with `replay.supported=false`
+  and a `D3D12 GPU command replay is not supported for capture format v1`
+  warning.
+- Teardown on Stop or pipe loss restores IAT/EAT patches and interposed vtables
+  (idempotent, VirtualQuery-guarded; stale freed objects/modules are skipped
+  with recorded warnings). Copied vtables/trampolines stay allocated for the
+  process lifetime so in-flight calls remain safe.
 
 ## Configure, build, and test (used by later tasks)
 

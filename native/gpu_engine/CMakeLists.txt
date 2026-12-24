@@ -66,11 +66,13 @@ endif()
 set(PC_WINSDK_LIB_DIR
     "C:/Program Files (x86)/Windows Kits/10/Lib/10.0.22621.0/um/x64")
 find_library(D3D11_LIB NAMES d3d11 HINTS "${PC_WINSDK_LIB_DIR}" REQUIRED)
+find_library(D3D12_LIB NAMES d3d12 HINTS "${PC_WINSDK_LIB_DIR}" REQUIRED)
 find_library(DXGI_LIB NAMES dxgi HINTS "${PC_WINSDK_LIB_DIR}" REQUIRED)
 find_library(D3DCOMPILER_LIB NAMES d3dcompiler HINTS "${PC_WINSDK_LIB_DIR}" REQUIRED)
 
 add_library(perfcattle_gpu_common STATIC
   common/result.cpp
+  common/gpu_api.cpp
 )
 target_include_directories(perfcattle_gpu_common PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -141,16 +143,21 @@ target_link_libraries(perfcattle_gpu PRIVATE
   perfcattle_gpu_capture
   perfcattle_gpu_control
   ${D3D11_LIB}
+  ${D3D12_LIB}
   ${DXGI_LIB}
 )
 
 # Injected into the captured target process. Must not depend on the
 # perfcattle_gpu DLL (only the static capture/control/common libraries).
 add_library(perfcattle_gpu_hook SHARED
+  common/hook_entry.cpp
   d3d11/d3d11_hook.cpp
   d3d11/d3d11_proxy_device.cpp
   d3d11/d3d11_proxy_context.cpp
   d3d11/d3d11_capture_state.cpp
+  d3d12/d3d12_hook.cpp
+  d3d12/d3d12_proxy.cpp
+  d3d12/d3d12_capture_state.cpp
 )
 set_target_properties(perfcattle_gpu_hook PROPERTIES
   PREFIX ""
@@ -158,6 +165,7 @@ set_target_properties(perfcattle_gpu_hook PROPERTIES
 )
 target_include_directories(perfcattle_gpu_hook PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/d3d11
+  ${CMAKE_CURRENT_SOURCE_DIR}/d3d12
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/common
   ${CMAKE_CURRENT_SOURCE_DIR}/control
@@ -170,6 +178,7 @@ target_link_libraries(perfcattle_gpu_hook PRIVATE
   perfcattle_gpu_control
   perfcattle_gpu_common
   ${D3D11_LIB}
+  ${D3D12_LIB}
   ${DXGI_LIB}
 )
 
@@ -205,6 +214,17 @@ add_executable(d3d11_triangle
 )
 target_link_libraries(d3d11_triangle PRIVATE
   ${D3D11_LIB}
+  ${DXGI_LIB}
+  ${D3DCOMPILER_LIB}
+)
+
+# Synthetic D3D12 target used by the capture end-to-end test; not registered
+# as a CTest test itself.
+add_executable(d3d12_triangle
+  tests/d3d12_triangle.cpp
+)
+target_link_libraries(d3d12_triangle PRIVATE
+  ${D3D12_LIB}
   ${DXGI_LIB}
   ${D3DCOMPILER_LIB}
 )
@@ -336,6 +356,39 @@ if(BUILD_TESTING)
   )
   add_test(NAME test_d3d11_hooks COMMAND test_d3d11_hooks)
 
+  add_executable(test_d3d12_records
+    tests/test_d3d12_records.cpp
+    d3d12/d3d12_capture_state.cpp
+  )
+  target_include_directories(test_d3d12_records PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/d3d12
+  )
+  target_link_libraries(test_d3d12_records PRIVATE
+    perfcattle_gpu_capture
+    GTest::gtest_main
+  )
+  add_test(NAME test_d3d12_records COMMAND test_d3d12_records)
+
+  add_executable(test_d3d12_hooks
+    tests/test_d3d12_hooks.cpp
+    d3d12/d3d12_proxy.cpp
+    d3d12/d3d12_capture_state.cpp
+    d3d12/d3d12_hook.cpp
+  )
+  target_include_directories(test_d3d12_hooks PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/d3d12
+    ${CMAKE_CURRENT_SOURCE_DIR}/common
+  )
+  target_link_libraries(test_d3d12_hooks PRIVATE
+    perfcattle_gpu_capture
+    perfcattle_gpu_control
+    perfcattle_gpu_common
+    ${D3D12_LIB}
+    ${DXGI_LIB}
+    GTest::gtest_main
+  )
+  add_test(NAME test_d3d12_hooks COMMAND test_d3d12_hooks)
+
   add_executable(test_pipe_protocol
     tests/test_pipe_protocol.cpp
   )
@@ -369,6 +422,9 @@ if(BUILD_TESTING)
   pc_add_cli_contract_test(gpu_replay_version gpu_replay version)
   pc_add_cli_contract_test(gpu_android_version gpu_android version)
   pc_add_cli_contract_test(gpu_capture_probe_d3d11 gpu_capture probe)
+  pc_add_cli_contract_test(gpu_capture_probe_d3d12 gpu_capture probe_d3d12)
+  pc_add_cli_contract_test(gpu_capture_rejects_unsupported_api gpu_capture
+                           invalid_api)
   pc_add_cli_contract_test(gpu_capture_rejects_unknown_args gpu_capture invalid)
   pc_add_cli_contract_test(gpu_capture_rejects_invalid_numbers gpu_capture
                            invalid_numbers)
@@ -400,4 +456,21 @@ if(BUILD_TESTING)
   )
   add_test(NAME test_d3d11_e2e COMMAND test_d3d11_e2e)
   set_tests_properties(test_d3d11_e2e PROPERTIES TIMEOUT 120)
+
+  add_executable(test_d3d12_e2e
+    tests/test_d3d12_e2e.cpp
+  )
+  target_link_libraries(test_d3d12_e2e PRIVATE
+    perfcattle_gpu_capture
+    perfcattle_gpu_control
+    GTest::gtest_main
+  )
+  add_dependencies(test_d3d12_e2e
+    gpu_capture
+    gpu_replay
+    d3d12_triangle
+    perfcattle_gpu_hook
+  )
+  add_test(NAME test_d3d12_e2e COMMAND test_d3d12_e2e)
+  set_tests_properties(test_d3d12_e2e PROPERTIES TIMEOUT 120)
 endif()

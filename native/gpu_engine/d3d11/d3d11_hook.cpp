@@ -738,38 +738,20 @@ DWORD WINAPI d3d11_hook_worker(LPVOID /*param*/) {
   return 0;
 }
 
-extern "C" __declspec(dllexport) int
-perfcattle_hook_is_teardown_complete() {
-  return hook_teardown_complete() ? 1 : 0;
+void d3d11_set_hook_instance(HMODULE module) {
+  g_hook_instance = module;
 }
 
-extern "C" __declspec(dllexport) int perfcattle_hook_verify_teardown() {
+bool d3d11_hook_teardown_complete() {
+  return hook_teardown_complete();
+}
+
+int d3d11_verify_hook_teardown() {
   return verify_hook_teardown();
 }
 
-extern "C" __declspec(dllexport) int perfcattle_hook_teardown_warning_count() {
+int d3d11_hook_teardown_warning_count() {
   return static_cast<int>(d3d11_teardown_warning_count());
 }
 
 }  // namespace perfcattle
-
-namespace {
-DWORD WINAPI hook_thread_entry(LPVOID param) {
-  return perfcattle::d3d11_hook_worker(param);
-}
-}  // namespace
-
-BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID /*reserved*/) {
-  if (reason == DLL_PROCESS_ATTACH) {
-    perfcattle::g_hook_instance = instance;
-    DisableThreadLibraryCalls(instance);
-    // Spawn the worker immediately; it blocks on the loader lock until
-    // DllMain returns, so all loader-dependent work happens outside this call.
-    HANDLE thread =
-        CreateThread(nullptr, 0, hook_thread_entry, nullptr, 0, nullptr);
-    if (thread != nullptr) {
-      CloseHandle(thread);
-    }
-  }
-  return TRUE;
-}

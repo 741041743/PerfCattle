@@ -24,6 +24,13 @@ namespace perfcattle {
  * loader-dependent work under the loader lock. */
 DWORD WINAPI d3d11_hook_worker(LPVOID param);
 
+/* Shared hook-entry integration: records the injected module handle for IAT
+ * patch skipping and exposes teardown diagnostics to the common exports. */
+void d3d11_set_hook_instance(HMODULE module);
+bool d3d11_hook_teardown_complete();
+int d3d11_verify_hook_teardown();
+int d3d11_hook_teardown_warning_count();
+
 }  // namespace perfcattle
 
 #endif  // PERFCATTLE_GPU_D3D11_D3D11_HOOK_H

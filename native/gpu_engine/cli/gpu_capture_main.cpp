@@ -1,6 +1,7 @@
 #include "perfcattle_gpu.h"
 
 #include "capture_reader.h"
+#include "gpu_api.h"
 #include "result.h"
 #include "target_process.h"
 
@@ -26,9 +27,10 @@
 namespace {
 
 const char* kUsage =
-    "usage: gpu_capture --probe-d3d11\n"
+    "usage: gpu_capture --probe-d3d11 | --probe-d3d12\n"
     "       gpu_capture --exe <path> [--args <text>] --output <dir> "
-    "[--frames N] [--timeout-ms N] [--hook-dll <path>]\n";
+    "[--frames N] [--timeout-ms N] [--hook-dll <path>] "
+    "[--api d3d11|d3d12]\n";
 
 std::wstring utf8_to_wide(const std::string& text) {
   if (text.empty()) {
@@ -93,8 +95,7 @@ uint32_t remaining_timeout_ms(int64_t deadline_ms) {
   return static_cast<uint32_t>(remaining);
 }
 
-int probe_d3d11() {
-  const int result = pc_gpu_probe_d3d11();
+int probe_api(int result, const char* label) {
   if (result == PC_OK) {
     std::cout << "{\"available\": true}\n";
     return 0;
@@ -104,16 +105,20 @@ int probe_d3d11() {
     return 0;
   }
 
-  std::cerr << "gpu_capture: D3D11 probe failed: " << pc_gpu_last_error()
-            << " (code " << result << ")\n";
+  std::cerr << "gpu_capture: " << label << " probe failed: "
+            << pc_gpu_last_error() << " (code " << result << ")\n";
   return 2;
 }
+
+int probe_d3d11() { return probe_api(pc_gpu_probe_d3d11(), "D3D11"); }
+int probe_d3d12() { return probe_api(pc_gpu_probe_d3d12(), "D3D12"); }
 
 int capture_main(int argc, char** argv) {
   std::string exe;
   std::string args;
   std::string output;
   std::string hook_dll;
+  std::string api = "d3d11";
   uint32_t frames = 1u;
   uint32_t timeout_ms = 10000u;
 
@@ -151,6 +156,22 @@ int capture_main(int argc, char** argv) {
     } else if (arg == "--hook-dll") {
       if (!require_value("--hook-dll")) return 1;
       hook_dll = argv[++i];
+    } else if (arg == "--api") {
+      if (!require_value("--api")) return 1;
+      const std::string requested = argv[++i];
+      perfcattle::GpuBackend backend = perfcattle::GpuBackend::D3D11;
+      std::string api_error;
+      if (requested.empty() ||
+          !perfcattle::resolve_gpu_backend_option(requested, backend,
+                                                  api_error)) {
+        std::cerr << "gpu_capture: "
+                  << (api_error.empty() ? "--api must be d3d11 or d3d12"
+                                        : api_error)
+                  << "\n"
+                  << kUsage;
+        return 1;
+      }
+      api = perfcattle::gpu_backend_name(backend);
     } else {
       std::cerr << "gpu_capture: unknown argument: " << arg << "\n" << kUsage;
       return 1;
@@ -201,6 +222,7 @@ int capture_main(int argc, char** argv) {
   perfcattle::TargetLaunchOptions launch_options;
   launch_options.hook_dll = hook_path;
   launch_options.handshake_timeout_ms = timeout_ms;
+  launch_options.api = api;
 
   perfcattle::TargetSession session;
   const int launch = perfcattle::launch_d3d11_target(
@@ -298,6 +320,9 @@ int capture_main(int argc, char** argv) {
 int main(int argc, char** argv) {
   if (argc == 2 && std::string(argv[1]) == "--probe-d3d11") {
     return probe_d3d11();
+  }
+  if (argc == 2 && std::string(argv[1]) == "--probe-d3d12") {
+    return probe_d3d12();
   }
   return capture_main(argc, argv);
 }

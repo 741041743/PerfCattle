@@ -414,3 +414,16 @@ def test_native_generated_fixture_validates_and_summarizes():
         "device_id": 0x2484,
         "description": "Synthetic GPU",
     }
+
+
+def test_d3d12_capture_validates_and_summarizes():
+    doc = make_document()
+    doc["api"] = "d3d12"
+    doc["resources"].append(
+        {"id": 3, "kind": "pipeline_state", "name": "pso", "details": {}}
+    )
+    assert validate_capture(doc) == []
+    require_valid_capture(doc)
+    summary = summarize_capture(doc)
+    assert summary["api"] == "d3d12"
+    assert summary["resource_counts"]["pipeline_state"] == 1

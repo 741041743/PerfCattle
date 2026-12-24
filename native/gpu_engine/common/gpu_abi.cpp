@@ -1,6 +1,7 @@
 #include "perfcattle_gpu.h"
 
 #include "d3d11_replay.h"
+#include "gpu_api.h"
 #include "result.h"
 #include "target_process.h"
 
@@ -20,6 +21,8 @@
 #  define NOMINMAX
 #  include <windows.h>
 #  include <d3d11.h>
+#  include <d3d12.h>
+#  include <dxgi1_4.h>
 #endif
 
 namespace {
@@ -111,6 +114,26 @@ bool parse_start_options(const char* options_json,
         out.handshake_timeout_ms = static_cast<uint32_t>(raw);
       }
     }
+    if (parsed.contains("api")) {
+      const nlohmann::json& value = parsed.at("api");
+      if (!value.is_string()) {
+        error = "invalid options_json: api must be a string";
+        return false;
+      }
+      const std::string requested = value.get<std::string>();
+      if (requested.empty()) {
+        error = "invalid options_json: api must not be empty";
+        return false;
+      }
+      perfcattle::GpuBackend backend = perfcattle::GpuBackend::D3D11;
+      std::string api_error;
+      if (!perfcattle::resolve_gpu_backend_option(requested, backend,
+                                                  api_error)) {
+        error = "invalid options_json: " + api_error;
+        return false;
+      }
+      out.api = perfcattle::gpu_backend_name(backend);
+    }
     if (parsed.contains("hook_dll")) {
       const nlohmann::json& value = parsed.at("hook_dll");
       if (!value.is_string()) {
@@ -182,6 +205,67 @@ PC_EXPORT int pc_gpu_probe_d3d11(void) {
   return PC_ERR_UNAVAILABLE;
 #else
   perfcattle::set_last_error("D3D11 probing is only supported on Windows");
+  return PC_ERR_UNAVAILABLE;
+#endif
+}
+
+PC_EXPORT int pc_gpu_probe_d3d12(void) {
+#ifdef _WIN32
+  auto try_create = [](IUnknown* adapter, HRESULT* out_hr) -> bool {
+    ID3D12Device* device = nullptr;
+    const HRESULT hr = D3D12CreateDevice(
+        adapter, D3D_FEATURE_LEVEL_11_0, IID_ID3D12Device,
+        reinterpret_cast<void**>(&device));
+    if (out_hr != nullptr) {
+      *out_hr = hr;
+    }
+    if (device != nullptr) {
+      device->Release();
+    }
+    return SUCCEEDED(hr) && device != nullptr;
+  };
+
+  HRESULT hardware_hr = E_FAIL;
+  if (try_create(nullptr, &hardware_hr)) {
+    perfcattle::clear_last_error();
+    return PC_OK;
+  }
+  HRESULT warp_hr = E_FAIL;
+  IDXGIFactory4* factory = nullptr;
+  if (SUCCEEDED(CreateDXGIFactory1(IID_IDXGIFactory4,
+                                   reinterpret_cast<void**>(&factory))) &&
+      factory != nullptr) {
+    IDXGIAdapter1* warp_adapter = nullptr;
+    if (SUCCEEDED(factory->EnumWarpAdapter(
+            IID_IDXGIAdapter1, reinterpret_cast<void**>(&warp_adapter))) &&
+        warp_adapter != nullptr) {
+      ID3D12Device* device = nullptr;
+      warp_hr = D3D12CreateDevice(
+          warp_adapter, D3D_FEATURE_LEVEL_11_0, IID_ID3D12Device,
+          reinterpret_cast<void**>(&device));
+      if (SUCCEEDED(warp_hr) && device != nullptr) {
+        device->Release();
+        warp_adapter->Release();
+        factory->Release();
+        perfcattle::clear_last_error();
+        return PC_OK;
+      }
+      if (device != nullptr) {
+        device->Release();
+      }
+      warp_adapter->Release();
+    }
+    factory->Release();
+  }
+
+  std::ostringstream message;
+  message << "D3D12 device creation failed: hardware HRESULT="
+          << format_hresult(hardware_hr)
+          << ", WARP HRESULT=" << format_hresult(warp_hr);
+  perfcattle::set_last_error(message.str());
+  return PC_ERR_UNAVAILABLE;
+#else
+  perfcattle::set_last_error("D3D12 probing is only supported on Windows");
   return PC_ERR_UNAVAILABLE;
 #endif
 }

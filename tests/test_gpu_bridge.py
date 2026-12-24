@@ -22,6 +22,7 @@ from perfcattle.gpu.bridge import (
     CLIRunner,
     GpuBridgeError,
     NativeGpuBridge,
+    PC_ERR_INVALID_ARGUMENT,
     SubprocessResult,
 )
 from perfcattle.gpu.controller import (
@@ -2055,3 +2056,116 @@ def test_real_native_desktop_frame_capture_e2e(tmp_path):
         assert gpu_entries[0]["complete"] is True
     finally:
         service.gpu_shutdown()
+
+
+# ------------------------------------------------- D3D12 API selection tests
+
+
+@pytest.mark.parametrize(
+    "requested,expected,flag",
+    [
+        ("d3d12", "d3d12", "--probe-d3d12"),
+        ("D3D12", "d3d12", "--probe-d3d12"),
+        ("d3d11", "d3d11", "--probe-d3d11"),
+    ],
+)
+def test_probe_supports_d3d12_cli_flag(tmp_path, requested, expected, flag):
+    marker = tmp_path / "probe_d3d12_args.txt"
+    script = write_script(
+        tmp_path,
+        "probe_d3d12.py",
+        "import json, sys; open({!r}, 'w', encoding='utf-8').write(' '.join(sys.argv[1:])); "
+        "print(json.dumps({{'available': True}}))".format(str(marker)),
+    )
+    bridge = _probe_bridge(script)
+    assert bridge.probe(requested) == {"available": True, "api": expected}
+    assert flag in marker.read_text(encoding="utf-8")
+
+
+def test_probe_rejects_unsupported_apis_explicitly(tmp_path):
+    bridge = _probe_bridge([sys.executable, "-c", "pass"])
+    for api in ("gles", "vulkan", "metal", "unknown"):
+        with pytest.raises(GpuBridgeError) as excinfo:
+            bridge.probe(api)
+        assert excinfo.value.code == PC_ERR_INVALID_ARGUMENT
+        assert "unsupported" in str(excinfo.value)
+
+
+def test_bridge_start_capture_passes_d3d12_api_option(tmp_path):
+    library = _FakeLibrary()
+    bridge = NativeGpuBridge(library=library, env={})
+    session = bridge.start_capture(
+        "game.exe", "", tmp_path / "out", {"api": " D3D12 "}
+    )
+    assert session == 42
+    assert json.loads(library.calls[0][4]) == {"api": "d3d12"}
+
+
+@pytest.mark.parametrize("bad_api", ["gles", "vulkan", "metal", "", 5])
+def test_bridge_rejects_unsupported_or_invalid_api_before_native_call(
+    tmp_path, bad_api
+):
+    library = _FakeLibrary()
+    bridge = NativeGpuBridge(library=library, env={})
+    with pytest.raises(GpuBridgeError) as excinfo:
+        bridge.start_capture("game.exe", "", tmp_path / "out", {"api": bad_api})
+    assert excinfo.value.code == PC_ERR_INVALID_ARGUMENT
+    assert library.calls == []
+
+
+def test_controller_start_passes_d3d12_api_and_normalizes(tmp_path):
+    controller, bridge, events, exe, hook, out_dir, options = _controller_env(
+        tmp_path
+    )
+    session = controller.start_desktop_capture(
+        str(exe), "", {**options, "api": " D3D12 "}
+    )
+    try:
+        assert session.options["api"] == "d3d12"
+        start_call = bridge.calls[0]
+        assert start_call[0] == "start"
+        assert start_call[4]["api"] == "d3d12"
+    finally:
+        controller.shutdown()
+
+
+@pytest.mark.parametrize("bad_api", ["gles", "vulkan", "metal", "opengl"])
+def test_controller_rejects_unsupported_api_explicitly(tmp_path, bad_api):
+    controller, bridge, events, exe, hook, out_dir, options = _controller_env(
+        tmp_path
+    )
+    with pytest.raises(GpuBridgeError) as excinfo:
+        controller.start_desktop_capture(
+            str(exe), "", {**options, "api": bad_api}
+        )
+    assert "unsupported GPU API" in str(excinfo.value)
+    assert excinfo.value.code == PC_ERR_INVALID_ARGUMENT
+    assert not [call for call in bridge.calls if call[0] == "start"]
+    assert any(kind == "error" for kind, _ in events)
+
+
+def test_controller_capture_desktop_frame_rejects_unsupported_api(tmp_path):
+    controller, bridge, events, exe, hook, out_dir, options = _controller_env(
+        tmp_path
+    )
+    with pytest.raises(GpuBridgeError, match="unsupported GPU API"):
+        controller.capture_desktop_frame(
+            str(exe),
+            "",
+            frames=1,
+            timeout=1.0,
+            options={**options, "api": "vulkan"},
+        )
+    assert not [call for call in bridge.calls if call[0] == "start"]
+
+
+def test_controller_rejects_non_string_api_option(tmp_path):
+    controller, bridge, events, exe, hook, out_dir, options = _controller_env(
+        tmp_path
+    )
+    with pytest.raises(GpuBridgeError) as excinfo:
+        controller.start_desktop_capture(
+            str(exe), "", {**options, "api": 12}
+        )
+    assert excinfo.value.code == PC_ERR_INVALID_ARGUMENT
+    assert not [call for call in bridge.calls if call[0] == "start"]

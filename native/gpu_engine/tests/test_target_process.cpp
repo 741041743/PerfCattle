@@ -441,6 +441,11 @@ TEST(TargetProcessAbi, StartTriggerStopRoundTrip) {
   EXPECT_TRUE(process_terminated(record.pid));
 }
 
+TEST(TargetProcessAbi, ProbeD3d12ReportsAvailableOnWindows) {
+  EXPECT_EQ(pc_gpu_probe_d3d12(), PC_OK) << pc_gpu_last_error();
+  EXPECT_STREQ(pc_gpu_last_error(), "");
+}
+
 TEST(TargetProcessAbi, StartCaptureRejectsInvalidOptionsJson) {
   const std::string exe = helper_exe_path().string();
   const char* invalid_options[] = {
@@ -449,6 +454,11 @@ TEST(TargetProcessAbi, StartCaptureRejectsInvalidOptionsJson) {
       "{\"handshake_timeout_ms\": \"fast\"}",
       "{\"handshake_timeout_ms\": -5}",
       "{\"handshake_timeout_ms\": 1.5}",
+      "{\"api\": 5}",
+      "{\"api\": \"\"}",
+      "{\"api\": \"gles\"}",
+      "{\"api\": \"vulkan\"}",
+      "{\"api\": \"metal\"}",
   };
 
   for (const char* options : invalid_options) {

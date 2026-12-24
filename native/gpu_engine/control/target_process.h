@@ -27,6 +27,10 @@ struct TargetSession {
 
 struct TargetLaunchOptions {
   uint32_t handshake_timeout_ms = 5000;
+  /* Desktop capture backend ("d3d11" or "d3d12"). Written into the target
+   * environment as PERFCATTLE_GPU_API; defaults to "d3d11" for backward
+   * compatibility. Unsupported values are rejected with an explicit error. */
+  std::string api = "d3d11";
   /* When non-empty, the DLL is injected into the suspended target with
    * LoadLibraryW before the main thread is resumed. The target's hook worker
    * must send Ready on the control pipe before the main thread starts. An

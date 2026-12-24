@@ -18,7 +18,11 @@ from pathlib import Path
 
 from logzero import logger
 
-from perfcattle.gpu.bridge import GpuBridgeError, NativeGpuBridge
+from perfcattle.gpu.bridge import (
+    GpuBridgeError,
+    NativeGpuBridge,
+    PC_ERR_INVALID_ARGUMENT,
+)
 from perfcattle.gpu.schema import (
     CAPTURE_SIDECAR_FILENAME,
     CaptureSchemaError,
@@ -232,6 +236,25 @@ class GpuCaptureController:
     # ------------------------------------------------------------ session
 
     @staticmethod
+    def _validate_api(options: dict) -> str | None:
+        if "api" not in options or options["api"] is None:
+            return None
+        value = options["api"]
+        if not isinstance(value, str):
+            raise GpuBridgeError(
+                "invalid GPU option api: must be a string",
+                code=PC_ERR_INVALID_ARGUMENT,
+            )
+        normalized = value.strip().lower()
+        if normalized not in ("d3d11", "d3d12"):
+            raise GpuBridgeError(
+                "unsupported GPU API for Windows desktop capture: {!r} "
+                "(supported: 'd3d11', 'd3d12')".format(value),
+                code=PC_ERR_INVALID_ARGUMENT,
+            )
+        return normalized
+
+    @staticmethod
     def _validate_frames(value) -> int:
         if isinstance(value, bool) or not isinstance(value, int):
             raise ValueError("frames must be a positive integer")
@@ -289,6 +312,9 @@ class GpuCaptureController:
                     "GPU target executable not found: {}".format(exe_text)
                 )
             frames = self._validate_frames(opts.get("frames", 1))
+            api = self._validate_api(opts)
+            if api is not None:
+                opts["api"] = api
             output_dir = opts.get("output_dir") or opts.get("output_path")
             if output_dir is not None and str(output_dir).strip():
                 output_dir = os.path.abspath(
