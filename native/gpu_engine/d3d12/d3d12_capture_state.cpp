@@ -353,7 +353,8 @@ uint64_t D3D12CaptureState::start_event_locked(
 }
 
 void D3D12CaptureState::record_clear_rtv(uint64_t command_list, uint32_t rtv_id,
-                                         const float color[4]) {
+                                         const float color[4],
+                                         uint32_t num_rects) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!active_ || !writer_) {
     return;
@@ -366,6 +367,7 @@ void D3D12CaptureState::record_clear_rtv(uint64_t command_list, uint32_t rtv_id,
     color_array.push_back(color != nullptr ? color[i] : 0.0f);
   }
   details["color"] = std::move(color_array);
+  details["num_rects"] = num_rects;
   (void)start_event_locked("clear", "ClearRenderTargetView",
                            std::move(details));
 }

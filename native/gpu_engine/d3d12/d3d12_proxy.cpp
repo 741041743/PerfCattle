@@ -79,6 +79,7 @@ constexpr size_t kDevSlotCreateGraphicsPipelineState = 10u;
 constexpr size_t kDevSlotCreateComputePipelineState = 11u;
 constexpr size_t kDevSlotCreateCommandList = 12u;
 constexpr size_t kDevSlotCreateDescriptorHeap = 14u;
+constexpr size_t kDevSlotGetDescriptorHandleIncrementSize = 15u;
 constexpr size_t kDevSlotCreateRootSignature = 16u;
 constexpr size_t kDevSlotCreateRenderTargetView = 20u;
 constexpr size_t kDevSlotCreateDepthStencilView = 21u;
@@ -209,7 +210,8 @@ using ClearDepthStencilViewFn = void(STDMETHODCALLTYPE*)(
     ID3D12GraphicsCommandList*, D3D12_CPU_DESCRIPTOR_HANDLE,
     D3D12_CLEAR_FLAGS, FLOAT, UINT8);
 using ClearRenderTargetViewFn = void(STDMETHODCALLTYPE*)(
-    ID3D12GraphicsCommandList*, D3D12_CPU_DESCRIPTOR_HANDLE, const FLOAT[4]);
+    ID3D12GraphicsCommandList*, D3D12_CPU_DESCRIPTOR_HANDLE, const FLOAT[4],
+    UINT, const D3D12_RECT*);
 using BeginRenderPassFn = void(STDMETHODCALLTYPE*)(
     ID3D12GraphicsCommandList*, UINT,
     const D3D12_RENDER_PASS_RENDER_TARGET_DESC*,
@@ -286,6 +288,42 @@ uint32_t find_descriptor_id(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
   }
   return global_d3d12_capture_state().find_resource(
       static_cast<uint64_t>(handle.ptr));
+}
+
+std::atomic<UINT> g_rtv_descriptor_increment{0};
+
+std::vector<uint32_t> resolve_render_target_ids(
+    UINT num_rtvs, const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs,
+    BOOL single_handle_range) {
+  std::vector<uint32_t> ids;
+  ids.reserve(num_rtvs);
+  if (rtvs == nullptr) {
+    ids.assign(num_rtvs, 0u);
+    return ids;
+  }
+  if (!single_handle_range) {
+    for (UINT i = 0; i < num_rtvs; ++i) {
+      ids.push_back(find_descriptor_id(rtvs[i]));
+    }
+    return ids;
+  }
+  // With RTsSingleHandleToDescriptorRange only rtvs[0] is valid; the remaining
+  // descriptors are contiguous at rtvs[0] + i * RTV increment size. Never read
+  // rtvs[1..] in this mode.
+  const UINT increment = g_rtv_descriptor_increment.load(
+      std::memory_order_acquire);
+  for (UINT i = 0; i < num_rtvs; ++i) {
+    if (i == 0) {
+      ids.push_back(find_descriptor_id(rtvs[0]));
+    } else if (increment != 0u) {
+      D3D12_CPU_DESCRIPTOR_HANDLE handle = rtvs[0];
+      handle.ptr += static_cast<SIZE_T>(i) * increment;
+      ids.push_back(find_descriptor_id(handle));
+    } else {
+      ids.push_back(0u);
+    }
+  }
+  return ids;
 }
 
 const char* dimension_name(D3D12_RESOURCE_DIMENSION dimension) noexcept {
@@ -538,13 +576,18 @@ HRESULT STDMETHODCALLTYPE Hook_CreateCommandList(
   if (SUCCEEDED(hr) && ppCommandList != nullptr &&
       *ppCommandList != nullptr) {
     try {
+      const uint32_t initial_pipeline_id = find_id_lockedless(initial_state);
       nlohmann::json details = nlohmann::json::object();
       details["type"] = static_cast<uint32_t>(type);
       details["node_mask"] = node_mask;
       details["command_allocator"] = find_id_lockedless(allocator);
-      details["initial_pipeline_state"] = find_id_lockedless(initial_state);
+      details["initial_pipeline_state"] = initial_pipeline_id;
       register_device_child(*ppCommandList, "command_list", "graphics_list",
                             std::move(details));
+      if (initial_pipeline_id != 0u) {
+        global_d3d12_capture_state().bind_pipeline_state(
+            d3d12_pointer_key(*ppCommandList), initial_pipeline_id);
+      }
       d3d12_install_command_list_hooks(
           reinterpret_cast<ID3D12GraphicsCommandList*>(*ppCommandList));
     } catch (...) {
@@ -902,15 +945,8 @@ void STDMETHODCALLTYPE Hook_OMSetRenderTargets(
   }
   g_orig_om_set_render_targets(self, num_rtvs, rtvs, single_handle_range, dsv);
   try {
-    std::vector<uint32_t> ids;
-    ids.reserve(num_rtvs);
-    for (UINT i = 0; i < num_rtvs; ++i) {
-      if (rtvs == nullptr) {
-        ids.push_back(0u);
-      } else {
-        ids.push_back(find_descriptor_id(rtvs[i]));
-      }
-    }
+    const std::vector<uint32_t> ids = resolve_render_target_ids(
+        num_rtvs, rtvs, single_handle_range);
     const uint32_t dsv_id =
         dsv != nullptr ? find_descriptor_id(*dsv) : 0u;
     global_d3d12_capture_state().bind_render_targets(
@@ -936,14 +972,14 @@ void STDMETHODCALLTYPE Hook_ClearDepthStencilView(
 
 void STDMETHODCALLTYPE Hook_ClearRenderTargetView(
     ID3D12GraphicsCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
-    const FLOAT color[4]) {
+    const FLOAT color[4], UINT num_rects, const D3D12_RECT* rects) {
   if (g_orig_clear_rtv == nullptr) {
     return;
   }
-  g_orig_clear_rtv(self, rtv, color);
+  g_orig_clear_rtv(self, rtv, color, num_rects, rects);
   try {
     global_d3d12_capture_state().record_clear_rtv(
-        d3d12_pointer_key(self), find_descriptor_id(rtv), color);
+        d3d12_pointer_key(self), find_descriptor_id(rtv), color, num_rects);
   } catch (...) {
   }
 }
@@ -1048,6 +1084,26 @@ HRESULT STDMETHODCALLTYPE Hook_SwapChainGetBuffer(IDXGISwapChain* self,
 
 /* -------------------------------------------------------- factory hooks */
 
+bool is_d3d12_creation_device(IUnknown* device) {
+  if (device == nullptr) {
+    return false;
+  }
+  void* queried = nullptr;
+  if (SUCCEEDED(device->QueryInterface(
+          IID_ID3D12CommandQueue, &queried)) && queried != nullptr) {
+    static_cast<IUnknown*>(queried)->Release();
+    return true;
+  }
+  queried = nullptr;
+  if (SUCCEEDED(device->QueryInterface(
+          IID_ID3D12Device, reinterpret_cast<void**>(&queried))) &&
+      queried != nullptr) {
+    static_cast<IUnknown*>(queried)->Release();
+    return true;
+  }
+  return false;
+}
+
 HRESULT STDMETHODCALLTYPE Hook_CreateSwapChain(IDXGIFactory* self,
                                                IUnknown* device,
                                                DXGI_SWAP_CHAIN_DESC* desc,
@@ -1060,7 +1116,8 @@ HRESULT STDMETHODCALLTYPE Hook_CreateSwapChain(IDXGIFactory* self,
     SuppressGuard guard;
     hr = g_orig_create_swapchain(self, device, desc, ppSwapChain);
   }
-  if (SUCCEEDED(hr) && ppSwapChain != nullptr && *ppSwapChain != nullptr) {
+  if (SUCCEEDED(hr) && ppSwapChain != nullptr && *ppSwapChain != nullptr &&
+      is_d3d12_creation_device(device)) {
     try {
       d3d12_install_swapchain_hooks(*ppSwapChain);
     } catch (...) {
@@ -1084,7 +1141,8 @@ HRESULT STDMETHODCALLTYPE Hook_CreateSwapChainForHwnd(
         self, device, hwnd, desc, fullscreen_desc, restrict_output,
         ppSwapChain);
   }
-  if (SUCCEEDED(hr) && ppSwapChain != nullptr && *ppSwapChain != nullptr) {
+  if (SUCCEEDED(hr) && ppSwapChain != nullptr && *ppSwapChain != nullptr &&
+      is_d3d12_creation_device(device)) {
     try {
       d3d12_install_swapchain_hooks(*ppSwapChain);
     } catch (...) {
@@ -1105,7 +1163,8 @@ HRESULT STDMETHODCALLTYPE Hook_CreateSwapChainForComposition(
     hr = g_orig_create_swapchain_for_composition(
         self, device, desc, restrict_output, ppSwapChain);
   }
-  if (SUCCEEDED(hr) && ppSwapChain != nullptr && *ppSwapChain != nullptr) {
+  if (SUCCEEDED(hr) && ppSwapChain != nullptr && *ppSwapChain != nullptr &&
+      is_d3d12_creation_device(device)) {
     try {
       d3d12_install_swapchain_hooks(*ppSwapChain);
     } catch (...) {
@@ -1205,6 +1264,12 @@ void d3d12_restore_object_hooks() {
             "failed to restore vtable for object at " + pointer_text(object) +
             ": memory is no longer writable");
       }
+    } else if (current != it->second.original_vtable) {
+      // The address was freed/reused or another component replaced the vptr;
+      // the object is no longer ours, so do not write to it.
+      record_d3d12_teardown_warning(
+          "skipped restoring vtable for object at " + pointer_text(object) +
+          ": vptr is no longer owned by PerfCattle");
     }
     ++it;
   }
@@ -1222,8 +1287,12 @@ size_t d3d12_verify_object_vtables_restored() {
           ": memory is no longer accessible");
       continue;
     }
-    if (current != entry.second.original_vtable) {
+    if (current == entry.second.hooked_vtable) {
       ++mismatches;
+    } else if (current != entry.second.original_vtable) {
+      record_d3d12_teardown_warning(
+          "skipped verifying vtable for object at " + pointer_text(object) +
+          ": vptr is no longer owned by PerfCattle");
     }
   }
   return mismatches;
@@ -1320,6 +1389,13 @@ void d3d12_install_device_hooks(ID3D12Device* device) {
           device, kDeviceLevels,
           sizeof(kDeviceLevels) / sizeof(kDeviceLevels[0]), kDeviceBaseSlots,
           "ID3D12Device");
+  if (kDevSlotGetDescriptorHandleIncrementSize < selection.slots) {
+    const UINT increment =
+        device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    if (increment != 0u) {
+      g_rtv_descriptor_increment.store(increment, std::memory_order_release);
+    }
+  }
   if (g_orig_create_queue == nullptr &&
       kDevSlotCreateCommandQueue < selection.slots) {
     g_orig_create_queue = reinterpret_cast<CreateCommandQueueFn>(
@@ -1652,11 +1728,12 @@ void d3d12_record_device_adapter(ID3D12Device* device) {
         factory != nullptr) {
       for (UINT index = 0;; ++index) {
         IDXGIAdapter1* adapter = nullptr;
-        if (factory->EnumAdapters1(index, &adapter) == DXGI_ERROR_NOT_FOUND) {
+        const HRESULT enum_hr = factory->EnumAdapters1(index, &adapter);
+        if (enum_hr == DXGI_ERROR_NOT_FOUND) {
           break;
         }
-        if (adapter == nullptr) {
-          continue;
+        if (FAILED(enum_hr) || adapter == nullptr) {
+          break;
         }
         DXGI_ADAPTER_DESC1 desc{};
         bool matched = false;

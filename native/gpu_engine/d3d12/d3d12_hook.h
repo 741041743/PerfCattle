@@ -50,6 +50,7 @@ class D3D12PatchRegistry {
   bool patch_iat_slot(ULONGLONG* slot, void* original, void* replacement);
   bool patch_export_rva(DWORD* entry, DWORD original_rva, DWORD patched_rva);
   void restore();
+  void reset_patch_records();
   size_t verify_restored() const;
   size_t iat_patch_count() const;
   size_t export_patch_count() const;

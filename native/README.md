@@ -434,7 +434,9 @@ validate the same values and raise an explicit unsupported-API error otherwise.
 ### Hook scope (observation only)
 
 Every hook calls the real implementation first and never changes arguments or
-return values except for forwarding through the saved real function:
+return values except for forwarding through the saved real function (all
+parameters, including `ClearRenderTargetView`'s `NumRects`/rect list and
+`OMSetRenderTargets`'s `RTsSingleHandleToDescriptorRange` flag, are preserved):
 
 - `D3D12CreateDevice`, `CreateDXGIFactory` / `CreateDXGIFactory1` /
   `CreateDXGIFactory2` (IAT + EAT redirection; both named and ordinal imports
@@ -468,15 +470,26 @@ DXGI (`IDXGIDevice` when available, otherwise `GetAdapterLuid` matched against
 
 ### Limitations
 
-- Only `D3D12CreateDevice` and DXGI factory/swapchain objects created through
-  imports resolved before injection are observed. Direct `GetProcAddress` after
-  injection, dynamically loaded modules after injection, and
-  `CreateCommittedResource1/2`/placed or reserved resources are not
+- Requires Windows 10 (build 19041+) with the Windows 10/11 SDK headers and
+  libraries (`d3d12.h`, `dxgi1_6.h`, `d3d12.lib`, `dxgi.lib`); this build uses
+  the 10.0.22621 SDK.
+- Only the base `D3D12CreateDevice` path and DXGI factory/swapchain objects
+  created through imports resolved before injection are observed. Direct
+  `GetProcAddress` after injection, dynamically loaded modules after injection,
+  and `CreateCommittedResource1/2`/placed or reserved resources are not
   intercepted in this slice; `CreateHeap`/descriptor copies are not tracked.
+  Swapchain hooks are installed only when the creation device is a D3D12
+  command queue/device, so a D3D11 application is not captured as D3D12.
+- Hardware device creation is preferred with WARP (`IDXGIFactory4::EnumWarpAdapter`)
+  fallback in both the probe and the `D3D12CreateDevice` hook path; captures
+  work under WARP and hardware adapters.
 - D3D12 command-list bindings are tracked per list pointer and cleared on
-  `Reset`. Resources/bindings created before Trigger are flushed at capture
-  start; one capture per process is supported (a second Trigger is rejected
-  explicitly).
+  `Reset` (the initial PSO passed to `CreateCommandList` is bound at creation).
+  `ClearRenderTargetView` forwards and records `NumRects` and the rect list;
+  `OMSetRenderTargets` resolves contiguous descriptor handles when
+  `RTsSingleHandleToDescriptorRange` is set. Resources/bindings created before
+  Trigger are flushed at capture start; one capture per process is supported (a
+  second Trigger is rejected explicitly).
 - Descriptor views are keyed by their CPU descriptor handle address captured at
   `CreateRenderTargetView`/`CreateDepthStencilView`; descriptors copied to
   other handles are not correlated.
@@ -486,9 +499,13 @@ DXGI (`IDXGIDevice` when available, otherwise `GetAdapterLuid` matched against
   and a `D3D12 GPU command replay is not supported for capture format v1`
   warning.
 - Teardown on Stop or pipe loss restores IAT/EAT patches and interposed vtables
-  (idempotent, VirtualQuery-guarded; stale freed objects/modules are skipped
-  with recorded warnings). Copied vtables/trampolines stay allocated for the
-  process lifetime so in-flight calls remain safe.
+  (idempotent, VirtualQuery-guarded). Stale freed objects/modules are skipped
+  with recorded warnings; an object whose vptr was freed/reused or replaced
+  externally is never overwritten, and verification only fails for objects
+  still pointing at the hooked table. Function-hook restore resets the install
+  flag and patch records so install/restore/re-install stays consistent. Copied
+  vtables/trampolines stay allocated for the process lifetime so in-flight
+  calls remain safe.
 
 ## Configure, build, and test (used by later tasks)
 

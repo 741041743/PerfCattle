@@ -174,7 +174,7 @@ TEST(D3D12CaptureState, ClearDrawPresentRecordsBoundStateAndCompletes) {
   ASSERT_TRUE(state.begin_capture(1u)) << state.last_error();
 
   const float color[4] = {0.1f, 0.2f, 0.3f, 1.0f};
-  state.record_clear_rtv(cmd_key, rtv_id, color);
+  state.record_clear_rtv(cmd_key, rtv_id, color, 1u);
   state.record_draw(cmd_key, "DrawInstanced", 3u, 0u, 0u, 0u, 0, 1u, 0u);
   state.record_execute_command_lists(queue_key, {cmd_id});
   state.record_present(swap_id, 1u, 0u);
@@ -212,6 +212,7 @@ TEST(D3D12CaptureState, ClearDrawPresentRecordsBoundStateAndCompletes) {
   ASSERT_EQ(clear_color.size(), 4u);
   EXPECT_NEAR(clear_color[0].get<float>(), 0.1f, 1e-6f);
   EXPECT_NEAR(clear_color[3].get<float>(), 1.0f, 1e-6f);
+  EXPECT_EQ(clear.details.value("num_rects", 0u), 1u);
 
   const EventRecord& draw = doc.events[1];
   ASSERT_EQ(draw.kind, "draw");

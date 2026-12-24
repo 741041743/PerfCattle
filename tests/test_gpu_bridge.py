@@ -2084,7 +2084,7 @@ def test_probe_supports_d3d12_cli_flag(tmp_path, requested, expected, flag):
 
 def test_probe_rejects_unsupported_apis_explicitly(tmp_path):
     bridge = _probe_bridge([sys.executable, "-c", "pass"])
-    for api in ("gles", "vulkan", "metal", "unknown"):
+    for api in ("gles", "vulkan", "metal", "unknown", "   "):
         with pytest.raises(GpuBridgeError) as excinfo:
             bridge.probe(api)
         assert excinfo.value.code == PC_ERR_INVALID_ARGUMENT
@@ -2101,7 +2101,7 @@ def test_bridge_start_capture_passes_d3d12_api_option(tmp_path):
     assert json.loads(library.calls[0][4]) == {"api": "d3d12"}
 
 
-@pytest.mark.parametrize("bad_api", ["gles", "vulkan", "metal", "", 5])
+@pytest.mark.parametrize("bad_api", ["gles", "vulkan", "metal", "", "   ", 5])
 def test_bridge_rejects_unsupported_or_invalid_api_before_native_call(
     tmp_path, bad_api
 ):
@@ -2129,7 +2129,7 @@ def test_controller_start_passes_d3d12_api_and_normalizes(tmp_path):
         controller.shutdown()
 
 
-@pytest.mark.parametrize("bad_api", ["gles", "vulkan", "metal", "opengl"])
+@pytest.mark.parametrize("bad_api", ["gles", "vulkan", "metal", "opengl", "   "])
 def test_controller_rejects_unsupported_api_explicitly(tmp_path, bad_api):
     controller, bridge, events, exe, hook, out_dir, options = _controller_env(
         tmp_path

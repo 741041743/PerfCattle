@@ -88,7 +88,7 @@ class D3D12CaptureState {
 
   /* Event recording (no-ops unless a capture is active). */
   void record_clear_rtv(uint64_t command_list, uint32_t rtv_id,
-                        const float color[4]);
+                        const float color[4], uint32_t num_rects = 0);
   void record_clear_dsv(uint64_t command_list, uint32_t dsv_id, uint32_t flags,
                         float depth, uint8_t stencil);
   void record_draw(uint64_t command_list, const std::string& name,

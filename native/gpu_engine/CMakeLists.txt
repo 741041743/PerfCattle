@@ -468,6 +468,7 @@ if(BUILD_TESTING)
   add_dependencies(test_d3d12_e2e
     gpu_capture
     gpu_replay
+    d3d11_triangle
     d3d12_triangle
     perfcattle_gpu_hook
   )

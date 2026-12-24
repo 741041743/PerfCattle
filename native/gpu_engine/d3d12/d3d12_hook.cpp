@@ -600,6 +600,12 @@ void D3D12PatchRegistry::restore() {
   }
 }
 
+void D3D12PatchRegistry::reset_patch_records() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  iat_patches_.clear();
+  export_patches_.clear();
+}
+
 size_t D3D12PatchRegistry::verify_restored() const {
   std::lock_guard<std::mutex> lock(mutex_);
   size_t mismatches = 0;
@@ -751,6 +757,8 @@ bool d3d12_install_function_hooks(std::string* error) {
 void d3d12_restore_function_hooks() {
   std::lock_guard<std::mutex> lock(g_function_patch_mutex);
   g_patch_registry.restore();
+  g_patch_registry.reset_patch_records();
+  g_function_hooks_installed.store(false, std::memory_order_release);
   for (const EatTrampolinePage& page : g_eat_trampoline_pages) {
     if (page.address == nullptr || page.size == 0) {
       continue;

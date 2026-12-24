@@ -337,6 +337,7 @@ TEST_F(D3D12E2ECapture, CapturesAndReplayExportsFromSyntheticTriangle) {
   ASSERT_TRUE(color.is_array());
   ASSERT_EQ(color.size(), 4u);
   EXPECT_NEAR(color[0].get<float>(), 0.1f, 1e-5f);
+  EXPECT_EQ(clear.details.value("num_rects", 0u), 1u);
   const EventRecord& present =
       doc.events[static_cast<size_t>(present_index)];
   EXPECT_EQ(present.name, "Present");
@@ -496,6 +497,129 @@ TEST_F(D3D12E2ECapture, PipeDisconnectTearsDownHooksAndTargetExits) {
   ASSERT_NO_THROW(doc = CaptureReader::read(capture_dir));
   EXPECT_EQ(doc.api, perfcattle::Api::D3D12);
   EXPECT_FALSE(doc.complete);
+}
+
+TEST_F(D3D12E2ECapture, MultiFrameCaptureRecordsIndexedDrawAndDispatch) {
+  const std::filesystem::path dir = executable_dir();
+  const std::filesystem::path gpu_capture = dir / L"gpu_capture.exe";
+  const std::filesystem::path triangle = dir / L"d3d12_triangle.exe";
+  ASSERT_TRUE(std::filesystem::exists(gpu_capture)) << gpu_capture.string();
+  ASSERT_TRUE(std::filesystem::exists(triangle)) << triangle.string();
+
+  const std::wstring command =
+      quote_arg(gpu_capture) + L" --exe " + quote_arg(triangle) +
+      L" --output " + quote_arg(capture_dir) +
+      L" --api d3d12 --frames 2 --timeout-ms 15000";
+  const ProcessResult run =
+      run_and_wait(gpu_capture.wstring(), command, log_path, 60000);
+  ASSERT_TRUE(run.launched) << run.output;
+  ASSERT_FALSE(run.timed_out) << run.output;
+  ASSERT_EQ(run.exit_code, 0ul) << "gpu_capture output:\n" << run.output;
+
+  CaptureDocument doc;
+  ASSERT_NO_THROW(doc = CaptureReader::read(capture_dir))
+      << "gpu_capture output:\n"
+      << run.output;
+  EXPECT_TRUE(doc.complete) << nlohmann::json(doc.warnings).dump();
+
+  bool saw_draw_instanced = false;
+  bool saw_draw_indexed = false;
+  bool saw_dispatch = false;
+  for (const EventRecord& event : doc.events) {
+    if (event.kind == "draw" && event.name == "DrawInstanced") {
+      saw_draw_instanced = true;
+      EXPECT_GT(event.details.at("pipeline_state").get<uint32_t>(), 0u)
+          << event.details.dump();
+    }
+    if (event.kind == "draw" && event.name == "DrawIndexedInstanced") {
+      saw_draw_indexed = true;
+      EXPECT_EQ(event.details.at("index_count").get<uint32_t>(), 3u);
+      EXPECT_EQ(event.details.at("instance_count").get<uint32_t>(), 1u);
+      EXPECT_GT(event.details.at("pipeline_state").get<uint32_t>(), 0u)
+          << event.details.dump();
+    }
+    if (event.kind == "dispatch") {
+      saw_dispatch = true;
+      EXPECT_EQ(event.details.at("thread_group_count_x").get<uint32_t>(), 1u);
+      EXPECT_EQ(event.details.at("thread_group_count_y").get<uint32_t>(), 1u);
+      EXPECT_EQ(event.details.at("thread_group_count_z").get<uint32_t>(), 1u);
+      EXPECT_GT(event.details.at("pipeline_state").get<uint32_t>(), 0u)
+          << event.details.dump();
+    }
+  }
+  EXPECT_TRUE(saw_draw_instanced) << dump_events(doc);
+  EXPECT_TRUE(saw_draw_indexed) << dump_events(doc);
+  EXPECT_TRUE(saw_dispatch) << dump_events(doc);
+}
+
+TEST_F(D3D12E2ECapture, ForcedWarpStopTearsDownHooksAndFactoryCleanly) {
+  const std::filesystem::path dir = executable_dir();
+  const std::filesystem::path hook_dll = dir / L"perfcattle_gpu_hook.dll";
+  const std::filesystem::path triangle = dir / L"d3d12_triangle.exe";
+  ASSERT_TRUE(std::filesystem::exists(hook_dll)) << hook_dll.string();
+  ASSERT_TRUE(std::filesystem::exists(triangle)) << triangle.string();
+
+  const std::filesystem::path report_path =
+      unique_temp_path(L"perfcattle_d3d12_warp_report");
+  {
+    std::error_code ec;
+    std::filesystem::remove(report_path, ec);
+  }
+
+  ScopedEnvVar force_warp(L"PERFCATTLE_TEST_FORCE_WARP", L"1");
+  ScopedEnvVar stay_alive(L"PERFCATTLE_TEST_STAY_ALIVE_MS", L"8000");
+  ScopedEnvVar verify_teardown(L"PERFCATTLE_TEST_VERIFY_TEARDOWN", L"1");
+  ScopedEnvVar report_env(L"PERFCATTLE_TEST_TEARDOWN_REPORT",
+                          report_path.wstring());
+
+  perfcattle::TargetLaunchOptions options;
+  options.hook_dll = hook_dll;
+  options.handshake_timeout_ms = 5000u;
+  options.api = "d3d12";
+  perfcattle::TargetSession session;
+  ASSERT_EQ(perfcattle::launch_d3d11_target(
+                triangle.wstring(), L"", capture_dir, &session, options),
+            PC_OK)
+      << perfcattle::last_error();
+  ASSERT_EQ(perfcattle::trigger_target(session, 100u, 5000u), PC_OK)
+      << perfcattle::last_error();
+
+  Sleep(1200);
+  ASSERT_EQ(perfcattle::stop_target(session), PC_OK);
+
+  const std::string report = read_text_file(report_path);
+  std::error_code ec;
+  std::filesystem::remove(report_path, ec);
+  ASSERT_FALSE(report.empty())
+      << "WARP target did not write teardown verification report";
+  EXPECT_EQ(report.rfind("ok", 0), 0u) << "teardown report: " << report;
+
+  CaptureDocument doc;
+  ASSERT_NO_THROW(doc = CaptureReader::read(capture_dir));
+  EXPECT_EQ(doc.api, perfcattle::Api::D3D12);
+  EXPECT_FALSE(doc.complete);
+}
+
+TEST_F(D3D12E2ECapture, D3D12HooksAreNotInstalledForD3d11Target) {
+  const std::filesystem::path dir = executable_dir();
+  const std::filesystem::path gpu_capture = dir / L"gpu_capture.exe";
+  const std::filesystem::path triangle = dir / L"d3d11_triangle.exe";
+  ASSERT_TRUE(std::filesystem::exists(gpu_capture)) << gpu_capture.string();
+  ASSERT_TRUE(std::filesystem::exists(triangle)) << triangle.string();
+
+  // Reverse API-isolation: the D3D11 target renders normally under --api
+  // d3d12, but only D3D12 hooks are installed, so no capture may be produced.
+  const std::wstring command =
+      quote_arg(gpu_capture) + L" --exe " + quote_arg(triangle) +
+      L" --output " + quote_arg(capture_dir) +
+      L" --api d3d12 --frames 1 --timeout-ms 2000";
+  const ProcessResult run =
+      run_and_wait(gpu_capture.wstring(), command, log_path, 30000);
+  ASSERT_TRUE(run.launched) << run.output;
+  ASSERT_FALSE(run.timed_out) << run.output;
+  EXPECT_NE(run.exit_code, 0ul) << run.output;
+  EXPECT_FALSE(std::filesystem::exists(capture_dir / L"capture.json"))
+      << "D3D12 hooks were unexpectedly active for a D3D11-only target";
 }
 
 TEST_F(D3D12E2ECapture, D3D12HooksAreNotInstalledWhenApiIsD3d11) {

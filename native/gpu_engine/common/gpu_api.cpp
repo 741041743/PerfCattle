@@ -94,7 +94,7 @@ bool parse_gpu_backend(const std::string& name, GpuBackend& out) noexcept {
 
 bool resolve_gpu_backend_option(const std::string& requested,
                                 GpuBackend& out, std::string& error) {
-  if (normalized_name(requested).empty()) {
+  if (requested.empty()) {
     out = GpuBackend::D3D11;
     return true;
   }

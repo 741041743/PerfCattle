@@ -81,6 +81,12 @@ const char* const kPixelShaderSource =
     "  return float4(1.0f, 0.25f, 0.1f, 1.0f);\n"
     "}\n";
 
+const char* const kComputeShaderSource =
+    "[numthreads(1, 1, 1)]\n"
+    "void main(uint3 id : SV_DispatchThreadID) {\n"
+    "  id.x = id.x + 0;\n"
+    "}\n";
+
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
                              LPARAM lparam) {
   return DefWindowProcW(hwnd, message, wparam, lparam);
@@ -109,34 +115,57 @@ struct D3D12Resources {
   ID3D12Resource* backbuffers[kBackBufferCount] = {};
   ID3D12RootSignature* root_signature = nullptr;
   ID3D12PipelineState* pipeline_state = nullptr;
+  ID3D12PipelineState* compute_pipeline_state = nullptr;
+  ID3D12Resource* index_buffer = nullptr;
   ID3DBlob* vertex_blob = nullptr;
   ID3DBlob* pixel_blob = nullptr;
+  ID3DBlob* compute_blob = nullptr;
   UINT64 fence_value = 0;
   UINT rtv_descriptor_size = 0;
+  UINT frame_serial = 0;
 };
 
 bool create_device(D3D12Resources& res) {
   const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
-  HRESULT hr = D3D12CreateDevice(nullptr, level, IID_PPV_ARGS(&res.device));
-  if (SUCCEEDED(hr) && res.device != nullptr) {
-    return true;
+  const std::wstring force_warp_env =
+      get_env_wide(L"PERFCATTLE_TEST_FORCE_WARP");
+  const bool force_warp =
+      !force_warp_env.empty() && force_warp_env != L"0";
+  if (!force_warp) {
+    const HRESULT hr =
+        D3D12CreateDevice(nullptr, level, IID_PPV_ARGS(&res.device));
+    if (SUCCEEDED(hr) && res.device != nullptr) {
+      return true;
+    }
+    release_com(res.device);
   }
-  release_com(res.device);
-  // WARP fallback: enumerate the software adapter via IDXGIFactory4.
+  // WARP path: create the factory once and keep it in res until exit so the
+  // interposed factory stays alive across hook teardown.
+  if (res.factory == nullptr) {
+    const HRESULT factory_hr =
+        CreateDXGIFactory2(0, IID_PPV_ARGS(&res.factory));
+    if (FAILED(factory_hr) || res.factory == nullptr) {
+      std::fprintf(stderr,
+                   "d3d12_triangle: CreateDXGIFactory2 failed (hr=0x%08lx)\n",
+                   static_cast<unsigned long>(factory_hr));
+      return false;
+    }
+  }
   IDXGIFactory4* factory4 = nullptr;
-  hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory4));
+  HRESULT hr = res.factory->QueryInterface(IID_PPV_ARGS(&factory4));
   if (FAILED(hr) || factory4 == nullptr) {
-    std::fprintf(stderr, "d3d12_triangle: CreateDXGIFactory2 failed (hr=0x%08lx)\n",
+    std::fprintf(stderr,
+                 "d3d12_triangle: QI IDXGIFactory4 failed (hr=0x%08lx)\n",
                  static_cast<unsigned long>(hr));
     return false;
   }
   IDXGIAdapter1* warp_adapter = nullptr;
   hr = factory4->EnumWarpAdapter(IID_PPV_ARGS(&warp_adapter));
+  factory4->Release();
   if (SUCCEEDED(hr) && warp_adapter != nullptr) {
     hr = D3D12CreateDevice(warp_adapter, level, IID_PPV_ARGS(&res.device));
     warp_adapter->Release();
   }
-  factory4->Release();
   return SUCCEEDED(hr) && res.device != nullptr;
 }
 
@@ -195,11 +224,27 @@ bool render_frame(D3D12Resources& res) {
   const D3D12_CPU_DESCRIPTOR_HANDLE rtv = res.rtv_handles[index];
   res.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
   const float clear_color[4] = {0.1f, 0.2f, 0.3f, 1.0f};
-  res.list->ClearRenderTargetView(rtv, clear_color, 0, nullptr);
+  D3D12_RECT clear_rect{};
+  clear_rect.right = 128;
+  clear_rect.bottom = 128;
+  res.list->ClearRenderTargetView(rtv, clear_color, 1, &clear_rect);
   res.list->SetGraphicsRootSignature(res.root_signature);
   res.list->SetPipelineState(res.pipeline_state);
   res.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-  res.list->DrawInstanced(3, 1, 0, 0);
+  D3D12_INDEX_BUFFER_VIEW index_view{};
+  index_view.BufferLocation = res.index_buffer->GetGPUVirtualAddress();
+  index_view.SizeInBytes = 6;
+  index_view.Format = DXGI_FORMAT_R16_UINT;
+  res.list->IASetIndexBuffer(&index_view);
+  if ((res.frame_serial++ % 2u) == 0u) {
+    res.list->DrawInstanced(3, 1, 0, 0);
+  } else {
+    res.list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+  }
+  res.list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+  res.list->SetComputeRootSignature(res.root_signature);
+  res.list->SetPipelineState(res.compute_pipeline_state);
+  res.list->Dispatch(1, 1, 1);
   res.list->ResourceBarrier(1, &to_present);
   hr = res.list->Close();
   if (FAILED(hr)) {
@@ -281,13 +326,16 @@ int main() {
       break;
     }
 
-    hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&res.factory));
-    if (FAILED(hr) || res.factory == nullptr) {
-      std::fprintf(stderr,
-                   "d3d12_triangle: CreateDXGIFactory2 failed (hr=0x%08lx)\n",
-                   static_cast<unsigned long>(hr));
-      exit_code = 3;
-      break;
+    if (res.factory == nullptr) {
+      hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&res.factory));
+      if (FAILED(hr) || res.factory == nullptr) {
+        std::fprintf(stderr,
+                     "d3d12_triangle: CreateDXGIFactory2 failed "
+                     "(hr=0x%08lx)\n",
+                     static_cast<unsigned long>(hr));
+        exit_code = 3;
+        break;
+      }
     }
 
     DXGI_SWAP_CHAIN_DESC1 swap_desc{};
@@ -519,6 +567,72 @@ int main() {
       break;
     }
 
+    hr = D3DCompile(kComputeShaderSource, std::strlen(kComputeShaderSource),
+                    "cs", nullptr, nullptr, "main", "cs_5_0", 0, 0,
+                    &res.compute_blob, &error_blob);
+    if (FAILED(hr) || res.compute_blob == nullptr) {
+      std::fprintf(
+          stderr,
+          "d3d12_triangle: compute shader compile failed (hr=0x%08lx): %s\n",
+          static_cast<unsigned long>(hr),
+          error_blob != nullptr
+              ? static_cast<const char*>(error_blob->GetBufferPointer())
+              : "");
+      exit_code = 3;
+      break;
+    }
+    release_com(error_blob);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC compute_desc{};
+    compute_desc.pRootSignature = res.root_signature;
+    compute_desc.CS.pShaderBytecode = res.compute_blob->GetBufferPointer();
+    compute_desc.CS.BytecodeLength = res.compute_blob->GetBufferSize();
+    hr = res.device->CreateComputePipelineState(
+        &compute_desc, IID_PPV_ARGS(&res.compute_pipeline_state));
+    if (FAILED(hr) || res.compute_pipeline_state == nullptr) {
+      std::fprintf(
+          stderr,
+          "d3d12_triangle: CreateComputePipelineState failed (hr=0x%08lx)\n",
+          static_cast<unsigned long>(hr));
+      exit_code = 3;
+      break;
+    }
+
+    const uint16_t indices[3] = {0, 1, 2};
+    D3D12_HEAP_PROPERTIES upload_props{};
+    upload_props.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC index_desc{};
+    index_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    index_desc.Width = 64;
+    index_desc.Height = 1;
+    index_desc.DepthOrArraySize = 1;
+    index_desc.MipLevels = 1;
+    index_desc.Format = DXGI_FORMAT_UNKNOWN;
+    index_desc.SampleDesc.Count = 1;
+    index_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    hr = res.device->CreateCommittedResource(
+        &upload_props, D3D12_HEAP_FLAG_NONE, &index_desc,
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+        IID_PPV_ARGS(&res.index_buffer));
+    if (FAILED(hr) || res.index_buffer == nullptr) {
+      std::fprintf(stderr,
+                   "d3d12_triangle: index buffer creation failed "
+                   "(hr=0x%08lx)\n",
+                   static_cast<unsigned long>(hr));
+      exit_code = 3;
+      break;
+    }
+    void* mapped_indices = nullptr;
+    hr = res.index_buffer->Map(0, nullptr, &mapped_indices);
+    if (FAILED(hr) || mapped_indices == nullptr) {
+      std::fprintf(stderr,
+                   "d3d12_triangle: index buffer Map failed (hr=0x%08lx)\n",
+                   static_cast<unsigned long>(hr));
+      exit_code = 3;
+      break;
+    }
+    std::memcpy(mapped_indices, indices, sizeof(indices));
+    res.index_buffer->Unmap(0, nullptr);
+
     // Give the controller time to inject the hook DLL and send Trigger before
     // the first frame is rendered.
     Sleep(400);
@@ -630,9 +744,12 @@ int main() {
 
   release_com(error_blob);
   release_com(res.pipeline_state);
+  release_com(res.compute_pipeline_state);
+  release_com(res.index_buffer);
   release_com(res.root_signature);
   release_com(res.vertex_blob);
   release_com(res.pixel_blob);
+  release_com(res.compute_blob);
   release_com(res.fence);
   release_com(res.list);
   release_com(res.allocator);

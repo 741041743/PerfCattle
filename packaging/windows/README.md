@@ -191,7 +191,10 @@ distribution:
   format v1 event/resource records and JSON export contract as D3D11; no
   command replay or pixel readback), hooks `D3D12CreateDevice` / DXGI
   factories / swapchains / `ID3D12Device` / command list / command queue calls,
-  and reports explicit unsupported errors for unknown APIs. Vulkan, OpenGL and
+  and reports explicit unsupported errors for unknown APIs. D3D12 capture
+  requires a Windows 10/11 SDK build, supports hardware with WARP fallback, and
+  allows one capture per process (swapchain hooks only attach to D3D12
+  swapchains). Vulkan, OpenGL and
   GLES desktop capture are future phases and are not included in this package
   (Android Vulkan capture tooling is bundled separately for Android flows).
 * Capture is initiated from the desktop application; the hook DLL is injected
