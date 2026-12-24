@@ -13,10 +13,13 @@ from perfcattle.gpu.schema import (
     SUPPORTED_APIS,
     CaptureSchemaError,
     load_capture_json,
+    parse_capture_binary,
     require_valid_capture,
     summarize_capture,
     validate_capture,
+    validate_capture_files,
 )
+from tests.gpu_capture_helpers import encode_capture_binary, write_capture_files
 
 
 def make_document():
@@ -427,3 +430,102 @@ def test_d3d12_capture_validates_and_summarizes():
     summary = summarize_capture(doc)
     assert summary["api"] == "d3d12"
     assert summary["resource_counts"]["pipeline_state"] == 1
+
+
+# ------------------------------------------------ binary capture validation
+
+
+def test_parse_capture_binary_accepts_valid_capture():
+    doc = make_document()
+    info = parse_capture_binary(encode_capture_binary(doc))
+    assert info["valid"] is True
+    assert info["complete"] is True
+    assert info["api"] == "d3d11"
+    assert info["format_version"] == 1
+    assert info["record_count"] == len(doc["resources"]) + len(doc["events"]) + len(doc["warnings"])
+    assert info["errors"] == []
+
+
+def test_parse_capture_binary_reports_incomplete_end_record():
+    doc = make_document()
+    doc["complete"] = False
+    info = parse_capture_binary(encode_capture_binary(doc))
+    assert info["valid"] is True
+    assert info["saw_end"] is True
+    assert info["end_complete"] is False
+    assert info["complete"] is False
+
+
+def test_parse_capture_binary_rejects_truncated_and_missing_end():
+    doc = make_document()
+    data = encode_capture_binary(doc)
+    for cut in (1, 4, 12, 20, 40):
+        info = parse_capture_binary(data[:-cut])
+        assert info["valid"] is False, cut
+        assert info["complete"] is False, cut
+        assert info["errors"], cut
+    info = parse_capture_binary(data[:8])
+    assert info["valid"] is False and info["errors"]
+
+    info = parse_capture_binary(encode_capture_binary(doc, omit_end=True))
+    assert info["valid"] is False
+    assert info["complete"] is False
+    assert any("end record" in error for error in info["errors"])
+
+
+def test_parse_capture_binary_rejects_bad_header_versions_and_trailing():
+    doc = make_document()
+    assert parse_capture_binary(b"NOT-A-CAPTURE")["errors"]
+    bad_magic = b"BADMAGIC" + encode_capture_binary(doc)[8:]
+    assert parse_capture_binary(bad_magic)["errors"]
+    bad_version = parse_capture_binary(encode_capture_binary(doc, format_version=9))
+    assert bad_version["valid"] is False
+    assert any("format version" in error for error in bad_version["errors"])
+    bad_api = parse_capture_binary(encode_capture_binary(doc, api_code=99))
+    assert bad_api["valid"] is False
+    assert any("api code" in error for error in bad_api["errors"])
+    trailing = parse_capture_binary(encode_capture_binary(doc, trailing=b"x"))
+    assert trailing["valid"] is False
+    assert any("trailing" in error for error in trailing["errors"])
+    assert parse_capture_binary("not bytes")["valid"] is False
+
+
+def test_validate_capture_files_detects_missing_and_mismatched_binary(tmp_path):
+    doc = make_document()
+    directory = write_capture_files(tmp_path / "ok", doc)
+    assert validate_capture_files(directory, doc) == []
+
+    truncated = write_capture_files(
+        tmp_path / "trunc",
+        doc,
+        binary_bytes=encode_capture_binary(doc, truncate=10),
+    )
+    errors = validate_capture_files(truncated, doc)
+    assert errors
+    assert any("capture binary" in error for error in errors)
+
+    missing = write_capture_files(tmp_path / "missing", doc, binary=False)
+    assert any("missing" in error for error in validate_capture_files(missing, doc))
+
+    wrong_api = write_capture_files(
+        tmp_path / "api", doc, binary_bytes=encode_capture_binary(doc, api_code=4)
+    )
+    assert any("does not match sidecar api" in error for error in validate_capture_files(wrong_api, doc))
+
+    incomplete_binary = write_capture_files(
+        tmp_path / "incomplete",
+        doc,
+        binary_bytes=encode_capture_binary(doc, omit_end=True),
+    )
+    incomplete_errors = validate_capture_files(incomplete_binary, doc)
+    assert any("end record" in error for error in incomplete_errors)
+
+    stale_complete = write_capture_files(
+        tmp_path / "stale",
+        {**doc, "complete": False},
+        binary_bytes=encode_capture_binary(doc),
+    )
+    assert any(
+        "complete=true" in error
+        for error in validate_capture_files(stale_complete, {**doc, "complete": False})
+    )

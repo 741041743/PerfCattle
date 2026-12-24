@@ -18,7 +18,7 @@
 
 ## 🔎Preview
 
-PerfCattle (性能牛) is a real-time performance collection and analysis web tool for Android and iOS. No ROOT or jailbreak is required — connect a device and start profiling.
+PerfCattle (性能牛) is a real-time performance collection and analysis tool for **Android, iOS, and Windows desktop**. On Windows it runs as a **native PySide6 desktop application** with a built-in **native GPU frame-capture engine** (Windows D3D11/D3D12 plus Android Vulkan/GLES/EGL layered capture) — no browser, no Flask server, and no RenderDoc dependency are required. The original Flask/web UI remains available as a legacy compatibility entry point.
 
 Unlike traditional tools that focus mainly on system-level CPU, memory and FPS metrics, PerfCattle goes deeper into the Unity runtime: it parses Profiler / MemoryProfiler data directly and supports one-click FrameDebugger capture of the current frame, recording frame and thread timings, hotspots, Draw Calls, render events, Shader/Pass information, meshes and render state.
 
@@ -28,8 +28,9 @@ It helps developers quickly pinpoint deep CPU, GPU and rendering-pipeline bottle
 
 ## 📦Requirements
 
-- Install Python 3.10 + [**Download**](https://www.python.org/downloads/)
-- Install adb and configure environment variables (PerfCattle's  adb may not necessarily fit your computer) [**Download**](https://developer.android.com/studio/releases/platform-tools)
+- Install Python 3.10+ [**Download**](https://www.python.org/downloads/)
+- Windows desktop app: install PySide6 (`pip install PySide6-Essentials`), or use the portable PyInstaller build (see [packaging/windows/README.md](packaging/windows/README.md))
+- Install adb and configure environment variables for Android/iOS device capture (PerfCattle's bundled adb may not fit your computer) [**Download**](https://developer.android.com/studio/releases/platform-tools)
 
 💡 If Windows users need to test ios, install and start Itunes. [**Documentation**](https://github.com/alibaba/taobao-iphone-device)  (Not support iOS17)
 
@@ -51,21 +52,58 @@ pip install -i  https://mirrors.ustc.edu.cn/pypi/web/simple -U perfcattle
 
 ## 🚀Quickstart
 
-### default
+### Windows desktop app (recommended)
+
+```shell
+pip install -e .
+python -m perfcattle.desktop
+```
+
+The desktop app prepares writable runtime folders (`PERFCATTLE_HOME`,
+`%LOCALAPPDATA%\PerfCattle` when packaged), writes runtime logs under
+`<data home>/logs/perfcattle.log`, and provides live APM capture, reports,
+analysis, compare, settings, Unity FrameDebugger, and **GPU frame capture**.
+Portable no-Python packaging is documented in
+[packaging/windows/README.md](packaging/windows/README.md); native hook
+scope/limitations and the native build (CMake/Ninja/GoogleTest) are documented
+in [native/README.md](native/README.md). Headless smoke test:
+
+```shell
+python -m perfcattle.desktop --self-test
+```
+
+### GPU frame capture (native engine)
+
+- **Windows D3D11 / D3D12:** launch a local target executable from the desktop
+  GPU capture action; `perfcattle_gpu_hook.dll` observes `D3D11CreateDevice*`,
+  DXGI factory swapchain creation, draw/clear/dispatch calls and `Present`
+  (D3D12: `D3D12CreateDevice` / DXGI factory / command lists/queues), then
+  stores `report/<scene>/gpu/<capture>/capture.pccap` + `capture.json` +
+  `replay.json`. Capture is **observation-only** (format v1 records events and
+  resources; no command replay or pixel readback is fabricated).
+- **Android Vulkan and GLES/EGL:** `perfcattle.gpu.android_controller` deploys a
+  native layer APK over adb, captures one frame and restores all GPU debug
+  settings/properties and device files afterwards.
+- GPU captures are listed in the report detail view, included in report ZIP and
+  compare exports (`gpu/**`), and validated as incomplete if the binary/sidecar
+  pair is truncated, missing or inconsistent.
+
+### Legacy web/Flask compatibility entry (desktop is the user-facing UI)
 
 ```shell
 python -m perfcattle
-```
-
-### customize
-
-```shell
 python -m perfcattle --host=ip --port=port
 ```
 
+The Flask UI/API routes remain for compatibility and existing automation/tests;
+they are not started by the desktop application.
+
 ### Log file
 
-PerfCattle writes runtime logs to `logs/perfcattle.log` in the current directory by default. The console only shows errors.
+The desktop app and legacy web entry write runtime logs to
+`<data home>/logs/perfcattle.log` (packaged/data-home mode) or
+`logs/perfcattle.log` in the current directory by default. The console only
+shows errors.
 
 ```shell
 python -m perfcattle --log_file=/path/to/perfcattle.log
@@ -152,6 +190,7 @@ target in ['cpu','memory','memory_detail','network','fps','battery','gpu']
 * **Unity FrameDebugger Capture:** Capture the connected Unity Player's current frame with one click through the PlayerConnection protocol (choose 1–10 frames per capture) — no Unity Editor or Wireshark required. Collects the render event list and per-event details (shader/pass, mesh, vertex/index counts, render target, blend/depth/raster state, shader properties, keywords and textures), aligns live frame hashes, strips heavy preview pixels, and writes `frame_debugger_*.frame-debugger.raw` / `.json` into the scene's `unity/` archive so reports can be exported and analysed offline by AI. With the helper script in the build, captures automatically pause the game, step one frame between frames and resume, so consecutive frames during scrolling still get full details.
 * **Native Frame Capture Enhancement (inside PerfCattle, zero external dependencies):** Built directly on Unity PlayerConnection FrameDebugger, with no Unity Editor, RenderDoc, extra connection or environment setup: parses and saves a **frame render-target screenshot PNG** and **per-event render-target thumbnails**, computes **mesh vertex bounds/submeshes**, exposes **shader properties/keywords/texture bindings** and per-event blend/depth/stencil/raster state, groups **render passes** from render target/clear changes, and summarizes Shader/render-target/texture/mesh resources. The report detail view shows the frame screenshot, event thumbnails, pass filtering and expandable pipeline state. Analysis is stored in the `analysis` field of `frame_debugger_*.frame-debugger.json`; PNG assets ship in the report ZIP and are embedded in offline HTML exports. Every value comes from the game's own debug protocol; GPU byte sizes and timings are never fabricated.
 * **Comparison Export:** The compare page exports a ZIP with `compare.xls` / `compare.json` plus every report's original Excel, metadata, Unity Profiler JSON and `.raw` / `.snap` / `.snapshot` binaries plus frame screenshots/thumbnails.
+* **Native GPU Frame Capture (D3D11/D3D12 + Android Vulkan/GLES):** The Windows desktop app launches a local Direct3D target under an injected observation-only hook DLL (D3D11, including swapchains created through DXGI factories after `D3D11CreateDevice`; D3D12) and records events/resources/metadata into a versioned capture format (`report/<scene>/gpu/`). Android Vulkan and GLES/EGL layers are driven over adb with full device-state snapshot/restore. Report ZIP and compare exports include `gpu/**`; truncated, missing or mismatched captures are rejected as incomplete. See [native/README.md](native/README.md).
 * **Comparison HTML Export:** The compare page's "Export HTML" writes a self-contained `compare_<app>_<time>.html` with the summary tables and every chart's data embedded, so the comparison can be opened and read offline in a browser without running PerfCattle. Fields match the compare page and the export bundle.
 * **Auditable Exports:** Report ZIPs also include every raw `.log`, `apm_session.json` and a `manifest.json` (per-file size and sample count), so the aggregate Excel/JSON can be re-checked offline. Collectors mark each sample with an explicit status (`ok` / `cached` / `missing` / `permission_denied` / ...) instead of faking failures as zeros, and a truncated Unity `profiler.raw` is flagged in `meta.json` (`raw_complete=false`).
 * **Deep Profiler / Profiler Modules:** Tick the same Profiler Modules as the Unity Profiler and toggle Deep Profiler; in protocol mode both can be changed live during a capture (Deep Profiler requires the build's Deep Profiling Support).

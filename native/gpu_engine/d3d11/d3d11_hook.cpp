@@ -35,10 +35,17 @@ using D3D11CreateDeviceAndSwapChainFn = HRESULT(WINAPI*)(
     IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*,
     UINT, UINT, const DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**, ID3D11Device**,
     D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+using CreateDXGIFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+using CreateDXGIFactory1Fn = HRESULT(WINAPI*)(REFIID, void**);
+using CreateDXGIFactory2Fn = HRESULT(WINAPI*)(UINT, REFIID, void**);
 
 std::atomic<D3D11CreateDeviceFn> g_real_create_device{nullptr};
 std::atomic<D3D11CreateDeviceAndSwapChainFn>
     g_real_create_device_and_swapchain{nullptr};
+std::atomic<CreateDXGIFactoryFn> g_real_create_factory{nullptr};
+std::atomic<CreateDXGIFactory1Fn> g_real_create_factory1{nullptr};
+std::atomic<CreateDXGIFactory2Fn> g_real_create_factory2{nullptr};
+thread_local bool g_suppress_factory_hooks = false;
 HINSTANCE g_hook_instance = nullptr;
 
 std::mutex g_patch_mutex;
@@ -123,14 +130,18 @@ HRESULT WINAPI HookD3D11CreateDevice(
   if (real == nullptr) {
     return E_FAIL;
   }
+  const bool previous_suppress = g_suppress_factory_hooks;
+  g_suppress_factory_hooks = true;
   const HRESULT hr = real(adapter, driver_type, software, flags, feature_levels,
                           feature_level_count, sdk_version, device,
                           feature_level, immediate_context);
+  g_suppress_factory_hooks = previous_suppress;
   if (SUCCEEDED(hr)) {
     try {
       if (device != nullptr && *device != nullptr) {
         install_device_hooks(*device);
         record_device_adapter(*device);
+        install_device_factory_hooks(*device);
       }
       if (immediate_context != nullptr && *immediate_context != nullptr) {
         install_context_hooks(*immediate_context);
@@ -153,15 +164,19 @@ HRESULT WINAPI HookD3D11CreateDeviceAndSwapChain(
   if (real == nullptr) {
     return E_FAIL;
   }
+  const bool previous_suppress = g_suppress_factory_hooks;
+  g_suppress_factory_hooks = true;
   const HRESULT hr = real(adapter, driver_type, software, flags, feature_levels,
                           feature_level_count, sdk_version, swap_chain_desc,
                           swap_chain, device, feature_level,
                           immediate_context);
+  g_suppress_factory_hooks = previous_suppress;
   if (SUCCEEDED(hr)) {
     try {
       if (device != nullptr && *device != nullptr) {
         install_device_hooks(*device);
         record_device_adapter(*device);
+        install_device_factory_hooks(*device);
       }
       if (immediate_context != nullptr && *immediate_context != nullptr) {
         install_context_hooks(*immediate_context);
@@ -175,12 +190,48 @@ HRESULT WINAPI HookD3D11CreateDeviceAndSwapChain(
   return hr;
 }
 
-struct ExportPatchTarget {
-  const char* name;
-  void* wrapper;
-  bool found;
-  uint8_t* trampoline;
-};
+void hook_factory_if_present(HRESULT hr, void** ppFactory) {
+  if (g_suppress_factory_hooks) {
+    return;
+  }
+  if (SUCCEEDED(hr) && ppFactory != nullptr && *ppFactory != nullptr) {
+    try {
+      install_factory_hooks(*ppFactory);
+    } catch (...) {
+    }
+  }
+}
+
+HRESULT WINAPI HookCreateDXGIFactory(REFIID riid, void** ppFactory) {
+  CreateDXGIFactoryFn real = g_real_create_factory.load();
+  if (real == nullptr) {
+    return E_FAIL;
+  }
+  const HRESULT hr = real(riid, ppFactory);
+  hook_factory_if_present(hr, ppFactory);
+  return hr;
+}
+
+HRESULT WINAPI HookCreateDXGIFactory1(REFIID riid, void** ppFactory) {
+  CreateDXGIFactory1Fn real = g_real_create_factory1.load();
+  if (real == nullptr) {
+    return E_FAIL;
+  }
+  const HRESULT hr = real(riid, ppFactory);
+  hook_factory_if_present(hr, ppFactory);
+  return hr;
+}
+
+HRESULT WINAPI HookCreateDXGIFactory2(UINT flags, REFIID riid,
+                                      void** ppFactory) {
+  CreateDXGIFactory2Fn real = g_real_create_factory2.load();
+  if (real == nullptr) {
+    return E_FAIL;
+  }
+  const HRESULT hr = real(flags, riid, ppFactory);
+  hook_factory_if_present(hr, ppFactory);
+  return hr;
+}
 
 uint8_t* allocate_near_code(HMODULE module, size_t size) {
   // Export entries are 32-bit unsigned RVAs, so the trampoline must live
@@ -234,8 +285,19 @@ void write_trampoline(uint8_t* slot, void* target) {
  * 4 GiB of d3d11.dll; allocate_near_code() places a tiny absolute-jump
  * trampoline near the module. IAT patching in patch_module_imports() remains
  * the authoritative mechanism if this cannot be done. */
-void patch_d3d11_exports(HMODULE d3d11) {
-  const uint8_t* base = reinterpret_cast<const uint8_t*>(d3d11);
+struct ExportPatchTarget {
+  const char* name;
+  void* wrapper;
+  bool found;
+  uint8_t* trampoline;
+};
+
+void patch_module_exports(HMODULE module, ExportPatchTarget* targets,
+                          size_t target_count) {
+  if (module == nullptr || targets == nullptr || target_count == 0) {
+    return;
+  }
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(module);
   const IMAGE_DOS_HEADER* dos =
       reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
   if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
@@ -262,21 +324,13 @@ void patch_d3d11_exports(HMODULE d3d11) {
   DWORD* function_rvas = reinterpret_cast<DWORD*>(
       const_cast<uint8_t*>(base) + exports->AddressOfFunctions);
 
-  ExportPatchTarget targets[] = {
-      {"D3D11CreateDevice",
-       reinterpret_cast<void*>(&HookD3D11CreateDevice), false, nullptr},
-      {"D3D11CreateDeviceAndSwapChain",
-       reinterpret_cast<void*>(&HookD3D11CreateDeviceAndSwapChain), false,
-       nullptr},
-  };
-
   bool any_found = false;
   for (DWORD i = 0; i < exports->NumberOfNames; ++i) {
     const char* export_name =
         reinterpret_cast<const char*>(base + name_rvas[i]);
-    for (ExportPatchTarget& target : targets) {
-      if (std::strcmp(export_name, target.name) == 0) {
-        target.found = true;
+    for (size_t t = 0; t < target_count; ++t) {
+      if (std::strcmp(export_name, targets[t].name) == 0) {
+        targets[t].found = true;
         any_found = true;
       }
     }
@@ -286,28 +340,30 @@ void patch_d3d11_exports(HMODULE d3d11) {
   }
 
   // Allocate trampolines before changing any entries.
+  const size_t trampoline_page_size = kTrampolineSize * target_count;
   uint8_t* trampoline_page =
-      allocate_near_code(d3d11, kTrampolineSize * 2);
+      allocate_near_code(module, trampoline_page_size);
   if (trampoline_page == nullptr) {
     return;
   }
   size_t trampoline_index = 0;
-  for (ExportPatchTarget& target : targets) {
-    if (!target.found) {
+  for (size_t t = 0; t < target_count; ++t) {
+    if (!targets[t].found) {
       continue;
     }
-    target.trampoline = trampoline_page + trampoline_index * kTrampolineSize;
+    targets[t].trampoline =
+        trampoline_page + trampoline_index * kTrampolineSize;
     ++trampoline_index;
-    write_trampoline(target.trampoline, target.wrapper);
+    write_trampoline(targets[t].trampoline, targets[t].wrapper);
   }
 
   size_t patched_count = 0;
   for (DWORD i = 0; i < exports->NumberOfNames; ++i) {
     const char* export_name =
         reinterpret_cast<const char*>(base + name_rvas[i]);
-    for (ExportPatchTarget& target : targets) {
-      if (target.trampoline == nullptr ||
-          std::strcmp(export_name, target.name) != 0) {
+    for (size_t t = 0; t < target_count; ++t) {
+      if (targets[t].trampoline == nullptr ||
+          std::strcmp(export_name, targets[t].name) != 0) {
         continue;
       }
       const DWORD ordinal = ordinals[i];
@@ -320,7 +376,7 @@ void patch_d3d11_exports(HMODULE d3d11) {
       }
       uint32_t delta = 0;
       if (!compute_export_trampoline_delta(
-              d3d11, target.trampoline, &delta) ||
+              module, targets[t].trampoline, &delta) ||
           delta == 0u) {
         continue;
       }
@@ -348,11 +404,12 @@ void patch_d3d11_exports(HMODULE d3d11) {
     // teardown drops it to PAGE_EXECUTE_READ once EAT restoration completes.
     std::lock_guard<std::mutex> lock(g_patch_mutex);
     g_eat_trampoline_pages.push_back(
-        EatTrampolinePage{trampoline_page, kTrampolineSize * 2});
+        EatTrampolinePage{trampoline_page, trampoline_page_size});
   }
 }
 
 struct ImportHook {
+  const char* dll_name;
   const char* name;
   void* wrapper;
   void* original;
@@ -402,7 +459,14 @@ void patch_module_imports(HMODULE module, const ImportHook* hooks,
   for (; descriptor->Name != 0; ++descriptor) {
     const char* dll_name =
         reinterpret_cast<const char*>(base + descriptor->Name);
-    if (_stricmp(dll_name, "d3d11.dll") != 0) {
+    bool any_hook = false;
+    for (size_t i = 0; i < hook_count; ++i) {
+      if (_stricmp(dll_name, hooks[i].dll_name) == 0) {
+        any_hook = true;
+        break;
+      }
+    }
+    if (!any_hook) {
       continue;
     }
     IMAGE_THUNK_DATA64* iat = reinterpret_cast<IMAGE_THUNK_DATA64*>(
@@ -410,6 +474,9 @@ void patch_module_imports(HMODULE module, const ImportHook* hooks,
     if (descriptor->OriginalFirstThunk == 0) {
       for (; iat->u1.Function != 0; ++iat) {
         for (size_t i = 0; i < hook_count; ++i) {
+          if (_stricmp(dll_name, hooks[i].dll_name) != 0) {
+            continue;
+          }
           patch_iat_slot(&iat->u1.Function, hooks[i].original,
                          hooks[i].wrapper);
         }
@@ -429,7 +496,8 @@ void patch_module_imports(HMODULE module, const ImportHook* hooks,
       const char* function_name =
           reinterpret_cast<const char*>(import_name->Name);
       for (size_t i = 0; i < hook_count; ++i) {
-        if (std::strcmp(function_name, hooks[i].name) == 0) {
+        if (_stricmp(dll_name, hooks[i].dll_name) == 0 &&
+            std::strcmp(function_name, hooks[i].name) == 0) {
           patch_iat_slot(&iat->u1.Function, hooks[i].original,
                          hooks[i].wrapper);
           break;
@@ -445,12 +513,19 @@ void patch_all_module_imports(const ImportHook* hooks, size_t hook_count) {
   if (snapshot == INVALID_HANDLE_VALUE) {
     return;
   }
+  // Never patch the injected hook DLL or the system D3D11/DXGI modules: their
+  // internal calls (for example internal factory creation inside
+  // D3D11CreateDevice) must remain untouched so observation only wraps
+  // application-visible objects.
+  const HMODULE d3d11_module = GetModuleHandleW(L"d3d11.dll");
+  const HMODULE dxgi_module = GetModuleHandleW(L"dxgi.dll");
   MODULEENTRY32W entry{};
   entry.dwSize = sizeof(entry);
   if (Module32FirstW(snapshot, &entry)) {
     do {
       HMODULE module = reinterpret_cast<HMODULE>(entry.modBaseAddr);
-      if (module == g_hook_instance) {
+      if (module == g_hook_instance || module == d3d11_module ||
+          module == dxgi_module) {
         continue;
       }
       patch_module_imports(module, hooks, hook_count);
@@ -468,6 +543,14 @@ bool install_function_hooks(std::string* error) {
     }
     return false;
   }
+  HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
+  if (dxgi == nullptr) {
+    if (error != nullptr) {
+      *error = "failed to load dxgi.dll (error " +
+               std::to_string(static_cast<unsigned long>(GetLastError())) + ")";
+    }
+    return false;
+  }
   void* real_create =
       reinterpret_cast<void*>(GetProcAddress(d3d11, "D3D11CreateDevice"));
   void* real_create_swap = reinterpret_cast<void*>(
@@ -478,21 +561,63 @@ bool install_function_hooks(std::string* error) {
     }
     return false;
   }
+  void* real_factory =
+      reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory"));
+  void* real_factory1 =
+      reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory1"));
+  void* real_factory2 =
+      reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory2"));
+  if (real_factory == nullptr || real_factory1 == nullptr ||
+      real_factory2 == nullptr) {
+    if (error != nullptr) {
+      *error = "dxgi.dll is missing CreateDXGIFactory exports";
+    }
+    return false;
+  }
   g_real_create_device.store(
       reinterpret_cast<D3D11CreateDeviceFn>(real_create));
   g_real_create_device_and_swapchain.store(
       reinterpret_cast<D3D11CreateDeviceAndSwapChainFn>(real_create_swap));
+  g_real_create_factory.store(
+      reinterpret_cast<CreateDXGIFactoryFn>(real_factory));
+  g_real_create_factory1.store(
+      reinterpret_cast<CreateDXGIFactory1Fn>(real_factory1));
+  g_real_create_factory2.store(
+      reinterpret_cast<CreateDXGIFactory2Fn>(real_factory2));
 
-  patch_d3d11_exports(d3d11);
+  ExportPatchTarget d3d11_targets[] = {
+      {"D3D11CreateDevice",
+       reinterpret_cast<void*>(&HookD3D11CreateDevice), false, nullptr},
+      {"D3D11CreateDeviceAndSwapChain",
+       reinterpret_cast<void*>(&HookD3D11CreateDeviceAndSwapChain), false,
+       nullptr},
+  };
+  patch_module_exports(d3d11, d3d11_targets, 2);
+
+  ExportPatchTarget dxgi_targets[] = {
+      {"CreateDXGIFactory", reinterpret_cast<void*>(&HookCreateDXGIFactory),
+       false, nullptr},
+      {"CreateDXGIFactory1",
+       reinterpret_cast<void*>(&HookCreateDXGIFactory1), false, nullptr},
+      {"CreateDXGIFactory2",
+       reinterpret_cast<void*>(&HookCreateDXGIFactory2), false, nullptr},
+  };
+  patch_module_exports(dxgi, dxgi_targets, 3);
 
   ImportHook hooks[] = {
-      {"D3D11CreateDevice",
+      {"d3d11.dll", "D3D11CreateDevice",
        reinterpret_cast<void*>(&HookD3D11CreateDevice), real_create},
-      {"D3D11CreateDeviceAndSwapChain",
+      {"d3d11.dll", "D3D11CreateDeviceAndSwapChain",
        reinterpret_cast<void*>(&HookD3D11CreateDeviceAndSwapChain),
        real_create_swap},
+      {"dxgi.dll", "CreateDXGIFactory",
+       reinterpret_cast<void*>(&HookCreateDXGIFactory), real_factory},
+      {"dxgi.dll", "CreateDXGIFactory1",
+       reinterpret_cast<void*>(&HookCreateDXGIFactory1), real_factory1},
+      {"dxgi.dll", "CreateDXGIFactory2",
+       reinterpret_cast<void*>(&HookCreateDXGIFactory2), real_factory2},
   };
-  patch_all_module_imports(hooks, 2);
+  patch_all_module_imports(hooks, 5);
   return true;
 }
 

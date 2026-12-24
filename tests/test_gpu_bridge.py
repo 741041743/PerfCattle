@@ -48,6 +48,7 @@ from perfcattle.gpu.store import (
     resolve_capture_file,
     sanitize_component,
 )
+from tests.gpu_capture_helpers import encode_capture_binary, write_capture_files
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_BUILD = REPO_ROOT / "native" / "build"
@@ -125,19 +126,24 @@ def make_document(*, complete=True, with_resources=True):
     }
 
 
-def write_capture_dir(directory: Path, document=None, *, binary=True, replay=None):
-    directory.mkdir(parents=True, exist_ok=True)
+def write_capture_dir(
+    directory: Path,
+    document=None,
+    *,
+    binary=True,
+    replay=None,
+    binary_bytes=None,
+    sidecar=True,
+):
     doc = make_document() if document is None else document
-    if binary:
-        (directory / CAPTURE_BINARY_FILENAME).write_bytes(b"PCGPUCAP fake binary")
-    (directory / CAPTURE_SIDECAR_FILENAME).write_text(
-        json.dumps(doc, indent=2), encoding="utf-8"
+    return write_capture_files(
+        directory,
+        doc,
+        binary=binary,
+        binary_bytes=binary_bytes,
+        replay=replay,
+        sidecar=sidecar,
     )
-    if replay is not None:
-        (directory / "replay.json").write_text(
-            json.dumps({**doc, "replay": replay}, indent=2), encoding="utf-8"
-        )
-    return directory
 
 
 def replay_section(document=None):
@@ -1825,21 +1831,25 @@ def test_service_gpu_replay_failure_updates_manifest_warning_count(tmp_path):
     exe = tmp_path / "game.exe"
     exe.write_bytes(b"MZ")
     capture = service.gpu_capture_desktop_frame(str(exe), "", options={"app": "demo"})
-    assert capture.complete is True
+    assert capture.complete is False
+    assert "replay export failed" in capture.error
     assert any("replay export failed" in warning for warning in capture.warnings)
     assert len(capture.warnings) == 2
+    assert capture.summary["complete"] is False
     assert capture.summary["warning_count"] == 2
     scene_dir = Path(service.store.report_dir) / capture.scene
     manifest = load_manifest(scene_dir)
     entry = manifest["captures"][0]
     assert entry["name"] == capture.name
+    assert entry["complete"] is False
     assert entry["warning_count"] == 2
     assert entry["summary"]["warning_count"] == 2
     archived = load_capture_json(Path(capture.archive_dir) / CAPTURE_SIDECAR_FILENAME)
+    assert archived["complete"] is False
     assert any("replay export failed" in warning for warning in archived["warnings"])
-    assert archived["warnings"] == capture.warnings
     listed = list_gpu_report_captures(scene_dir)
-    assert listed[0]["summary"]["warning_count"] == 2
+    assert listed[0]["complete"] is False
+    assert listed[0]["summary"]["warning_count"] >= 2
 
 
 def test_service_gpu_cancel_during_wait_stops_and_emits_once(tmp_path):
@@ -2169,3 +2179,226 @@ def test_controller_rejects_non_string_api_option(tmp_path):
         )
     assert excinfo.value.code == PC_ERR_INVALID_ARGUMENT
     assert not [call for call in bridge.calls if call[0] == "start"]
+
+
+# -------------------------------------- binary capture validation regression
+
+
+def test_controller_truncated_binary_and_stale_sidecar_are_incomplete(tmp_path):
+    controller, bridge, events, exe, hook, out_dir, options = _controller_env(tmp_path)
+    doc = make_document()
+    write_capture_dir(
+        out_dir, doc, binary_bytes=encode_capture_binary(doc, truncate=12)
+    )
+    session = controller.start_desktop_capture(str(exe), "", options)
+    assert controller.wait_for_capture(session, timeout=0.05) is False
+    capture = controller.stop(session)
+    assert capture.complete is False
+    assert "capture binary" in capture.error or "invalid" in capture.error
+    assert _phases(events)[-1] == "failed"
+
+
+def test_controller_missing_binary_is_not_complete(tmp_path):
+    controller, bridge, events, exe, hook, out_dir, options = _controller_env(tmp_path)
+    write_capture_dir(out_dir, make_document(), binary=False)
+    session = controller.start_desktop_capture(str(exe), "", options)
+    assert controller.wait_for_capture(session, timeout=0.05) is False
+    capture = controller.stop(session)
+    assert capture.complete is False
+    assert "capture.pccap" in capture.error or "invalid" in capture.error
+
+
+def test_controller_wait_ignores_stale_sidecar_without_matching_binary(tmp_path):
+    controller, bridge, events, exe, hook, out_dir, options = _controller_env(tmp_path)
+    doc = make_document()
+    write_capture_dir(
+        out_dir,
+        doc,
+        binary_bytes=encode_capture_binary(
+            {**doc, "complete": False}, end_complete=False
+        ),
+    )
+    session = controller.start_desktop_capture(str(exe), "", options)
+    assert controller.wait_for_capture(session, timeout=0.05) is False
+    controller.stop(session)
+
+
+def test_store_listing_and_archive_reject_truncated_or_stale_captures(tmp_path):
+    scene_dir = tmp_path / "scene"
+    scene_dir.mkdir()
+    good = make_document()
+    write_capture_dir(scene_dir / "gpu" / "good", good)
+    write_capture_dir(
+        scene_dir / "gpu" / "truncated",
+        good,
+        binary_bytes=encode_capture_binary(good, truncate=16),
+    )
+    write_capture_dir(scene_dir / "gpu" / "missing", good, binary=False)
+    stale = {**good, "complete": False}
+    write_capture_dir(
+        scene_dir / "gpu" / "stale",
+        stale,
+        binary_bytes=encode_capture_binary(good),
+    )
+    # A hand-edited manifest must not upgrade invalid captures to complete.
+    manifest = {
+        "version": 1,
+        "captures": [
+            {"name": "truncated", "complete": True, "path": "gpu/truncated/capture.json"},
+            {"name": "missing", "complete": True, "path": "gpu/missing/capture.json"},
+            {"name": "stale", "complete": True, "path": "gpu/stale/capture.json"},
+        ],
+    }
+    (scene_dir / "gpu" / MANIFEST_FILENAME).write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    listed = {entry["name"]: entry for entry in list_gpu_report_captures(scene_dir)}
+    assert listed["good"]["complete"] is True
+    for name in ("truncated", "missing", "stale"):
+        assert listed[name]["complete"] is False, name
+        assert listed[name]["valid"] is False, name
+        assert listed[name]["validation_errors"], name
+
+    source = write_capture_dir(
+        tmp_path / "raw_trunc",
+        good,
+        binary_bytes=encode_capture_binary(good, truncate=8),
+    )
+    capture = GpuCapture(
+        capture_dir=str(source),
+        json_path=str(source / "capture.json"),
+        complete=True,
+        api="d3d11",
+        summary=summarize_capture(good),
+        events=good["events"],
+        resources=good["resources"],
+        warnings=good["warnings"],
+    )
+    entry = archive_gpu_capture(scene_dir, capture, name="archived_trunc")
+    assert entry["complete"] is False
+    assert entry["valid"] is False
+    assert entry["validation_errors"]
+    manifest_after = load_manifest(scene_dir)
+    saved = [item for item in manifest_after["captures"] if item["name"] == "archived_trunc"]
+    assert saved and saved[0]["complete"] is False
+
+
+def test_service_validation_failure_marks_capture_incomplete(tmp_path):
+    source = write_capture_dir(tmp_path / "raw", make_document())
+    doc = make_document()
+    (source / CAPTURE_BINARY_FILENAME).write_bytes(
+        encode_capture_binary(doc, truncate=12)
+    )
+    fake = _FakeGpuController(source)
+    service = _make_service(tmp_path, fake)
+    exe = tmp_path / "game.exe"
+    exe.write_bytes(b"MZ")
+    capture = service.gpu_capture_desktop_frame(str(exe), "", options={"app": "demo"})
+    assert capture.complete is False
+    assert "validation failed" in capture.error
+    scene_dir = Path(service.store.report_dir) / capture.scene
+    manifest = load_manifest(scene_dir)
+    entry = manifest["captures"][0]
+    assert entry["complete"] is False
+    archived = load_capture_json(Path(capture.archive_dir) / CAPTURE_SIDECAR_FILENAME)
+    assert archived["complete"] is False
+
+
+def test_controller_temp_dir_removed_on_success_archive_failure_timeout_and_cancel(
+    tmp_path, monkeypatch
+):
+    import perfcattle.gpu.controller as controller_module
+
+    controller, bridge, events, exe, hook, out_dir, options = _controller_env(tmp_path)
+    base = tmp_path / "created"
+    base.mkdir()
+    created = []
+
+    def fake_mkdtemp(prefix=None):
+        path = base / "{}_{}".format(prefix or "tmp", len(created))
+        path.mkdir()
+        created.append(path)
+        return str(path)
+
+    monkeypatch.setattr(
+        controller_module,
+        "tempfile",
+        types.SimpleNamespace(mkdtemp=fake_mkdtemp),
+    )
+    temp_options = {"hook_dll": str(hook)}
+
+    # Success: caller decides, controller cleanup removes it and reports flag.
+    session = controller.start_desktop_capture(str(exe), "", temp_options)
+    assert session.temporary is True
+    temp_dir = Path(session.output_dir)
+    write_capture_dir(temp_dir, make_document())
+    capture = controller.stop(session)
+    assert capture.temporary is True
+    assert temp_dir.is_dir()
+    assert controller.cleanup_capture_dir(capture) is True
+    assert not temp_dir.exists()
+    # Caller-provided output dirs are never removed.
+    caller_capture = GpuCapture(capture_dir=str(out_dir), temporary=False)
+    assert controller.cleanup_capture_dir(caller_capture) is False
+
+    # Timeout removes the controller temp dir.
+    with pytest.raises(GpuBridgeError) as excinfo:
+        controller.capture_desktop_frame(
+            str(exe), "", frames=1, timeout=0.05, options=temp_options
+        )
+    assert excinfo.value.code == "timeout"
+    assert created[-1].exists() is False
+
+    # Cancel removes the controller temp dir.
+    cancel = threading.Event()
+    bridge.on_trigger = lambda _sid, _frames: cancel.set()
+    with pytest.raises(GpuBridgeError) as excinfo:
+        controller.capture_desktop_frame(
+            str(exe),
+            "",
+            frames=1,
+            timeout=1.0,
+            options=temp_options,
+            cancel_event=cancel,
+        )
+    assert excinfo.value.code == "cancelled"
+    assert created[-1].exists() is False
+
+    # Failure removes the controller temp dir.
+    bridge.on_trigger = None
+    bridge.trigger_error = GpuBridgeError("trigger boom", code=5)
+    with pytest.raises(GpuBridgeError):
+        controller.capture_desktop_frame(
+            str(exe), "", frames=1, timeout=1.0, options=temp_options
+        )
+    assert created[-1].exists() is False
+    bridge.trigger_error = None
+
+    # Explicit output dir is preserved on timeout/failure.
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bridge.trigger_error = GpuBridgeError("trigger boom", code=5)
+    with pytest.raises(GpuBridgeError):
+        controller.capture_desktop_frame(
+            str(exe), "", frames=1, timeout=1.0, options=options
+        )
+    assert out_dir.is_dir()
+
+
+def test_store_rejects_replay_claiming_complete_when_sidecar_incomplete(tmp_path):
+    scene_dir = tmp_path / "scene"
+    scene_dir.mkdir()
+    doc = make_document()
+    write_capture_dir(
+        scene_dir / "gpu" / "conflict",
+        {**doc, "complete": False},
+        replay=replay_section(doc),
+    )
+    # replay.json was written from a complete document while capture.json is
+    # incomplete; listing must trust capture.json + binary, not replay.json.
+    replay_path = scene_dir / "gpu" / "conflict" / "replay.json"
+    replay_path.write_text(
+        json.dumps({**doc, "replay": {"supported": False}}), encoding="utf-8"
+    )
+    listed = {entry["name"]: entry for entry in list_gpu_report_captures(scene_dir)}
+    assert listed["conflict"]["complete"] is False
+    assert listed["conflict"]["summary"]["complete"] is False

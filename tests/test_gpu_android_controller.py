@@ -23,6 +23,7 @@ from perfcattle.gpu.android_controller import (
     GPU_ANDROID_LAYER_PACKAGE,
 )
 from perfcattle.gpu.schema import load_capture_json, validate_capture
+from tests.gpu_capture_helpers import encode_capture_binary
 
 SERIAL = "R5CX21L23NE"
 PACKAGE = "com.perfcattle.vulkantest"
@@ -66,7 +67,7 @@ def _document(**overrides):
     return doc
 
 
-PCCAP_BYTES = b"PCGPUCAP" + (1).to_bytes(4, "little") + (2).to_bytes(4, "little") + b"\x00" * 32
+PCCAP_BYTES = encode_capture_binary(_document())
 
 
 _DEFAULT = object()
@@ -802,11 +803,6 @@ def test_cleanup_is_idempotent_and_tolerates_adb_failures():
 
 GLES_PACKAGE = "com.perfcattle.gltest"
 GLES_REMOTE_DIR = "/data/user/0/com.perfcattle.gltest/files/perfcattle"
-GLES_PCCAP_BYTES = (
-    b"PCGPUCAP" + (1).to_bytes(4, "little") + (3).to_bytes(4, "little") + b"\x00" * 32
-)
-
-
 def _gles_document(**overrides):
     doc = _document(
         api="gles",
@@ -830,6 +826,9 @@ def _gles_document(**overrides):
     )
     doc.update(overrides)
     return doc
+
+
+GLES_PCCAP_BYTES = encode_capture_binary(_gles_document())
 
 
 @pytest.fixture
@@ -1119,3 +1118,53 @@ def test_gles_capture_rejects_wrong_api_sidecar_and_cleans_up(tmp_path, gles_apk
         assert fake.settings.get(key) == value, key
     for prop, value in GLES_PRIOR_PROPS.items():
         assert fake.custom_props.get(prop) == value, prop
+
+
+def test_capture_rejects_truncated_pccap_even_with_complete_sidecar(tmp_path, apks):
+    layer, _app = apks
+    doc = _document()
+    fake = FakeAdb(
+        capture_document=doc,
+        pccap=encode_capture_binary(doc, truncate=12),
+    )
+    controller = make_controller(fake)
+    with pytest.raises(AndroidGpuError, match="invalid capture") as excinfo:
+        controller.capture(SERIAL, PACKAGE, layer, tmp_path / "out", timeout=5.0)
+    assert excinfo.value.stage == "validate"
+    assert not (tmp_path / "out" / "capture.pccap").exists()
+    assert excinfo.value.cleanup["ok"] is True
+    _assert_cleanup_ran(fake)
+
+
+def test_capture_rejects_stale_complete_sidecar_with_incomplete_binary(tmp_path, apks):
+    layer, _app = apks
+    doc = _document()
+    fake = FakeAdb(
+        capture_document=doc,
+        pccap=encode_capture_binary({**doc, "complete": False}, end_complete=False),
+    )
+    controller = make_controller(fake)
+    with pytest.raises(AndroidGpuError, match="invalid capture") as excinfo:
+        controller.capture(SERIAL, PACKAGE, layer, tmp_path / "out", timeout=5.0)
+    assert excinfo.value.stage == "validate"
+    assert not (tmp_path / "out" / "capture.pccap").exists()
+    assert excinfo.value.cleanup["ok"] is True
+
+
+def test_remote_dir_validation_rejects_unsafe_values(tmp_path, apks):
+    layer, _app = apks
+    fake = FakeAdb()
+    controller = make_controller(fake)
+    for bad in (
+        "relative/path",
+        "/data/user/0/com.x/../escape",
+        "/data/user/0/com.x//double",
+        "/data/user/0/com.x/;rm -rf /",
+        "/data/user/0/com.x/a b",
+        "",
+    ):
+        with pytest.raises(ValueError, match="remote capture directory"):
+            controller.capture(
+                SERIAL, PACKAGE, layer, tmp_path / "out", remote_dir=bad
+            )
+    assert fake.calls == []

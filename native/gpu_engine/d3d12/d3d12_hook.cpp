@@ -619,6 +619,9 @@ size_t D3D12PatchRegistry::verify_restored() const {
       warnings_.push_back("skipped verifying EAT entry at " +
                           pointer_text(patch.entry) +
                           ": memory is no longer accessible");
+      // A slot that could not be restored/verified is a teardown failure,
+      // not a pass.
+      ++mismatches;
       continue;
     }
     if (value != patch.original_rva) {
@@ -639,6 +642,7 @@ size_t D3D12PatchRegistry::verify_restored() const {
       warnings_.push_back("skipped verifying IAT slot at " +
                           pointer_text(patch.slot) +
                           ": containing module is no longer loaded");
+      ++mismatches;
       continue;
     }
     void* value = nullptr;
@@ -646,6 +650,7 @@ size_t D3D12PatchRegistry::verify_restored() const {
       warnings_.push_back("skipped verifying IAT slot at " +
                           pointer_text(patch.slot) +
                           ": memory is no longer accessible");
+      ++mismatches;
       continue;
     }
     if (value != patch.original) {
@@ -682,6 +687,9 @@ bool d3d12_install_function_hooks(std::string* error) {
   if (g_function_hooks_installed.load(std::memory_order_acquire)) {
     return true;
   }
+  // Records from a previous capture are only cleared once a new install
+  // replaces them, never before teardown verification has inspected them.
+  g_patch_registry.reset_patch_records();
   HMODULE d3d12 = LoadLibraryW(L"d3d12.dll");
   if (d3d12 == nullptr) {
     if (error != nullptr) {
@@ -757,7 +765,9 @@ bool d3d12_install_function_hooks(std::string* error) {
 void d3d12_restore_function_hooks() {
   std::lock_guard<std::mutex> lock(g_function_patch_mutex);
   g_patch_registry.restore();
-  g_patch_registry.reset_patch_records();
+  // Keep the patch records until verification so
+  // d3d12_verify_function_hooks_restored()/d3d12_hook_verify_teardown() can
+  // actually re-read every patched slot. They are cleared on the next install.
   g_function_hooks_installed.store(false, std::memory_order_release);
   for (const EatTrampolinePage& page : g_eat_trampoline_pages) {
     if (page.address == nullptr || page.size == 0) {

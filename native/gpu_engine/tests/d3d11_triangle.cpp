@@ -17,6 +17,7 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
+#include <dxgi1_2.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -152,17 +153,100 @@ int main() {
   HRESULT create_hr = E_FAIL;
   const D3D_DRIVER_TYPE driver_types[] = {D3D_DRIVER_TYPE_HARDWARE,
                                           D3D_DRIVER_TYPE_WARP};
-  for (D3D_DRIVER_TYPE driver_type : driver_types) {
-    release_com(swapchain);
-    release_com(context);
-    release_com(device);
-    feature_level = D3D_FEATURE_LEVEL_11_0;
-    create_hr = D3D11CreateDeviceAndSwapChain(
-        nullptr, driver_type, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
-        &swapchain_desc, &swapchain, &device, &feature_level, &context);
-    if (SUCCEEDED(create_hr) && swapchain != nullptr && device != nullptr &&
-        context != nullptr) {
-      break;
+  // Default mode uses D3D11CreateDeviceAndSwapChain. The "factory" and
+  // "getparent" modes exercise D3D11CreateDevice followed by DXGI factory
+  // swapchain creation (CreateSwapChainForHwnd), via a newly created factory
+  // or IDXGIDevice::GetAdapter()->GetParent() respectively.
+  const std::wstring swapchain_mode_env =
+      get_env_wide(L"PERFCATTLE_TEST_SWAPCHAIN_MODE");
+  if (swapchain_mode_env == L"factory" ||
+      swapchain_mode_env == L"getparent") {
+    DXGI_SWAP_CHAIN_DESC1 desc1{};
+    desc1.Width = kWidth;
+    desc1.Height = kHeight;
+    desc1.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc1.SampleDesc.Count = 1;
+    desc1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc1.BufferCount = 2;
+    desc1.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    desc1.Scaling = DXGI_SCALING_STRETCH;
+    for (D3D_DRIVER_TYPE driver_type : driver_types) {
+      release_com(swapchain);
+      release_com(context);
+      release_com(device);
+      feature_level = D3D_FEATURE_LEVEL_11_0;
+      create_hr = D3D11CreateDevice(
+          nullptr, driver_type, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
+          &device, &feature_level, &context);
+      if (FAILED(create_hr) || device == nullptr || context == nullptr) {
+        continue;
+      }
+      IDXGIFactory2* factory2 = nullptr;
+      if (swapchain_mode_env == L"getparent") {
+        IDXGIDevice* dxgi_device = nullptr;
+        IDXGIAdapter* adapter = nullptr;
+        IDXGIFactory* factory = nullptr;
+        if (SUCCEEDED(device->QueryInterface(
+                IID_IDXGIDevice, reinterpret_cast<void**>(&dxgi_device))) &&
+            dxgi_device != nullptr) {
+          if (SUCCEEDED(dxgi_device->GetAdapter(&adapter)) &&
+              adapter != nullptr) {
+            if (SUCCEEDED(adapter->GetParent(
+                    IID_IDXGIFactory,
+                    reinterpret_cast<void**>(&factory))) &&
+                factory != nullptr) {
+              factory->QueryInterface(
+                  IID_IDXGIFactory2,
+                  reinterpret_cast<void**>(&factory2));
+              factory->Release();
+            }
+            adapter->Release();
+          }
+          dxgi_device->Release();
+        }
+      } else {
+        IDXGIFactory1* factory1 = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory1(
+                IID_IDXGIFactory1, reinterpret_cast<void**>(&factory1))) &&
+            factory1 != nullptr) {
+          factory1->QueryInterface(IID_IDXGIFactory2,
+                                   reinterpret_cast<void**>(&factory2));
+          factory1->Release();
+        }
+      }
+      if (factory2 == nullptr) {
+        continue;
+      }
+      IDXGISwapChain1* swapchain1 = nullptr;
+      create_hr = factory2->CreateSwapChainForHwnd(
+          device, hwnd, &desc1, nullptr, nullptr, &swapchain1);
+      if (FAILED(create_hr) || swapchain1 == nullptr) {
+        release_com(swapchain1);
+        DXGI_SWAP_CHAIN_DESC1 flip_desc = desc1;
+        flip_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        create_hr = factory2->CreateSwapChainForHwnd(
+            device, hwnd, &flip_desc, nullptr, nullptr, &swapchain1);
+      }
+      factory2->Release();
+      if (SUCCEEDED(create_hr) && swapchain1 != nullptr) {
+        swapchain = swapchain1;
+        break;
+      }
+      release_com(swapchain1);
+    }
+  } else {
+    for (D3D_DRIVER_TYPE driver_type : driver_types) {
+      release_com(swapchain);
+      release_com(context);
+      release_com(device);
+      feature_level = D3D_FEATURE_LEVEL_11_0;
+      create_hr = D3D11CreateDeviceAndSwapChain(
+          nullptr, driver_type, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
+          &swapchain_desc, &swapchain, &device, &feature_level, &context);
+      if (SUCCEEDED(create_hr) && swapchain != nullptr && device != nullptr &&
+          context != nullptr) {
+        break;
+      }
     }
   }
   if (FAILED(create_hr) || swapchain == nullptr || device == nullptr ||

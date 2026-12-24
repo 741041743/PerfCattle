@@ -30,6 +30,7 @@ bounds are not usable.
 from __future__ import annotations
 
 import json
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,14 @@ CAPTURE_FORMAT_VERSION = 1
 SUPPORTED_APIS = ("d3d11", "vulkan", "gles", "d3d12")
 CAPTURE_BINARY_FILENAME = "capture.pccap"
 CAPTURE_SIDECAR_FILENAME = "capture.json"
+CAPTURE_BINARY_MAGIC = b"PCGPUCAP"
+CAPTURE_BINARY_HEADER_SIZE = 16
+CAPTURE_API_CODES = {"d3d11": 1, "vulkan": 2, "gles": 3, "d3d12": 4}
+CAPTURE_API_NAMES = {code: name for name, code in CAPTURE_API_CODES.items()}
+RECORD_TYPE_RESOURCE = 1
+RECORD_TYPE_EVENT = 2
+RECORD_TYPE_WARNING = 3
+RECORD_TYPE_END = 4
 
 UINT32_MAX = 0xFFFFFFFF
 UINT64_MAX = 0xFFFFFFFFFFFFFFFF
@@ -388,3 +397,295 @@ def summarize_capture(document: Any) -> dict:
         "resource_counts": resource_counts,
         "warning_count": len(warnings),
     }
+
+
+# ---------------------------------------------------------------------------
+# Binary capture (capture.pccap) validation
+# ---------------------------------------------------------------------------
+
+def parse_capture_binary(data) -> dict:
+    """Parse and validate a ``capture.pccap`` byte buffer.
+
+    Returns a dictionary with ``errors`` (empty means the framing is valid),
+    ``warnings`` (forward-compatibility skips), the header ``api`` /
+    ``format_version``, and ``complete`` (true only when the framing is valid
+    and a complete end record is present). Never raises for malformed data.
+    """
+    info = {
+        "valid": False,
+        "format_version": None,
+        "api": None,
+        "complete": False,
+        "saw_end": False,
+        "end_complete": None,
+        "record_count": 0,
+        "errors": [],
+        "warnings": [],
+    }
+    errors = info["errors"]
+    if not isinstance(data, (bytes, bytearray)):
+        errors.append(
+            "capture binary must be bytes, got {}".format(type(data).__name__)
+        )
+        return info
+    raw = bytes(data)
+    if len(raw) < len(CAPTURE_BINARY_MAGIC):
+        errors.append(
+            "capture binary header is truncated ({} of 16 bytes)".format(len(raw))
+        )
+        return info
+    if not raw.startswith(CAPTURE_BINARY_MAGIC):
+        errors.append("invalid capture binary magic (expected PCGPUCAP)")
+        return info
+    if len(raw) < CAPTURE_BINARY_HEADER_SIZE:
+        errors.append(
+            "capture binary header is truncated ({} of 16 bytes)".format(len(raw))
+        )
+        return info
+    version, api_code = struct.unpack_from(
+        "<II", raw, len(CAPTURE_BINARY_MAGIC)
+    )
+    info["format_version"] = version
+    if version != CAPTURE_FORMAT_VERSION:
+        errors.append(
+            "unsupported capture binary format version {} (supported: {})".format(
+                version, CAPTURE_FORMAT_VERSION
+            )
+        )
+    api_name = CAPTURE_API_NAMES.get(api_code)
+    if api_name is None:
+        errors.append("unsupported capture binary api code {}".format(api_code))
+    info["api"] = api_name
+
+    offset = CAPTURE_BINARY_HEADER_SIZE
+    total = len(raw)
+    while True:
+        if offset >= total:
+            errors.append(
+                "capture binary ends without an end record (offset {})".format(
+                    offset
+                )
+            )
+            break
+        if total - offset < 8:
+            errors.append(
+                "capture binary record header is truncated at offset {} "
+                "({} bytes available)".format(offset, total - offset)
+            )
+            break
+        record_type, payload_length = struct.unpack_from("<II", raw, offset)
+        record_offset = offset
+        offset += 8
+        available = total - offset
+        if payload_length > available:
+            errors.append(
+                "capture binary record payload is truncated at offset {} "
+                "(type {}, needs {} bytes, {} available)".format(
+                    record_offset, record_type, payload_length, available
+                )
+            )
+            break
+        payload = raw[offset : offset + payload_length]
+        offset += payload_length
+        if record_type == RECORD_TYPE_END:
+            info["saw_end"] = True
+            end_complete = None
+            try:
+                decoded = json.loads(
+                    payload.decode("utf-8"), parse_constant=_reject_constant
+                )
+            except (UnicodeDecodeError, ValueError):
+                decoded = None
+            if (
+                isinstance(decoded, dict)
+                and isinstance(decoded.get("complete"), bool)
+            ):
+                end_complete = decoded["complete"]
+                info["end_complete"] = end_complete
+            else:
+                errors.append(
+                    "invalid end record at offset {}".format(record_offset)
+                )
+            if offset < total:
+                errors.append(
+                    "capture binary has trailing data after the end record "
+                    "at offset {}".format(offset)
+                )
+            break
+        info["record_count"] += 1
+        if record_type in (
+            RECORD_TYPE_RESOURCE,
+            RECORD_TYPE_EVENT,
+            RECORD_TYPE_WARNING,
+        ):
+            try:
+                record = json.loads(
+                    payload.decode("utf-8"), parse_constant=_reject_constant
+                )
+            except (UnicodeDecodeError, ValueError):
+                record = None
+            if not isinstance(record, dict):
+                errors.append(
+                    "record at offset {} (type {}) does not contain a JSON "
+                    "object".format(record_offset, record_type)
+                )
+                continue
+            if record_type == RECORD_TYPE_WARNING and not isinstance(
+                record.get("message"), str
+            ):
+                errors.append(
+                    "invalid warning record at offset {}".format(record_offset)
+                )
+        else:
+            info["warnings"].append(
+                "skipped unknown record type {} at offset {}".format(
+                    record_type, record_offset
+                )
+            )
+    info["valid"] = not errors
+    info["complete"] = (
+        info["valid"] and info["saw_end"] and info["end_complete"] is True
+    )
+    return info
+
+
+def read_capture_binary(path) -> dict:
+    """Validate ``capture.pccap`` at ``path`` (file or capture directory)."""
+    resolved = Path(path)
+    if resolved.is_dir():
+        resolved = resolved / CAPTURE_BINARY_FILENAME
+    try:
+        raw = resolved.read_bytes()
+    except OSError as exc:
+        return {
+            "valid": False,
+            "format_version": None,
+            "api": None,
+            "complete": False,
+            "saw_end": False,
+            "end_complete": None,
+            "record_count": 0,
+            "errors": [
+                "capture binary is missing or unreadable '{}': {}".format(
+                    resolved, exc
+                )
+            ],
+            "warnings": [],
+            "path": str(resolved),
+        }
+    info = parse_capture_binary(raw)
+    info["path"] = str(resolved)
+    return info
+
+
+def validate_capture_pair(
+    binary_info: dict,
+    document,
+    *,
+    expected_api=None,
+) -> list[str]:
+    """Validate an already-parsed binary info dict against a sidecar document."""
+    errors: list[str] = []
+    if not isinstance(document, dict):
+        return ["capture sidecar must be a JSON object"]
+    errors.extend(validate_capture(document))
+    if expected_api is not None and document.get("api") != expected_api:
+        errors.append(
+            "capture sidecar api {!r} does not match expected api {!r}".format(
+                document.get("api"), expected_api
+            )
+        )
+    if not isinstance(binary_info, dict):
+        errors.append("capture binary info must be a dictionary")
+        return errors
+    for error in binary_info.get("errors") or []:
+        errors.append("capture binary: {}".format(error))
+    if binary_info.get("valid"):
+        if binary_info.get("format_version") != document.get("format_version"):
+            errors.append(
+                "capture binary format_version {!r} does not match sidecar "
+                "format_version {!r}".format(
+                    binary_info.get("format_version"),
+                    document.get("format_version"),
+                )
+            )
+        if binary_info.get("api") != document.get("api"):
+            errors.append(
+                "capture binary api {!r} does not match sidecar api {!r}".format(
+                    binary_info.get("api"), document.get("api")
+                )
+            )
+        sidecar_complete = document.get("complete") is True
+        binary_complete = binary_info.get("complete") is True
+        if sidecar_complete and not binary_complete:
+            errors.append(
+                "capture sidecar reports complete=true but capture binary "
+                "does not contain a complete end record"
+            )
+        elif not sidecar_complete and binary_complete:
+            errors.append(
+                "capture binary end record reports complete=true but capture "
+                "sidecar reports complete=false"
+            )
+    deduped = []
+    for error in errors:
+        if error not in deduped:
+            deduped.append(error)
+    return deduped
+
+
+def validate_capture_files(
+    directory,
+    document=None,
+    *,
+    expected_api=None,
+    require_sidecar=True,
+) -> list[str]:
+    """Validate a capture directory's binary + JSON sidecar consistency.
+
+    Returns a list of human-readable errors (empty means the pair is valid).
+    An incomplete capture (``complete: false`` and/or a matching incomplete
+    end record) is structurally valid; callers check ``document['complete']``
+    to decide whether it can be treated as a finished capture.
+    """
+    root = Path(directory)
+    if not root.is_dir():
+        return ["capture directory not found: {}".format(root)]
+    if document is None:
+        try:
+            document = load_capture_json(root)
+        except FileNotFoundError:
+            return ["capture sidecar missing: {}".format(
+                root / CAPTURE_SIDECAR_FILENAME
+            )]
+        except (CaptureSchemaError, OSError, ValueError) as exc:
+            return ["failed to load capture sidecar: {}".format(exc)]
+    if not isinstance(document, dict):
+        return ["capture sidecar must be a JSON object"]
+
+    binary_info = read_capture_binary(root / CAPTURE_BINARY_FILENAME)
+    errors = validate_capture_pair(
+        binary_info, document, expected_api=expected_api
+    )
+    if require_sidecar and not (root / CAPTURE_SIDECAR_FILENAME).is_file():
+        errors.append(
+            "capture sidecar missing: {}".format(
+                root / CAPTURE_SIDECAR_FILENAME
+            )
+        )
+    return errors
+
+
+def is_capture_complete(directory, document=None, *, expected_api=None) -> bool:
+    """True only when the sidecar claims complete AND files validate."""
+    root = Path(directory)
+    if document is None:
+        try:
+            document = load_capture_json(root)
+        except (CaptureSchemaError, FileNotFoundError, OSError, ValueError):
+            return False
+    if not isinstance(document, dict) or document.get("complete") is not True:
+        return False
+    return not validate_capture_files(
+        root, document, expected_api=expected_api
+    )

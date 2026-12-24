@@ -488,6 +488,29 @@ TEST(CaptureReader, UnsupportedSidecarVersionThrows) {
   EXPECT_THROW(CaptureReader::read(dir.path()), std::runtime_error);
 }
 
+TEST(CaptureWriter, OpenRemovesStaleSidecarFromPreviousCapture) {
+  TempDir dir("stale_sidecar_open");
+  {
+    CaptureWriter writer;
+    ASSERT_TRUE(writer.open(dir.path(), Api::D3D11)) << writer.last_error();
+    ASSERT_TRUE(writer.write_event(EventRecord{0, "clear", "Clear", 100, {{}}}));
+    ASSERT_TRUE(writer.finish(true)) << writer.last_error();
+  }
+  const fs::path sidecar_path = dir.path() / "capture.json";
+  ASSERT_TRUE(fs::exists(sidecar_path));
+
+  CaptureWriter second;
+  ASSERT_TRUE(second.open(dir.path(), Api::Vulkan)) << second.last_error();
+  // The stale complete sidecar must be gone while the new capture is open.
+  EXPECT_FALSE(fs::exists(sidecar_path));
+  ASSERT_TRUE(second.write_event(EventRecord{0, "draw", "Draw", 200, {{}}}));
+  ASSERT_TRUE(second.finish(false)) << second.last_error();
+  const nlohmann::json sidecar =
+      nlohmann::json::parse(read_file(sidecar_path));
+  EXPECT_EQ(sidecar.at("api"), "vulkan");
+  EXPECT_EQ(sidecar.at("complete"), false);
+}
+
 TEST(CaptureWriter, OpenRejectsUnsupportedApi) {
   TempDir dir("unsupported_writer_api");
   CaptureWriter writer;

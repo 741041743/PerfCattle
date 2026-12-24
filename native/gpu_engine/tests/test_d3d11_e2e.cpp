@@ -396,6 +396,46 @@ TEST_F(D3D11E2ECapture, CapturesClearDrawPresentFromSyntheticTriangle) {
   EXPECT_EQ(rtv->details.at("texture_id").get<uint32_t>(), backbuffer->id);
 }
 
+TEST_F(D3D11E2ECapture, CapturesSwapChainCreatedViaDxgiFactoryForD3D11Device) {
+  const std::filesystem::path dir = executable_dir();
+  const std::filesystem::path gpu_capture = dir / L"gpu_capture.exe";
+  const std::filesystem::path triangle = dir / L"d3d11_triangle.exe";
+  ASSERT_TRUE(std::filesystem::exists(gpu_capture)) << gpu_capture.string();
+  ASSERT_TRUE(std::filesystem::exists(triangle)) << triangle.string();
+
+  for (const wchar_t* mode : {L"factory", L"getparent"}) {
+    SCOPED_TRACE(mode);
+    ScopedEnvVar swapchain_mode(L"PERFCATTLE_TEST_SWAPCHAIN_MODE",
+                                std::wstring(mode));
+    const std::filesystem::path mode_dir = capture_dir / mode;
+    const std::filesystem::path mode_log =
+        unique_temp_path(L"perfcattle_d3d11_factory_log");
+    const std::wstring command = quote_arg(gpu_capture) + L" --exe " +
+                                 quote_arg(triangle) + L" --output " +
+                                 quote_arg(mode_dir) + L" --frames 1";
+    const ProcessResult run =
+        run_and_wait(gpu_capture.wstring(), command, mode_log, 60000);
+    ASSERT_TRUE(run.launched) << run.output;
+    ASSERT_FALSE(run.timed_out)
+        << "gpu_capture timed out; output:\n" << run.output;
+    ASSERT_EQ(run.exit_code, 0ul) << "gpu_capture output:\n" << run.output;
+
+    CaptureDocument doc;
+    ASSERT_NO_THROW(doc = CaptureReader::read(mode_dir))
+        << "gpu_capture output:\n"
+        << run.output;
+    EXPECT_TRUE(doc.complete) << "warnings: "
+                              << nlohmann::json(doc.warnings).dump();
+    EXPECT_EQ(doc.api, perfcattle::Api::D3D11);
+    EXPECT_GE(index_of_kind(doc, "clear"), 0);
+    EXPECT_GE(index_of_kind(doc, "draw"), 0);
+    EXPECT_GE(index_of_kind(doc, "present"), 0);
+    EXPECT_NE(find_kind(doc, "swapchain"), nullptr) << dump_resources(doc);
+    std::error_code ec;
+    std::filesystem::remove(mode_log, ec);
+  }
+}
+
 TEST_F(D3D11E2ECapture, PersistentTargetCliSucceedsOnceCaptureCompletes) {
   const std::filesystem::path dir = executable_dir();
   const std::filesystem::path gpu_capture = dir / L"gpu_capture.exe";

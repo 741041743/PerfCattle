@@ -569,6 +569,30 @@ TEST(AndroidControl, ParamsCustomOverrides) {
             "adb -s S shell run-as com.example.app cat /data/local/tmp/perfcap/capture.json");
 }
 
+TEST(AndroidControl, QuotesCustomRemoteDirInPlanCommands) {
+  AndroidCapturePlanOptions options;
+  options.adb = "adb";
+  options.serial = "S";
+  options.package = "com.example.app";
+  options.remote_dir = "/data/local/tmp/perf cap";
+  const AndroidCapturePlan plan = BuildAndroidCapturePlan(options);
+  EXPECT_EQ(join(plan.mkdir_capture_dir),
+            "adb -s S shell run-as com.example.app mkdir -p '/data/local/tmp/perf cap'");
+  EXPECT_EQ(join(plan.clear_capture_files),
+            "adb -s S shell run-as com.example.app rm -f "
+            "'/data/local/tmp/perf cap/capture.pccap' "
+            "'/data/local/tmp/perf cap/capture.json'");
+  EXPECT_EQ(join(plan.poll_sidecar),
+            "adb -s S shell run-as com.example.app cat "
+            "'/data/local/tmp/perf cap/capture.json'");
+  EXPECT_EQ(join(plan.pull_binary),
+            "adb -s S exec-out run-as com.example.app cat "
+            "'/data/local/tmp/perf cap/capture.pccap'");
+  EXPECT_EQ(join(plan.pull_sidecar),
+            "adb -s S exec-out run-as com.example.app cat "
+            "'/data/local/tmp/perf cap/capture.json'");
+}
+
 TEST(AndroidControl, ParseAdbDevicesAndSelection) {
   const std::string output =
       "List of devices attached\n"

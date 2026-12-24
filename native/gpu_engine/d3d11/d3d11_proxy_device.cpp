@@ -5,6 +5,7 @@
 
 #include <d3d11_4.h>
 #include <dxgi1_5.h>
+#include <dxgi1_6.h>
 
 #include <atomic>
 #include <cstdio>
@@ -39,6 +40,18 @@ const InterfaceVtableLevel kSwapChainLevels[] = {
     {"IDXGISwapChain", IID_IDXGISwapChain, 18u},
 };
 
+constexpr size_t kFactoryBaseVtableSlots = 12u;
+const InterfaceVtableLevel kFactoryLevels[] = {
+    {"IDXGIFactory7", IID_IDXGIFactory7, 32u},
+    {"IDXGIFactory6", IID_IDXGIFactory6, 30u},
+    {"IDXGIFactory5", IID_IDXGIFactory5, 29u},
+    {"IDXGIFactory4", IID_IDXGIFactory4, 28u},
+    {"IDXGIFactory3", IID_IDXGIFactory3, 26u},
+    {"IDXGIFactory2", IID_IDXGIFactory2, 25u},
+    {"IDXGIFactory1", IID_IDXGIFactory1, 14u},
+    {"IDXGIFactory", IID_IDXGIFactory, 12u},
+};
+
 constexpr size_t kSlotCreateBuffer = 3u;
 constexpr size_t kSlotCreateTexture2D = 5u;
 constexpr size_t kSlotCreateShaderResourceView = 7u;
@@ -51,6 +64,9 @@ constexpr size_t kSlotCreateComputeShader = 18u;
 constexpr size_t kSlotGetImmediateContext = 40u;
 
 constexpr size_t kSlotSwapChainPresent = 8u;
+constexpr size_t kSlotFactoryCreateSwapChain = 10u;
+constexpr size_t kSlotFactoryCreateSwapChainForHwnd = 15u;
+constexpr size_t kSlotFactoryCreateSwapChainForComposition = 24u;
 
 std::mutex g_install_mutex;
 std::mutex g_vtable_mutex;
@@ -114,6 +130,14 @@ using GetImmediateContextFn = void(STDMETHODCALLTYPE*)(ID3D11Device*,
                                                        ID3D11DeviceContext**);
 using SwapChainPresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT,
                                                        UINT);
+using FactoryCreateSwapChainFn = HRESULT(STDMETHODCALLTYPE*)(
+    IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+using FactoryCreateSwapChainForHwndFn = HRESULT(STDMETHODCALLTYPE*)(
+    IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+using FactoryCreateSwapChainForCompositionFn = HRESULT(STDMETHODCALLTYPE*)(
+    IDXGIFactory2*, IUnknown*, const DXGI_SWAP_CHAIN_DESC1*, IDXGIOutput*,
+    IDXGISwapChain1**);
 
 CreateBufferFn g_orig_create_buffer = nullptr;
 CreateTexture2DFn g_orig_create_texture2d = nullptr;
@@ -126,6 +150,11 @@ CreatePixelShaderFn g_orig_create_pixel_shader = nullptr;
 CreateComputeShaderFn g_orig_create_compute_shader = nullptr;
 GetImmediateContextFn g_orig_get_immediate_context = nullptr;
 SwapChainPresentFn g_orig_swapchain_present = nullptr;
+FactoryCreateSwapChainFn g_orig_factory_create_swapchain = nullptr;
+FactoryCreateSwapChainForHwndFn g_orig_factory_create_swapchain_for_hwnd =
+    nullptr;
+FactoryCreateSwapChainForCompositionFn
+    g_orig_factory_create_swapchain_for_composition = nullptr;
 
 UINT view_dimension_enum(const D3D11_RENDER_TARGET_VIEW_DESC& desc) {
   return static_cast<UINT>(desc.ViewDimension);
@@ -501,6 +530,77 @@ HRESULT STDMETHODCALLTYPE Hook_SwapChainPresent(IDXGISwapChain* self,
   return hr;
 }
 
+bool is_d3d11_creation_device(IUnknown* device) {
+  if (device == nullptr) {
+    return false;
+  }
+  ID3D11Device* d3d_device = nullptr;
+  if (SUCCEEDED(device->QueryInterface(
+          IID_ID3D11Device, reinterpret_cast<void**>(&d3d_device))) &&
+      d3d_device != nullptr) {
+    d3d_device->Release();
+    return true;
+  }
+  return false;
+}
+
+HRESULT STDMETHODCALLTYPE Hook_FactoryCreateSwapChain(
+    IDXGIFactory* self, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc,
+    IDXGISwapChain** ppSwapChain) {
+  if (g_orig_factory_create_swapchain == nullptr) {
+    return E_FAIL;
+  }
+  const HRESULT hr =
+      g_orig_factory_create_swapchain(self, device, desc, ppSwapChain);
+  if (SUCCEEDED(hr) && ppSwapChain != nullptr && *ppSwapChain != nullptr &&
+      is_d3d11_creation_device(device)) {
+    try {
+      install_swapchain_hooks(*ppSwapChain);
+    } catch (...) {
+    }
+  }
+  return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hook_FactoryCreateSwapChainForHwnd(
+    IDXGIFactory2* self, IUnknown* device, HWND hwnd,
+    const DXGI_SWAP_CHAIN_DESC1* desc,
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen_desc,
+    IDXGIOutput* restrict_output, IDXGISwapChain1** ppSwapChain) {
+  if (g_orig_factory_create_swapchain_for_hwnd == nullptr) {
+    return E_FAIL;
+  }
+  const HRESULT hr = g_orig_factory_create_swapchain_for_hwnd(
+      self, device, hwnd, desc, fullscreen_desc, restrict_output,
+      ppSwapChain);
+  if (SUCCEEDED(hr) && ppSwapChain != nullptr && *ppSwapChain != nullptr &&
+      is_d3d11_creation_device(device)) {
+    try {
+      install_swapchain_hooks(*ppSwapChain);
+    } catch (...) {
+    }
+  }
+  return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hook_FactoryCreateSwapChainForComposition(
+    IDXGIFactory2* self, IUnknown* device, const DXGI_SWAP_CHAIN_DESC1* desc,
+    IDXGIOutput* restrict_output, IDXGISwapChain1** ppSwapChain) {
+  if (g_orig_factory_create_swapchain_for_composition == nullptr) {
+    return E_FAIL;
+  }
+  const HRESULT hr = g_orig_factory_create_swapchain_for_composition(
+      self, device, desc, restrict_output, ppSwapChain);
+  if (SUCCEEDED(hr) && ppSwapChain != nullptr && *ppSwapChain != nullptr &&
+      is_d3d11_creation_device(device)) {
+    try {
+      install_swapchain_hooks(*ppSwapChain);
+    } catch (...) {
+    }
+  }
+  return hr;
+}
+
 }  // namespace
 
 D3D11CaptureState& global_d3d11_capture_state() {
@@ -868,6 +968,131 @@ void install_swapchain_hooks(IDXGISwapChain* swapchain) {
       sizeof(kSwapChainLevels) / sizeof(kSwapChainLevels[0]),
       kSwapChainBaseVtableSlots, "IDXGISwapChain");
   interpose_vtable(swapchain, selection.slots, overrides);
+}
+
+size_t probe_factory_vtable_slots(void* object, size_t public_slots) {
+  if (object == nullptr) {
+    return public_slots;
+  }
+  void** vtable = *reinterpret_cast<void***>(object);
+  if (vtable == nullptr) {
+    return public_slots;
+  }
+  // DXGI factory implementations append private virtual methods after the
+  // public IDXGIFactory7 slots (their destructor may invoke them even when
+  // Release drops the last reference). Copy those trailing executable
+  // entries too so destroying a hooked factory never jumps through an
+  // out-of-bounds slot; stop at the first non-executable word (e.g. RTTI).
+  constexpr size_t kMaxVtableSlots = 96u;
+  size_t slots = public_slots;
+  for (size_t i = public_slots; i < kMaxVtableSlots; ++i) {
+    void* entry = nullptr;
+    if (!safe_read_pointer(&vtable[i], entry) || entry == nullptr) {
+      break;
+    }
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(entry, &info, sizeof(info)) != sizeof(info)) {
+      break;
+    }
+    if (info.State != MEM_COMMIT) {
+      break;
+    }
+    const DWORD base_protect = info.Protect & 0xFFu;
+    const bool executable =
+        base_protect == PAGE_EXECUTE || base_protect == PAGE_EXECUTE_READ ||
+        base_protect == PAGE_EXECUTE_READWRITE ||
+        base_protect == PAGE_EXECUTE_WRITECOPY;
+    if (!executable) {
+      break;
+    }
+    slots = i + 1;
+  }
+  return slots;
+}
+
+void install_factory_hooks(void* factory) {
+  if (factory == nullptr || !d3d11_hooks_enabled()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_install_mutex);
+  if (!d3d11_hooks_enabled()) {
+    return;
+  }
+  void** vtable = *reinterpret_cast<void***>(factory);
+  if (vtable == nullptr) {
+    return;
+  }
+  const VtableSizeSelection selection = probe_interface_vtable_size(
+      factory, kFactoryLevels,
+      sizeof(kFactoryLevels) / sizeof(kFactoryLevels[0]),
+      kFactoryBaseVtableSlots, "IDXGIFactory");
+  if (g_orig_factory_create_swapchain == nullptr &&
+      kSlotFactoryCreateSwapChain < selection.slots) {
+    g_orig_factory_create_swapchain =
+        reinterpret_cast<FactoryCreateSwapChainFn>(
+            vtable[kSlotFactoryCreateSwapChain]);
+  }
+  if (g_orig_factory_create_swapchain_for_hwnd == nullptr &&
+      kSlotFactoryCreateSwapChainForHwnd < selection.slots) {
+    g_orig_factory_create_swapchain_for_hwnd =
+        reinterpret_cast<FactoryCreateSwapChainForHwndFn>(
+            vtable[kSlotFactoryCreateSwapChainForHwnd]);
+  }
+  if (g_orig_factory_create_swapchain_for_composition == nullptr &&
+      kSlotFactoryCreateSwapChainForComposition < selection.slots) {
+    g_orig_factory_create_swapchain_for_composition =
+        reinterpret_cast<FactoryCreateSwapChainForCompositionFn>(
+            vtable[kSlotFactoryCreateSwapChainForComposition]);
+  }
+  std::vector<std::pair<size_t, void*>> overrides;
+  if (kSlotFactoryCreateSwapChain < selection.slots) {
+    overrides.emplace_back(kSlotFactoryCreateSwapChain,
+                           reinterpret_cast<void*>(
+                               &Hook_FactoryCreateSwapChain));
+  }
+  if (kSlotFactoryCreateSwapChainForHwnd < selection.slots) {
+    overrides.emplace_back(
+        kSlotFactoryCreateSwapChainForHwnd,
+        reinterpret_cast<void*>(&Hook_FactoryCreateSwapChainForHwnd));
+  }
+  if (kSlotFactoryCreateSwapChainForComposition < selection.slots) {
+    overrides.emplace_back(
+        kSlotFactoryCreateSwapChainForComposition,
+        reinterpret_cast<void*>(
+            &Hook_FactoryCreateSwapChainForComposition));
+  }
+  if (!overrides.empty()) {
+    interpose_vtable(factory,
+                     probe_factory_vtable_slots(factory, selection.slots),
+                     overrides);
+  }
+}
+
+void install_device_factory_hooks(ID3D11Device* device) {
+  if (device == nullptr || !d3d11_hooks_enabled()) {
+    return;
+  }
+  IDXGIDevice* dxgi_device = nullptr;
+  if (FAILED(device->QueryInterface(
+          IID_IDXGIDevice, reinterpret_cast<void**>(&dxgi_device))) ||
+      dxgi_device == nullptr) {
+    return;
+  }
+  IDXGIAdapter* adapter = nullptr;
+  if (SUCCEEDED(dxgi_device->GetAdapter(&adapter)) && adapter != nullptr) {
+    IDXGIFactory* factory = nullptr;
+    if (SUCCEEDED(adapter->GetParent(
+            IID_IDXGIFactory, reinterpret_cast<void**>(&factory))) &&
+        factory != nullptr) {
+      try {
+        install_factory_hooks(factory);
+      } catch (...) {
+      }
+      factory->Release();
+    }
+    adapter->Release();
+  }
+  dxgi_device->Release();
 }
 
 std::string wide_to_utf8(const wchar_t* text) {

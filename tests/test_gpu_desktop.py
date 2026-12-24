@@ -22,6 +22,7 @@ from perfcattle.desktop.widgets.capture_detail import CaptureDetail
 from perfcattle.desktop.widgets.gpu_capture_detail import GpuCaptureDetail
 from perfcattle.gpu.controller import GpuCapture
 from perfcattle.gpu.schema import CAPTURE_BINARY_FILENAME, CAPTURE_SIDECAR_FILENAME, summarize_capture
+from tests.gpu_capture_helpers import write_capture_files
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -189,13 +190,8 @@ def _write_scene_capture(scene_dir: Path, name="gpu_cap"):
         encoding="utf-8",
     )
     cap_dir = scene_dir / "gpu" / name
-    cap_dir.mkdir(parents=True)
     doc = _document()
-    (cap_dir / CAPTURE_BINARY_FILENAME).write_bytes(b"PCCAP")
-    (cap_dir / CAPTURE_SIDECAR_FILENAME).write_text(json.dumps(doc), encoding="utf-8")
-    (cap_dir / "replay.json").write_text(
-        json.dumps({**doc, "replay": _replay()}), encoding="utf-8"
-    )
+    write_capture_files(cap_dir, doc, replay=_replay())
     return doc
 
 
@@ -574,3 +570,36 @@ def test_desktop_service_gpu_delegation_and_closed_guard(tmp_path):
     with pytest.raises(RuntimeError, match="closed"):
         bridge3.gpu_capture_desktop_frame("game.exe")
     assert not any(call[0] == "frame" for call in core3.calls)
+
+
+def test_capture_detail_rejects_truncated_or_missing_gpu_binary(tmp_path):
+    from tests.gpu_capture_helpers import encode_capture_binary
+
+    scene = "gpu_invalid_0001"
+    scene_dir = tmp_path / scene
+    doc = _write_scene_capture(scene_dir, "gpu_cap")
+    cap_dir = scene_dir / "gpu" / "gpu_cap"
+    (cap_dir / CAPTURE_BINARY_FILENAME).write_bytes(
+        encode_capture_binary(doc, truncate=12)
+    )
+    report = ReportData(
+        scene=scene,
+        path=str(scene_dir),
+        metadata={"app": "demo"},
+        result={},
+        logs={},
+        captures=[{"name": "gpu_cap", "kind": "gpu", "size": 100}],
+    )
+    detail = CaptureDetail()
+    try:
+        detail.set_capture(report, "gpu_cap")
+        assert detail.error
+        assert detail.kind is None
+        assert "capture binary" in detail.error or "无效" in detail.error
+
+        (cap_dir / CAPTURE_BINARY_FILENAME).unlink()
+        detail.set_capture(report, "gpu_cap")
+        assert detail.error
+        assert detail.kind is None
+    finally:
+        detail.close()

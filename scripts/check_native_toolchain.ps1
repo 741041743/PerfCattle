@@ -24,6 +24,11 @@
 # When a non-MSVC compiler is used, cl.exe/link.exe are NOT required, but the
 # Windows SDK headers/libs (d3d11.h + d3d11.lib) are still required.
 #
+# GoogleTest is checked as an informational diagnostic: native test builds
+# need a local source for offline configuration (FETCHCONTENT_SOURCE_DIR_GOOGLETEST
+# or PC_GOOGLETEST_SOURCE); packaging builds pass -DBUILD_TESTING=OFF and do not
+# require it.
+#
 # Test hook: setting PC_TOOLCHAIN_FORCE_MISSING=1 makes all tool lookups report
 # missing (used by scripts/test_check_native_toolchain.ps1). It can only force
 # a FAIL, never bypass a check or turn a failure into a pass.
@@ -479,6 +484,26 @@ function Find-WindowsSdk {
     return $null
 }
 
+function Find-GoogleTestSource {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    Add-Candidate -List $candidates -Path $env:FETCHCONTENT_SOURCE_DIR_GOOGLETEST
+    Add-Candidate -List $candidates -Path $env:PC_GOOGLETEST_SOURCE
+    Add-Candidate -List $candidates -Path 'D:\tools\third_party\googletest-1.15.2'
+    if ($PSScriptRoot) {
+        Add-Candidate -List $candidates -Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'native\third_party\googletest-1.15.2')
+    }
+    foreach ($candidate in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+        $cmakeLists = Join-Path $candidate 'CMakeLists.txt'
+        $gtestLists = Join-Path $candidate 'googletest\CMakeLists.txt'
+        if ((Test-Path -LiteralPath $cmakeLists -PathType Leaf) -and
+            (Test-Path -LiteralPath $gtestLists -PathType Leaf)) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
 # ---------------------------------------------------------------------------
 # Checks
 # ---------------------------------------------------------------------------
@@ -533,6 +558,9 @@ if ($null -eq $sdkVersion) {
     Add-Failure "MISSING: Windows SDK 10 with D3D11 headers/libs (looked for $sdkRoot\Include\<ver>\um\d3d11.h and $sdkRoot\Lib\<ver>\um\x64\d3d11.lib)"
 }
 
+# Local GoogleTest source (informational; needed for offline test builds).
+$googleTestSource = Find-GoogleTestSource
+
 # Python >= 3.10 build environment.
 $pythonResult = Find-Python
 $pythonVersion = $null
@@ -566,6 +594,11 @@ if ($null -ne $pythonVersion) {
     Write-Output "Python: $pythonVersion"
 } else {
     Write-Output 'Python: unavailable'
+}
+if ($null -ne $googleTestSource) {
+    Write-Output "GoogleTest: $googleTestSource"
+} else {
+    Write-Output 'GoogleTest: not found (set FETCHCONTENT_SOURCE_DIR_GOOGLETEST or PC_GOOGLETEST_SOURCE for offline test builds; packaging uses -DBUILD_TESTING=OFF)'
 }
 
 if ($script:Failures.Count -gt 0) {

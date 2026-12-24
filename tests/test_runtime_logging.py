@@ -111,3 +111,35 @@ def test_rollover_failure_backs_off_instead_of_raising(tmp_path, monkeypatch):
         )
     finally:
         handler.close()
+
+
+def test_desktop_main_initializes_runtime_file_logging_without_stdout_tee(
+    monkeypatch, tmp_path
+):
+    from perfcattle.desktop import app as desktop_app
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("PERFCATTLE_HOME", str(home))
+    # prepare_runtime() publishes these directly; register them with
+    # monkeypatch as well so no PERFCATTLE_* env leaks into later tests.
+    monkeypatch.setenv("PERFCATTLE_REPORT_DIR", str(home / "report"))
+    monkeypatch.setenv("PERFCATTLE_CONFIG_DIR", str(home / "config"))
+    calls = []
+
+    def fake_setup(log_file=None, tee_stdout=True, stdout_to_console=False):
+        calls.append((log_file, tee_stdout, stdout_to_console))
+        return log_file
+
+    import perfcattle.core.logging_config as logging_config
+
+    monkeypatch.setattr(logging_config, "setup_runtime_logging", fake_setup)
+    # Stop before Qt import so the test only covers logging initialization.
+    monkeypatch.setitem(__import__("sys").modules, "PySide6", None)
+    monkeypatch.setitem(__import__("sys").modules, "PySide6.QtWidgets", None)
+    code = desktop_app.main([])
+    assert code == 2
+    assert calls
+    log_file, tee_stdout, stdout_to_console = calls[-1]
+    assert log_file == str(home / "logs" / "perfcattle.log")
+    assert tee_stdout is False
+    assert stdout_to_console is False

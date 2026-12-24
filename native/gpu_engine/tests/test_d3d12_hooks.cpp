@@ -589,10 +589,11 @@ TEST(D3D12PatchRegistry, RestoreSkipsFreedSlotWithWarning) {
 
   ASSERT_TRUE(VirtualFree(page, 0, MEM_RELEASE) != FALSE);
 
-  // Restoring must not touch unmapped memory; it records warnings instead.
+  // Restoring must not touch unmapped memory; skipped restores are recorded
+  // as warnings AND counted as verification failures.
   registry.restore();
   EXPECT_GE(registry.warnings().size(), 2u);
-  EXPECT_EQ(registry.verify_restored(), 0u);
+  EXPECT_EQ(registry.verify_restored(), 2u);
 }
 
 TEST(D3D12PatchRegistry, RestoreLeavesExternallyChangedSlotAlone) {
@@ -609,6 +610,8 @@ TEST(D3D12PatchRegistry, RestoreLeavesExternallyChangedSlotAlone) {
   *slot = reinterpret_cast<ULONGLONG>(other);
   registry.restore();
   EXPECT_EQ(*slot, reinterpret_cast<ULONGLONG>(other));
+  // The restore was skipped (slot no longer matched our patch); verify must
+  // report it as a failure rather than passing.
   EXPECT_EQ(registry.verify_restored(), 1u);
   ASSERT_TRUE(VirtualFree(page, 0, MEM_RELEASE) != FALSE);
 }
@@ -636,18 +639,20 @@ TEST(D3D12FunctionHooks, InstallIsIdempotentAndRestoresPatches) {
 
   perfcattle::d3d12_restore_function_hooks();
   EXPECT_EQ(perfcattle::d3d12_verify_function_hooks_restored(), 0u);
-  // Restore resets patch bookkeeping and the install flag honestly.
-  size_t iat_after_restore = 1;
-  size_t export_after_restore = 1;
+  // Patch records are retained until verification/next install so teardown
+  // verification can re-read every slot.
+  size_t iat_after_restore = 0;
+  size_t export_after_restore = 0;
   perfcattle::d3d12_function_patch_counts(&iat_after_restore,
                                          &export_after_restore);
-  EXPECT_EQ(iat_after_restore, 0u);
-  EXPECT_EQ(export_after_restore, 0u);
+  EXPECT_EQ(iat_after_restore, iat_first);
+  EXPECT_EQ(export_after_restore, export_first);
   // Restoring again is safe.
   perfcattle::d3d12_restore_function_hooks();
   EXPECT_EQ(perfcattle::d3d12_verify_function_hooks_restored(), 0u);
 
-  // Re-installing after restore works and patches the same surface again.
+  // Re-installing after restore clears stale records and patches the same
+  // surface again.
   ASSERT_TRUE(perfcattle::d3d12_install_function_hooks(&error)) << error;
   size_t iat_reinstalled = 0;
   size_t export_reinstalled = 0;

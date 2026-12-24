@@ -21,6 +21,10 @@ ZIP 内固定有一层与包同名的根目录，解压时不会把文件散落�
             unity/frame_debugger_*.frame-debugger.raw FrameDebugger 消息原始载荷（已省略重复预览像素）
             unity/frame_debugger_*.frame-debugger.json FrameDebugger 当前帧渲染事件与详情 JSON
             unity/meta.json         Unity 采集元信息
+            gpu/manifest.json       场景内 GPU 抓帧清单
+            gpu/<capture>/capture.pccap GPU 抓帧二进制记录
+            gpu/<capture>/capture.json  GPU 抓帧元数据与事件/资源摘要
+            gpu/<capture>/replay.json   GPU 抓帧分析/回放导出 JSON
 
 对比导出（``/apm/export/compare``）在此基础上生成一份对比汇总，并把每份
 报告的导出内容放在 ``scenes/<scene>/`` 下，便于离线查看和二次分析：
@@ -35,7 +39,7 @@ ZIP 内固定有一层与包同名的根目录，解压时不会把文件散落�
 原始采集日志（``*.log`` 与 ``apm_session.json``，1 秒采样）不再打入导出包，
 只保留逐帧的 Unity 数据与各报告的汇总文件。
 
-没有 Unity 产物的单报告仍然只返回 Excel，保持旧行为。
+没有 Unity 或 GPU 抓帧产物的单报告仍然只返回 Excel，保持旧行为。
 """
 import datetime
 import json
@@ -78,8 +82,8 @@ README = """PerfCattle 测试报告导出包
 ZIP 内所有文件都位于 {root} 下，直接解压即可，不会散落到当前目录；
 下文路径均相对该目录。
 
-本包由 PerfCattle 测试报告页的“导出”生成，包含性能数据、报告元信息和
-Unity 采集文件。下面按包内实际文件逐一说明。
+本包由 PerfCattle 测试报告页的“导出”生成，包含性能数据、报告元信息、
+Unity 采集文件与 GPU 抓帧文件（gpu/ 目录）。下面按包内实际文件逐一说明。
 
 文件清单
 --------
@@ -96,6 +100,10 @@ Unity 采集文件。下面按包内实际文件逐一说明。
 - unity/frame_debugger_*.frame-debugger.raw：FrameDebugger Player 消息原始载荷（已省略每个事件重复的预览像素）。
 - unity/frame_debugger_*.frame-debugger.json：FrameDebugger 当前帧事件、渲染详情与原生分析 JSON，可直接交给 AI 分析。
 - unity/frame_debugger_*.screenshot.png / *.event_*.png：性能牛从 FrameDebugger 详情解析出的当前帧截图与逐事件渲染目标缩略图。
+- gpu/manifest.json：场景内 GPU 抓帧清单（抓帧名称、API、完整性、摘要）。
+- gpu/<capture>/capture.pccap：原生 GPU 引擎写出的二进制抓帧记录（格式 v1，不含命令流/像素数据）。
+- gpu/<capture>/capture.json：GPU 抓帧元数据、事件与资源记录。
+- gpu/<capture>/replay.json：GPU 抓帧分析导出 JSON（显式声明 replay 不支持，不伪造像素或命令回放）。
 - .json：用任意文本编辑器或脚本读取，不需要安装 Unity。
 
 JSON 说明
@@ -141,6 +149,7 @@ ZIP 内所有文件都位于 {root} 下，直接解压即可，不会散落到�
 - scenes/<scene>/unity/frame_debugger_*.frame-debugger.raw：FrameDebugger Player 消息原始载荷（预览像素已省略）。
 - scenes/<scene>/unity/frame_debugger_*.frame-debugger.json：FrameDebugger 当前帧事件、渲染详情与原生分析 JSON。
 - scenes/<scene>/unity/frame_debugger_*.screenshot.png / *.event_*.png：帧截图与逐事件渲染目标缩略图。
+- scenes/<scene>/gpu/manifest.json、gpu/<capture>/capture.pccap、capture.json、replay.json：该报告的 GPU 抓帧清单、二进制记录、元数据与分析导出。
 
 说明
 ----
@@ -168,6 +177,17 @@ def _describe_member(relative):
     """按包内相对路径返回 (类型, 用途说明)，用于生成文件清单。"""
     name = relative.rsplit("/", 1)[-1]
     lower = name.lower()
+    normalized = relative.replace("\\", "/")
+    if "gpu" in normalized.split("/")[:-1]:
+        if lower == "manifest.json":
+            return "GPU 抓帧清单", "场景内 GPU 抓帧名称、API、完整性与摘要"
+        if lower == "capture.pccap":
+            return "GPU 抓帧二进制", "原生 GPU 引擎写出的长度前缀记录（格式 v1，不含命令流/像素数据）"
+        if lower == "capture.json":
+            return "GPU 抓帧元数据", "抓帧 API、帧信息、资源与事件记录"
+        if lower == "replay.json":
+            return "GPU 抓帧分析 JSON", "显式声明 replay 不支持并给出事件/资源摘要，不伪造回放或缩略图"
+        return "GPU 抓帧文件", ""
     if relative == "compare.xls":
         return "对比汇总（Excel）", "指标为行、报告为列；Scenes 工作表列出每份报告的信息"
     if relative == "compare.json":
@@ -354,6 +374,24 @@ class ReportPackageExporter(object):
         ]
 
     @staticmethod
+    def _gpu_files(scene_dir):
+        root = os.path.join(scene_dir, "gpu")
+        if not os.path.isdir(root) or os.path.islink(root):
+            return []
+        files = []
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = sorted(
+                name
+                for name in dirnames
+                if not os.path.islink(os.path.join(dirpath, name))
+            )
+            for name in sorted(filenames):
+                path = os.path.join(dirpath, name)
+                if os.path.isfile(path) and not os.path.islink(path):
+                    files.append(path)
+        return files
+
+    @staticmethod
     def _read_json(path):
         try:
             with open(path, "r", encoding="utf-8") as fp:
@@ -439,6 +477,8 @@ class ReportPackageExporter(object):
             or frame_debugger_jsons
             or frame_previews
         )
+        gpu_files = self._gpu_files(scene_dir)
+        has_gpu = bool(gpu_files)
 
         warnings = []
         json_files = []
@@ -489,6 +529,7 @@ class ReportPackageExporter(object):
         members.extend(frame_debugger_raws)
         members.extend(frame_debugger_jsons)
         members.extend(frame_previews)
+        members.extend(gpu_files)
         members = self._dedupe(members)
 
         return {
@@ -496,7 +537,12 @@ class ReportPackageExporter(object):
             "scene_dir": scene_dir,
             "xls": xls_path,
             "has_unity": has_unity,
+            "has_gpu": has_gpu,
             "members": members,
+            "gpu_files": [
+                os.path.relpath(path, scene_dir).replace(os.sep, "/")
+                for path in gpu_files
+            ],
             "unity_files": [
                 os.path.relpath(path, scene_dir).replace(os.sep, "/")
                 for path in raw_files
@@ -528,7 +574,7 @@ class ReportPackageExporter(object):
             top_markers=top_markers,
             slow_frames=slow_frames,
         )
-        if not collected["has_unity"]:
+        if not collected["has_unity"] and not collected["has_gpu"]:
             return {
                 "status": 1,
                 "msg": "success",
@@ -605,6 +651,7 @@ class ReportPackageExporter(object):
             "package": True,
             "xls": collected["xls"],
             "unity_files": collected["unity_files"],
+            "gpu_files": collected.get("gpu_files", []),
             "json_files": collected["json_files"],
             "warnings": collected["warnings"],
         }

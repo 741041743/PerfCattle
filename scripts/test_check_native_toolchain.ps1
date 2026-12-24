@@ -111,6 +111,7 @@ Write-CaseOutput 'normal check' $normal
 if ($normal.ExitCode -ne 0) { Add-TestFailure "normal check exited $($normal.ExitCode), expected 0" }
 if ($normal.Text -notmatch '(?m)^Toolchain: PASS\s*$') { Add-TestFailure 'normal check did not print Toolchain: PASS' }
 if ($normal.Text -notmatch '(?m)^Python: \d') { Add-TestFailure 'normal check did not print a Python: version line' }
+if ($normal.Text -notmatch '(?m)^GoogleTest: ') { Add-TestFailure 'normal check did not print a GoogleTest: diagnostic line' }
 
 # Expected versions of the real installed portable tools (fallback: the
 # versions reported by the normal run, which already resolved the real tools).

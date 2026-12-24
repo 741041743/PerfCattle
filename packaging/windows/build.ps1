@@ -161,7 +161,10 @@ try {
             '-S', $nativeSource,
             '-B', $NativeBuildDir,
             '-G', 'Ninja',
-            "-DCMAKE_BUILD_TYPE=$Configuration"
+            "-DCMAKE_BUILD_TYPE=$Configuration",
+            # Packaging only needs the engine binaries; disabling tests keeps
+            # clean/offline native builds independent of GoogleTest downloads.
+            '-DBUILD_TESTING=OFF'
         )
         $cacheFile = Join-Path $NativeBuildDir 'CMakeCache.txt'
         if (-not (Test-Path -LiteralPath $cacheFile -PathType Leaf)) {

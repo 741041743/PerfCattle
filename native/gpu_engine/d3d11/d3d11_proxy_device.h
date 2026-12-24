@@ -115,6 +115,18 @@ void record_device_adapter(ID3D11Device* device);
 /* Registers the swapchain descriptor and patches Present (idempotent). */
 void install_swapchain_hooks(IDXGISwapChain* swapchain);
 
+/* Interposes DXGI factory swapchain creation (CreateSwapChain,
+ * CreateSwapChainForHwnd, CreateSwapChainForComposition) so a swapchain
+ * created after D3D11CreateDevice (not only via
+ * D3D11CreateDeviceAndSwapChain) still gets Present hooked when the passed
+ * device is a D3D11 device. Observation only and idempotent per factory. */
+void install_factory_hooks(void* factory);
+
+/* Resolves IDXGIDevice::GetAdapter()->GetParent() from a D3D11 device and
+ * installs factory hooks on that factory (covers apps that never call
+ * CreateDXGIFactory* themselves). */
+void install_device_factory_hooks(ID3D11Device* device);
+
 /* Installs context hooks; defined in d3d11_proxy_context.cpp. */
 void install_context_hooks(ID3D11DeviceContext* context);
 

@@ -48,8 +48,10 @@ from perfcattle.gpu.schema import (
     CAPTURE_SIDECAR_FILENAME,
     CaptureSchemaError,
     load_capture_json,
+    parse_capture_binary,
     summarize_capture,
     validate_capture,
+    validate_capture_pair,
 )
 
 SUPPORTED_ANDROID_APIS = ("vulkan", "gles")
@@ -99,6 +101,7 @@ _PCCAP_MAGIC = b"PCGPUCAP"
 _PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
 _SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 _SAFE_SHELL_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:@%+=,-]+$")
+_REMOTE_DIR_RE = re.compile(r"^/[A-Za-z0-9_./@%+=,-]+$")
 
 _REJECT_JSON_CONSTANTS = object()
 
@@ -387,7 +390,12 @@ class AndroidGpuController:
     @staticmethod
     def _validate_remote_dir(remote_dir) -> str:
         text = "" if remote_dir is None else str(remote_dir)
-        if not text or any(ch in text for ch in ("\n", "\r", "\0")):
+        if (
+            not text
+            or not _REMOTE_DIR_RE.match(text)
+            or "//" in text
+            or any(part in (".", "..") for part in text.split("/"))
+        ):
             raise ValueError(f"invalid remote capture directory: {remote_dir!r}")
         return text
 
@@ -690,8 +698,9 @@ class AndroidGpuController:
             self._adb_args(
                 selected,
                 "shell",
-                f"run-as {package_text} rm -f {relative_dir}/capture.pccap "
-                f"{relative_dir}/capture.json",
+                f"run-as {package_text} rm -f "
+                f"{_shell_quote(relative_dir + '/capture.pccap')} "
+                f"{_shell_quote(relative_dir + '/capture.json')}",
             )
         )
 
@@ -764,7 +773,7 @@ class AndroidGpuController:
                 )
             result = self._shell(
                 serial,
-                f"run-as {package} cat {sidecar}",
+                f"run-as {package} cat {_shell_quote(sidecar)}",
                 timeout=min(self.command_timeout, max(1.0, timeout)),
                 stage="capture",
                 allow_failure=True,
@@ -828,7 +837,10 @@ class AndroidGpuController:
         expected_api=DEFAULT_ANDROID_API,
     ) -> tuple[dict, bytes]:
         # Pull the binary first, binary-safe through exec-out.
-        remote_binary = f"run-as {package} cat {remote_dir}/{CAPTURE_BINARY_FILENAME}"
+        remote_binary = (
+            f"run-as {package} cat "
+            f"{_shell_quote(remote_dir + '/' + CAPTURE_BINARY_FILENAME)}"
+        )
         binary_result = self._run(
             self._adb_args(serial, "exec-out", remote_binary),
             timeout=max(self.command_timeout, 30.0),
@@ -845,13 +857,18 @@ class AndroidGpuController:
                 stage="pull",
             )
         binary = _to_bytes(getattr(binary_result, "stdout", b""))
-        if len(binary) < 16 or not binary.startswith(_PCCAP_MAGIC):
+        binary_info = parse_capture_binary(binary)
+        if not binary_info["valid"]:
             raise AndroidGpuError(
-                "invalid capture: capture.pccap is missing the PCGPUCAP header",
+                "invalid capture: capture.pccap is invalid: "
+                + "; ".join(binary_info["errors"]),
                 stage="validate",
             )
 
-        remote_sidecar = f"run-as {package} cat {remote_dir}/{CAPTURE_SIDECAR_FILENAME}"
+        remote_sidecar = (
+            f"run-as {package} cat "
+            f"{_shell_quote(remote_dir + '/' + CAPTURE_SIDECAR_FILENAME)}"
+        )
         sidecar_result = self._run(
             self._adb_args(serial, "exec-out", remote_sidecar),
             timeout=max(self.command_timeout, 30.0),
@@ -899,6 +916,19 @@ class AndroidGpuController:
         if document.get("complete") is not True:
             raise AndroidGpuError(
                 "invalid capture: capture.json is not complete", stage="validate"
+            )
+        pair_errors = validate_capture_pair(
+            binary_info, document, expected_api=expected_api
+        )
+        if pair_errors:
+            raise AndroidGpuError(
+                "invalid capture: " + "; ".join(pair_errors), stage="validate"
+            )
+        if not binary_info["complete"]:
+            raise AndroidGpuError(
+                "invalid capture: capture.pccap does not contain a complete "
+                "end record",
+                stage="validate",
             )
 
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -994,8 +1024,9 @@ class AndroidGpuController:
             )
             self._shell(
                 selected,
-                f"run-as {package_text} rm -f {_shell_quote(relative_dir)}/{CAPTURE_BINARY_FILENAME} "
-                f"{_shell_quote(relative_dir)}/{CAPTURE_SIDECAR_FILENAME}",
+                f"run-as {package_text} rm -f "
+                f"{_shell_quote(relative_dir + '/' + CAPTURE_BINARY_FILENAME)} "
+                f"{_shell_quote(relative_dir + '/' + CAPTURE_SIDECAR_FILENAME)}",
                 timeout=self.command_timeout,
                 stage=stage,
                 allow_failure=True,

@@ -324,6 +324,28 @@ if(BUILD_TESTING)
   set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
   set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
   set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+  # Offline test builds: FetchContent honors FETCHCONTENT_SOURCE_DIR_GOOGLETEST
+  # and skips the GitHub download entirely. Also accept PC_GOOGLETEST_SOURCE or
+  # the known local cache under D:/tools/third_party so clean configure works
+  # without network access. Packaging builds pass -DBUILD_TESTING=OFF and never
+  # need GoogleTest at all.
+  if(NOT FETCHCONTENT_SOURCE_DIR_GOOGLETEST)
+    if(DEFINED ENV{FETCHCONTENT_SOURCE_DIR_GOOGLETEST} AND
+       NOT "$ENV{FETCHCONTENT_SOURCE_DIR_GOOGLETEST}" STREQUAL "")
+      set(FETCHCONTENT_SOURCE_DIR_GOOGLETEST
+          "$ENV{FETCHCONTENT_SOURCE_DIR_GOOGLETEST}"
+          CACHE PATH "Local googletest source for offline test builds" FORCE)
+    elseif(DEFINED ENV{PC_GOOGLETEST_SOURCE} AND
+           NOT "$ENV{PC_GOOGLETEST_SOURCE}" STREQUAL "")
+      set(FETCHCONTENT_SOURCE_DIR_GOOGLETEST
+          "$ENV{PC_GOOGLETEST_SOURCE}"
+          CACHE PATH "Local googletest source for offline test builds" FORCE)
+    elseif(EXISTS "D:/tools/third_party/googletest-1.15.2/CMakeLists.txt")
+      set(FETCHCONTENT_SOURCE_DIR_GOOGLETEST
+          "D:/tools/third_party/googletest-1.15.2"
+          CACHE PATH "Local googletest source for offline test builds" FORCE)
+    endif()
+  endif()
   FetchContent_Declare(
     googletest
     URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.zip

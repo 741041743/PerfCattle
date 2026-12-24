@@ -57,6 +57,7 @@ from perfcattle.collector.network import Network
 from perfcattle.collector.thermal import ThermalSensor
 from perfcattle.core.platform import Platform
 from perfcattle.core.selection_cache import ApmSelectionCache
+from perfcattle.gpu.schema import validate_capture_files
 from perfcattle.gpu.store import (
     MANIFEST_FILENAME,
     archive_gpu_capture,
@@ -92,6 +93,25 @@ def _normalize_enabled_metrics(metrics):
 
 def _metric_enabled(enabled, name):
     return name in enabled
+
+
+def _mark_gpu_capture_unverified(capture, reason):
+    """Downgrade a capture whose replay/validation failed to incomplete."""
+    try:
+        capture.complete = False
+        if not getattr(capture, "error", ""):
+            capture.error = reason
+        warnings = list(getattr(capture, "warnings", None) or [])
+        warnings.append(reason)
+        capture.warnings = warnings
+        summary = getattr(capture, "summary", None)
+        if isinstance(summary, dict) and summary:
+            updated = dict(summary)
+            updated["complete"] = False
+            updated["warning_count"] = len(warnings)
+            capture.summary = updated
+    except Exception:
+        pass
 
 
 class _StopOperation:
@@ -2006,6 +2026,21 @@ class PerfCattleService:
                 action, exc, exe=str(exe or "")
             )
             raise
+        if capture is not None and getattr(capture, "complete", False):
+            validation_errors = []
+            try:
+                validation_errors = validate_capture_files(
+                    getattr(capture, "capture_dir", "")
+                )
+            except Exception as exc:
+                validation_errors = [str(exc)]
+            if validation_errors:
+                _mark_gpu_capture_unverified(
+                    capture,
+                    "capture validation failed: {}".format(
+                        "; ".join(validation_errors)
+                    ),
+                )
         if (
             capture is not None
             and getattr(capture, "complete", False)
@@ -2019,17 +2054,9 @@ class PerfCattleService:
                     exc,
                     capture_dir=str(getattr(capture, "capture_dir", "")),
                 )
-                try:
-                    warnings = list(getattr(capture, "warnings", []) or [])
-                    warnings.append("replay export failed: {}".format(exc))
-                    capture.warnings = warnings
-                    summary = getattr(capture, "summary", None)
-                    if isinstance(summary, dict) and summary:
-                        updated_summary = dict(summary)
-                        updated_summary["warning_count"] = len(warnings)
-                        capture.summary = updated_summary
-                except Exception:
-                    pass
+                _mark_gpu_capture_unverified(
+                    capture, "replay export failed: {}".format(exc)
+                )
             else:
                 capture.replay = replay_document
         try:
@@ -2041,6 +2068,16 @@ class PerfCattleService:
                 scene_name=requested_scene,
             )
         except Exception as exc:
+            cleanup_capture_dir = getattr(
+                controller, "cleanup_capture_dir", None
+            )
+            if callable(cleanup_capture_dir) and capture is not None:
+                try:
+                    cleanup_capture_dir(capture)
+                except Exception:
+                    logger.debug(
+                        "failed to clean up GPU capture temp dir", exc_info=True
+                    )
             self._publish(
                 "capture_progress",
                 {
@@ -2065,6 +2102,23 @@ class PerfCattleService:
                 },
             )
             raise
+        if (
+            capture is not None
+            and isinstance(entry, dict)
+            and entry.get("complete") is False
+            and getattr(capture, "complete", False)
+        ):
+            _mark_gpu_capture_unverified(
+                capture, "archived GPU capture did not verify as complete"
+            )
+        cleanup_capture_dir = getattr(controller, "cleanup_capture_dir", None)
+        if callable(cleanup_capture_dir) and capture is not None:
+            try:
+                cleanup_capture_dir(capture)
+            except Exception:
+                logger.debug(
+                    "failed to clean up GPU capture temp dir", exc_info=True
+                )
         self._publish(
             "capture_progress",
             {

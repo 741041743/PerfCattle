@@ -382,14 +382,15 @@ AndroidCapturePlan BuildAndroidCapturePlan(
   if (!options.app_apk.empty()) {
     plan.install_app = BuildInstallCommand(adb, serial, options.app_apk);
   }
-  const std::string run_as_dir =
-      AndroidShellQuote(AndroidRunAsCapturePath(pkg, remote));
+  const std::string run_as_dir = AndroidRunAsCapturePath(pkg, remote);
+  const std::string quoted_run_as_dir = AndroidShellQuote(run_as_dir);
   plan.mkdir_capture_dir = BuildShellCommand(
-      adb, serial, "run-as " + pkg + " mkdir -p " + run_as_dir);
+      adb, serial, "run-as " + pkg + " mkdir -p " + quoted_run_as_dir);
   plan.clear_capture_files = BuildShellCommand(
       adb, serial,
-      "run-as " + pkg + " rm -f " + run_as_dir + "/capture.pccap " +
-          run_as_dir + "/capture.json");
+      "run-as " + pkg + " rm -f " +
+          AndroidShellQuote(run_as_dir + "/capture.pccap") + " " +
+          AndroidShellQuote(run_as_dir + "/capture.json"));
 
   const std::string default_layer_name =
       gles ? kAndroidGlesLayerName : kAndroidLayerName;
@@ -457,15 +458,19 @@ AndroidCapturePlan BuildAndroidCapturePlan(
       adb, serial,
       "am start -n " + AndroidShellQuote(pkg) + "/" +
           AndroidShellQuote(activity));
+  const std::string remote_sidecar =
+      AndroidShellQuote(remote + "/capture.json");
+  const std::string remote_binary =
+      AndroidShellQuote(remote + "/capture.pccap");
   plan.poll_sidecar =
       BuildShellCommand(adb, serial,
-                        "run-as " + pkg + " cat " + remote + "/capture.json");
+                        "run-as " + pkg + " cat " + remote_sidecar);
   plan.pull_binary =
       BuildExecOutCommand(adb, serial,
-                          "run-as " + pkg + " cat " + remote + "/capture.pccap");
+                          "run-as " + pkg + " cat " + remote_binary);
   plan.pull_sidecar =
       BuildExecOutCommand(adb, serial,
-                          "run-as " + pkg + " cat " + remote + "/capture.json");
+                          "run-as " + pkg + " cat " + remote_sidecar);
 
   for (const std::string& setting : AndroidApiSettings(plan.api)) {
     plan.snapshot_settings.push_back(setting);

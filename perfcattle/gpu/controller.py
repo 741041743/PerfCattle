@@ -29,6 +29,7 @@ from perfcattle.gpu.schema import (
     load_capture_json,
     summarize_capture,
     validate_capture,
+    validate_capture_files,
 )
 
 GPU_ACTION_CAPTURE = "gpu_capture"
@@ -50,6 +51,7 @@ class GpuSession:
     triggered: bool = False
     options: dict = field(default_factory=dict)
     error: str = ""
+    temporary: bool = False
 
     @property
     def id(self) -> int:
@@ -83,6 +85,7 @@ class GpuCapture:
     name: str = ""
     archive_dir: str = ""
     replay_path: str = ""
+    temporary: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -364,6 +367,7 @@ class GpuCaptureController:
                 started_at=time.time(),
                 active=True,
                 options=dict(opts),
+                temporary=bool(temp_dir),
             )
         except Exception as exc:
             if temp_dir:
@@ -459,6 +463,7 @@ class GpuCaptureController:
             args=session.args,
             started_at=session.started_at,
             completed_at=time.time(),
+            temporary=bool(getattr(session, "temporary", False)),
         )
         if not json_path.is_file():
             return GpuCapture(
@@ -480,6 +485,15 @@ class GpuCaptureController:
                 **base,
                 complete=False,
                 error="invalid capture.json: {}".format("; ".join(errors)),
+            )
+        file_errors = validate_capture_files(session.output_dir, document)
+        if file_errors:
+            return GpuCapture(
+                **base,
+                complete=False,
+                error="invalid capture files: {}".format(
+                    "; ".join(file_errors)
+                ),
             )
         summary = summarize_capture(document)
         events = document.get("events")
@@ -634,7 +648,12 @@ class GpuCaptureController:
             try:
                 if json_path.is_file():
                     document = load_capture_json(json_path)
-                    if not validate_capture(document) and document.get("complete") is True:
+                    if (
+                        document.get("complete") is True
+                        and not validate_capture_files(
+                            session.output_dir, document
+                        )
+                    ):
                         return True
             except Exception:
                 # Mid-write / missing sidecar: keep polling until timeout.
@@ -693,6 +712,8 @@ class GpuCaptureController:
                 try:
                     capture = self._stop_session(session, emit=False)
                 except Exception as stop_exc:
+                    if session.temporary:
+                        self._remove_temp_dir(session.output_dir)
                     session = None
                     timed_out = GpuBridgeError(
                         "GPU capture did not complete: {}; cleanup failed: {}".format(
@@ -701,6 +722,8 @@ class GpuCaptureController:
                         code="timeout",
                     )
                     raise timed_out from stop_exc
+                if session.temporary:
+                    self._remove_temp_dir(session.output_dir)
                 session = None
                 detail = capture.error or timeout_detail
                 raise GpuBridgeError(
@@ -729,6 +752,8 @@ class GpuCaptureController:
                     logger.warning(
                         "failed to clean up GPU capture session: %s", stop_exc
                     )
+            if session is not None and getattr(session, "temporary", False):
+                self._remove_temp_dir(session.output_dir)
             if cleanup_error is not None:
                 if isinstance(exc, GpuBridgeError):
                     chained = GpuBridgeError(
@@ -755,6 +780,34 @@ class GpuCaptureController:
             if not _error_emitted(exc):
                 self._surface_error(action, exc, fields={"exe": str(exe or "")})
             raise
+
+    # ----------------------------------------------------------- cleanup
+
+    @staticmethod
+    def _remove_temp_dir(directory: str) -> bool:
+        if not directory:
+            return False
+        try:
+            shutil.rmtree(directory, ignore_errors=True)
+            return True
+        except Exception:
+            logger.warning(
+                "failed to remove temporary GPU capture directory %s",
+                directory,
+                exc_info=True,
+            )
+            return False
+
+    def cleanup_capture_dir(self, capture) -> bool:
+        """Remove a controller-managed temporary capture dir after archiving.
+
+        Caller-provided output directories are never removed; only captures
+        created from a controller-owned temp directory carry
+        ``temporary=True``.
+        """
+        if not getattr(capture, "temporary", False):
+            return False
+        return self._remove_temp_dir(getattr(capture, "capture_dir", "") or "")
 
     # ------------------------------------------------------------ replay
 

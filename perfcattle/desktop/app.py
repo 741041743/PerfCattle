@@ -133,6 +133,19 @@ def _run_self_test(args):
             }
         )
 
+        logging_ok = False
+        log_path = os.path.join(str(data), "logs", "perfcattle.log")
+        try:
+            from perfcattle.core.logging_config import setup_runtime_logging
+
+            setup_runtime_logging(log_file=log_path, tee_stdout=False)
+            logging_ok = os.path.isfile(log_path)
+            result["log_file"] = log_path
+        except Exception as exc:
+            result["log_file"] = log_path
+            result["logging_error"] = str(exc)
+            logging_ok = False
+
         service = None
         try:
             from perfcattle.application.service import PerfCattleService
@@ -156,8 +169,9 @@ def _run_self_test(args):
             if redirect is not None:
                 _restore_self_test_dirs(*redirect)
                 redirect = None
-        result["ok"] = bool(probe_completed)
-        exit_code = 0 if probe_completed else 1
+        result["logging_ok"] = bool(logging_ok)
+        result["ok"] = bool(probe_completed and logging_ok)
+        exit_code = 0 if result["ok"] else 1
     except Exception as exc:
         if redirect is not None:
             _restore_self_test_dirs(*redirect)
@@ -171,7 +185,12 @@ def _run_self_test(args):
     _write_line("stdout", line)
     _write_output_file(output_path, line)
     if exit_code != 0:
-        _write_line("stderr", result.get("error") or "GPU probe failed")
+        _write_line(
+            "stderr",
+            result.get("error")
+            or result.get("logging_error")
+            or "GPU probe or runtime logging check failed",
+        )
     return exit_code
 
 
@@ -184,7 +203,17 @@ def main(argv=None):
     try:
         from perfcattle.core.runtime_paths import prepare_runtime
 
-        prepare_runtime()
+        prepared = prepare_runtime()
+        log_path = os.path.join(
+            str(prepared.get("data_dir") or ""), "logs", "perfcattle.log"
+        )
+        try:
+            from perfcattle.core.logging_config import setup_runtime_logging
+
+            # GUI (windowed) builds have no console on which to tee stdout.
+            setup_runtime_logging(log_file=log_path, tee_stdout=False)
+        except Exception:
+            traceback.print_exc()
     except Exception:
         traceback.print_exc()
         return 1

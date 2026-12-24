@@ -33,6 +33,7 @@ from perfcattle.gpu.schema import (
     CAPTURE_SIDECAR_FILENAME,
     load_capture_json,
     summarize_capture,
+    validate_capture_files,
 )
 
 GPU_DIRNAME = "gpu"
@@ -237,6 +238,24 @@ def _entry_from_directory(scene_dir, name: str) -> dict | None:
         except Exception:
             document = {}
             summary = {}
+    sidecar_document = None
+    sidecar_file = directory / CAPTURE_SIDECAR_FILENAME
+    if sidecar_file.is_file() and not sidecar_file.is_symlink():
+        try:
+            sidecar_document = load_capture_json(sidecar_file)
+        except Exception:
+            sidecar_document = None
+    validation_errors = validate_capture_files(
+        directory, sidecar_document if isinstance(sidecar_document, dict) else None
+    )
+    verified_complete = bool(
+        isinstance(sidecar_document, dict)
+        and sidecar_document.get("complete") is True
+        and not validation_errors
+    )
+    if not verified_complete and isinstance(summary, dict) and summary:
+        summary = dict(summary)
+        summary["complete"] = False
     if (directory / CAPTURE_SIDECAR_FILENAME).is_file():
         relative = "{}/{}/{}".format(GPU_DIRNAME, name, CAPTURE_SIDECAR_FILENAME)
     elif json_path is not None:
@@ -256,12 +275,14 @@ def _entry_from_directory(scene_dir, name: str) -> dict | None:
         "kind": "gpu",
         "path": relative,
         "api": summary.get("api") or document.get("api") or "",
-        "complete": bool(summary.get("complete", document.get("complete", False))),
+        "complete": verified_complete,
         "created_at": created_at,
         "summary": summary,
         "event_count": summary.get("event_count", 0),
         "resource_count": summary.get("resource_count", 0),
         "has_replay": (directory / REPLAY_FILENAME).is_file(),
+        "valid": not validation_errors,
+        "validation_errors": list(validation_errors),
     }
 
 
@@ -280,11 +301,13 @@ def list_gpu_report_captures(scene_dir) -> list[dict]:
         built = _entry_from_directory(scene_dir, name)
         if built is None:
             continue
-        # Preserve manifest metadata when present, while trusting only safe
-        # resolved fields for paths and sizes.
-        for key in ("api", "complete", "created_at", "summary", "event_count", "resource_count"):
-            if key in raw and raw[key] not in (None, "", {}):
+        # Preserve manifest metadata when present, but never let a stale
+        # manifest claim a capture is complete when its files do not validate.
+        for key in ("created_at", "exe", "args"):
+            if raw.get(key) not in (None, "") and not built.get(key):
                 built[key] = raw[key]
+        if not built.get("api") and raw.get("api"):
+            built["api"] = raw["api"]
         built["name"] = name
         built["path"] = "{}/{}/{}".format(
             GPU_DIRNAME, name, CAPTURE_SIDECAR_FILENAME
@@ -349,6 +372,22 @@ def _merge_warnings(existing, extra) -> list:
     return merged
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` via a sibling temp file + atomic replace."""
+    target = Path(path)
+    temp = target.with_name(target.name + ".tmp")
+    try:
+        temp.write_text(text, encoding="utf-8")
+        os.replace(temp, target)
+    except Exception:
+        try:
+            if temp.exists():
+                temp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _update_sidecar_warnings(sidecar: Path, extra_warnings) -> None:
     """Persist extra capture warnings into an archived ``capture.json`` sidecar."""
     if not extra_warnings or not sidecar.is_file() or sidecar.is_symlink():
@@ -366,9 +405,9 @@ def _update_sidecar_warnings(sidecar: Path, extra_warnings) -> None:
     updated = dict(document)
     updated["warnings"] = merged
     try:
-        sidecar.write_text(
+        _atomic_write_text(
+            sidecar,
             json.dumps(updated, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
         )
     except OSError:
         logger.warning(
@@ -470,17 +509,44 @@ def archive_gpu_capture(
                         replay_document.get("warnings"), extra_warnings
                     ),
                 }
-            (dest_dir / REPLAY_FILENAME).write_text(
+            _atomic_write_text(
+                dest_dir / REPLAY_FILENAME,
                 json.dumps(replay_document, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
             )
         _update_sidecar_warnings(
             dest_dir / CAPTURE_SIDECAR_FILENAME, extra_warnings
         )
+        if not getattr(capture, "complete", False):
+            sidecar_path = dest_dir / CAPTURE_SIDECAR_FILENAME
+            if sidecar_path.is_file() and not sidecar_path.is_symlink():
+                try:
+                    sidecar_doc = load_capture_json(sidecar_path)
+                    if sidecar_doc.get("complete") is not False:
+                        updated_doc = dict(sidecar_doc)
+                        updated_doc["complete"] = False
+                        error_text = str(
+                            getattr(capture, "error", "") or ""
+                        ).strip()
+                        if error_text:
+                            updated_doc["warnings"] = _merge_warnings(
+                                updated_doc.get("warnings"), [error_text]
+                            )
+                        _atomic_write_text(
+                            sidecar_path,
+                            json.dumps(
+                                updated_doc, ensure_ascii=False, indent=2
+                            ) + "\n",
+                        )
+                except Exception:
+                    logger.debug(
+                        "failed to mark archived capture incomplete",
+                        exc_info=True,
+                    )
         if not copied_any and not (dest_dir / REPLAY_FILENAME).is_file():
             raise ValueError(
                 "GPU capture directory has no capture files: {}".format(source)
             )
+        validation_errors = validate_capture_files(dest_dir)
         summary = _read_summary(scene, dest_name, capture)
         if not summary and (dest_dir / CAPTURE_SIDECAR_FILENAME).is_file():
             try:
@@ -503,9 +569,15 @@ def archive_gpu_capture(
             or summary.get("api")
             or ""
         )
+        if validation_errors:
+            if isinstance(summary, dict) and summary:
+                summary = dict(summary)
+                summary["complete"] = False
+            summary["validation_errors"] = list(validation_errors)
         complete = bool(
-            getattr(capture, "complete", False)
-            or summary.get("complete", False)
+            not validation_errors
+            and getattr(capture, "complete", False)
+            and summary.get("complete", False)
         )
         created_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
         if (dest_dir / CAPTURE_SIDECAR_FILENAME).is_file():
@@ -524,6 +596,8 @@ def archive_gpu_capture(
             "path": relative_path,
             "api": str(api or ""),
             "complete": complete,
+            "valid": not validation_errors,
+            "validation_errors": list(validation_errors),
             "created_at": created_at,
             "exe": str(exe if exe is not None else (getattr(capture, "exe", "") or "")),
             "args": str(args if args is not None else (getattr(capture, "args", "") or "")),

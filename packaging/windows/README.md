@@ -62,6 +62,11 @@ which is how the smoke test keeps artifacts out of the repository.
   (`scripts/zig-cxx.cmd`, configured via `PC_ZIG`)
 * Windows SDK 10 headers/libs for `d3d11`, `dxgi`, `d3dcompiler`
 * Optional: `scripts/check_native_toolchain.ps1` verifies all of the above
+* GoogleTest is only needed for native tests, not for packaging: `build.ps1`
+  passes `-DBUILD_TESTING=OFF` to CMake so clean/offline native builds do not
+  fetch anything. Native test builds should pass
+  `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=<path>` (for example
+  `D:/tools/third_party/googletest-1.15.2`); see `native/README.md`.
 
 Runtime target: Windows 10/11 x64 (D3D11 and the Universal CRT are OS
 components). Nothing else is required on the target machine.
@@ -91,9 +96,11 @@ The script:
    configures/builds `native/gpu_engine` into `native/build`;
 2. runs `python -m PyInstaller packaging/windows/perfcattle.spec --noconfirm
    --clean --distpath dist --workpath packaging/windows/build`;
-3. verifies `dist/PerfCattle/PerfCattle.exe`, the four native engine binaries
-   under `_internal/native/gpu_engine`, bundled assets/templates/config and the
-   Qt `qwindows.dll` platform plugin;
+3. verifies `dist/PerfCattle/PerfCattle.exe`, the five native engine artifacts
+   under `_internal/native/gpu_engine` (`perfcattle_gpu.dll`,
+   `perfcattle_gpu_hook.dll`, `gpu_capture.exe`, `gpu_replay.exe`,
+   `gpu_android.exe`), bundled assets/templates/config and the Qt
+   `qwindows.dll` platform plugin;
 4. runs `dist/PerfCattle/PerfCattle.exe --self-test --self-test-output
    packaging/windows/build/smoke-result.json` and checks `ok: true`;
 5. creates `dist/PerfCattle-<version>-windows-x64.zip` (portable zip containing
@@ -189,7 +196,12 @@ distribution:
 * The native GPU capture engine supports **D3D11 and D3D12 capture on Windows**
   via the injected `perfcattle_gpu_hook.dll` (local target process launched by
   the app), selected with `PERFCATTLE_GPU_API=d3d11|d3d12` / the capture
-  `--api` option (default `d3d11`). D3D12 capture is observation-only (same
+  `--api` option (default `d3d11`). D3D11 hooks `D3D11CreateDevice*`, DXGI
+  factory swapchain creation (`CreateSwapChain`/`CreateSwapChainForHwnd`/
+  `CreateSwapChainForComposition`) and swapchain `Present` in addition to
+  device/context draw calls, so targets using `D3D11CreateDevice` + DXGI
+  factories are captured too (see `native/README.md` for scope/limitations).
+  D3D12 capture is observation-only (same
   format v1 event/resource records and JSON export contract as D3D11; no
   command replay or pixel readback), hooks `D3D12CreateDevice` / DXGI
   factories / swapchains / `ID3D12Device` / command list / command queue calls,

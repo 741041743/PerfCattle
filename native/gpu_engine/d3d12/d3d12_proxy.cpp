@@ -1643,6 +1643,45 @@ void d3d12_install_swapchain_hooks(IDXGISwapChain* swapchain) {
   d3d12_interpose_vtable(swapchain, selection.slots, overrides);
 }
 
+size_t d3d12_probe_factory_vtable_slots(void* object, size_t public_slots) {
+  if (object == nullptr) {
+    return public_slots;
+  }
+  void** vtable = *reinterpret_cast<void***>(object);
+  if (vtable == nullptr) {
+    return public_slots;
+  }
+  // DXGI factory implementations append private virtual methods after the
+  // public IDXGIFactory7 slots (the destructor may call them when Release
+  // drops the last reference). Copy trailing executable entries so releasing
+  // a hooked factory during capture cannot jump past the copied table.
+  constexpr size_t kMaxVtableSlots = 96u;
+  size_t slots = public_slots;
+  for (size_t i = public_slots; i < kMaxVtableSlots; ++i) {
+    void* entry = nullptr;
+    if (!safe_read_pointer(&vtable[i], entry) || entry == nullptr) {
+      break;
+    }
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(entry, &info, sizeof(info)) != sizeof(info)) {
+      break;
+    }
+    if (info.State != MEM_COMMIT) {
+      break;
+    }
+    const DWORD base_protect = info.Protect & 0xFFu;
+    const bool executable =
+        base_protect == PAGE_EXECUTE || base_protect == PAGE_EXECUTE_READ ||
+        base_protect == PAGE_EXECUTE_READWRITE ||
+        base_protect == PAGE_EXECUTE_WRITECOPY;
+    if (!executable) {
+      break;
+    }
+    slots = i + 1;
+  }
+  return slots;
+}
+
 void d3d12_install_factory_hooks(void* factory) {
   if (factory == nullptr || !d3d12_hooks_enabled()) {
     return;
@@ -1692,7 +1731,9 @@ void d3d12_install_factory_hooks(void* factory) {
         kFactorySlotCreateSwapChainForComposition,
         reinterpret_cast<void*>(&Hook_CreateSwapChainForComposition));
   }
-  d3d12_interpose_vtable(factory, selection.slots, overrides);
+  d3d12_interpose_vtable(
+      factory, d3d12_probe_factory_vtable_slots(factory, selection.slots),
+      overrides);
 }
 
 void d3d12_record_device_adapter(ID3D12Device* device) {

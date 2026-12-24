@@ -523,6 +523,7 @@ VKAPI_ATTR VkResult VKAPI_CALL LayerEnumerateInstanceExtensionProperties(
     const char* pLayerName, uint32_t* pPropertyCount,
     VkExtensionProperties* pProperties);
 
+PFN_vkVoidFunction lookup_layer_device_entry(const char* pName);
 PFN_vkVoidFunction VKAPI_CALL LayerGetInstanceProcAddr(VkInstance instance,
                                                       const char* pName);
 PFN_vkVoidFunction VKAPI_CALL LayerGetDeviceProcAddr(VkDevice device,
@@ -1329,25 +1330,21 @@ PFN_vkVoidFunction VKAPI_CALL LayerGetInstanceProcAddr(VkInstance instance,
     }
     return gipa(nullptr, pName);
   }
+  // Device-level commands resolved via vkGetInstanceProcAddr(instance, name)
+  // must also go through the layer wrappers rather than bypassing them via the
+  // driver's instance proc address lookup.
+  if (layer_enabled()) {
+    if (PFN_vkVoidFunction entry = lookup_layer_device_entry(pName)) {
+      return entry;
+    }
+  }
   return lookup_instance_proc(instance, pName);
 }
 
-PFN_vkVoidFunction VKAPI_CALL LayerGetDeviceProcAddr(VkDevice device,
-                                                    const char* pName) {
+PFN_vkVoidFunction lookup_layer_device_entry(const char* pName) {
   if (pName == nullptr) {
     return nullptr;
   }
-  ensure_configured();
-  if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) {
-    return reinterpret_cast<PFN_vkVoidFunction>(LayerGetDeviceProcAddr);
-  }
-  if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) {
-    return reinterpret_cast<PFN_vkVoidFunction>(LayerGetInstanceProcAddr);
-  }
-  if (!layer_enabled()) {
-    return lookup_device_proc(device, pName);
-  }
-
   struct Entry {
     const char* name;
     PFN_vkVoidFunction function;
@@ -1393,6 +1390,27 @@ PFN_vkVoidFunction VKAPI_CALL LayerGetDeviceProcAddr(VkDevice device,
     if (std::strcmp(pName, entry.name) == 0) {
       return entry.function;
     }
+  }
+  return nullptr;
+}
+
+PFN_vkVoidFunction VKAPI_CALL LayerGetDeviceProcAddr(VkDevice device,
+                                                    const char* pName) {
+  if (pName == nullptr) {
+    return nullptr;
+  }
+  ensure_configured();
+  if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) {
+    return reinterpret_cast<PFN_vkVoidFunction>(LayerGetDeviceProcAddr);
+  }
+  if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) {
+    return reinterpret_cast<PFN_vkVoidFunction>(LayerGetInstanceProcAddr);
+  }
+  if (!layer_enabled()) {
+    return lookup_device_proc(device, pName);
+  }
+  if (PFN_vkVoidFunction entry = lookup_layer_device_entry(pName)) {
+    return entry;
   }
   return lookup_device_proc(device, pName);
 }

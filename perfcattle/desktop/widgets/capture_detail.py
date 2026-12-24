@@ -20,8 +20,10 @@ from PySide6.QtWidgets import (
 from perfcattle.desktop.widgets.gpu_capture_detail import GpuCaptureDetail
 from perfcattle.gpu.schema import (
     CAPTURE_FORMAT,
+    CAPTURE_SIDECAR_FILENAME,
     load_capture_json,
     require_valid_capture,
+    validate_capture_files,
 )
 from perfcattle.gpu.store import resolve_capture_file
 from perfcattle.report.captures import capture_path, capture_data, frame_summary
@@ -206,6 +208,22 @@ def load_capture(report, name, loader=None):
     elif gpu_path is not None:
         data = load_capture_json(gpu_path)
         require_valid_capture(data)
+        sidecar_doc = None
+        sidecar_path = gpu_path.parent / CAPTURE_SIDECAR_FILENAME
+        if sidecar_path.is_file() and not sidecar_path.is_symlink():
+            try:
+                sidecar_doc = load_capture_json(sidecar_path)
+            except Exception:
+                sidecar_doc = None
+        file_errors = validate_capture_files(gpu_path.parent, sidecar_doc)
+        if sidecar_doc is not None and data.get("complete") != sidecar_doc.get("complete"):
+            file_errors.append(
+                "capture sidecar complete flag does not match the loaded capture"
+            )
+        if file_errors:
+            raise CaptureAccessError(
+                "GPU 抓取文件无效或不完整: {}".format("; ".join(file_errors))
+            )
         kind = "gpu"
     else:
         kind, data = capture_data(path)

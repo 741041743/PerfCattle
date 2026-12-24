@@ -29,6 +29,7 @@ NATIVE_BINARIES = (
     "perfcattle_gpu_hook.dll",
     "gpu_capture.exe",
     "gpu_replay.exe",
+    "gpu_android.exe",
 )
 
 
@@ -521,6 +522,7 @@ def test_build_script_runs_native_pyinstaller_verify_smoke_and_zip():
     assert "Compress-Archive" in text
     assert "PerfCattle-{0}-windows-x64.zip" in text
     assert "SkipNativeBuild" in text and "SkipSmoke" in text
+    assert "-DBUILD_TESTING=OFF" in text
     assert "signtool" in text.lower() or "signing" in text.lower()
 
 
@@ -535,6 +537,8 @@ def test_readme_documents_signing_runtime_dirs_and_limitations():
     assert "Authenticode" in text
     assert "RenderDoc" in text
     assert "D3D11" in text
+    assert "FETCHCONTENT_SOURCE_DIR_GOOGLETEST" in text
+    assert "BUILD_TESTING=OFF" in text
     assert "packaging/windows/build.ps1" in text
     assert "native/gpu_engine" in text
     assert "PerfCattle-<version>-windows-x64.zip" in text
@@ -593,6 +597,9 @@ def test_source_self_test_runs_headless_and_creates_runtime_dirs(tmp_path):
     assert Path(payload["config_dir"]) == home / "config"
     assert (home / "report").is_dir()
     assert (home / "config").is_dir()
+    assert payload["logging_ok"] is True
+    assert Path(payload["log_file"]) == home / "logs" / "perfcattle.log"
+    assert (home / "logs" / "perfcattle.log").is_file()
     _assert_self_test_gpu_probe(payload)
     # No legacy report directory is created in the working directory.
     assert not (cwd / "report").exists()
@@ -728,6 +735,7 @@ def test_built_layout_contains_portable_app_and_native_engine():
         "native/gpu_engine/perfcattle_gpu_hook.dll",
         "native/gpu_engine/gpu_capture.exe",
         "native/gpu_engine/gpu_replay.exe",
+        "native/gpu_engine/gpu_android.exe",
         "perfcattle/assets/adb/windows/adb.exe",
         "perfcattle/assets/unity/PerfCattleCapture.cs",
         "perfcattle/assets/report_template/android.html",
@@ -780,6 +788,8 @@ def test_built_executable_self_test_succeeds(tmp_path):
     assert Path(payload["report_dir"]) == home / "report"
     assert Path(payload["config_dir"]) == home / "config"
     assert (home / "report").is_dir()
+    assert payload.get("logging_ok") is True
+    assert (home / "logs" / "perfcattle.log").is_file()
     _assert_self_test_gpu_probe(payload)
 
 

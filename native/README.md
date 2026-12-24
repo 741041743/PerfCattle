@@ -336,7 +336,9 @@ native/build/gpu_android.exe cleanup --serial R5CX21L23NE --api gles `
 
 `capture()` snapshots the device state, installs the layer (and optional app),
 creates the capture directory with `run-as` (the target must be debuggable;
-the path is derived from `remote_dir`, default `files/perfcattle`), sets the
+the path is derived from `remote_dir`, default `files/perfcattle`; remote
+directories must be absolute safe shell paths and are shell-quoted in every
+`mkdir`/`rm`/`cat` command), sets the
 selected API's global settings and properties, force-stops and launches the
 target, polls `capture.json` via `run-as` (failing fast if a complete sidecar
 is schema-invalid or has the wrong `api`), pulls `capture.pccap` +
@@ -580,6 +582,77 @@ above): `perfcattle-gleslayer.apk` (`com.perfcattle.gleslayer`,
   `gpu_debug_layers` unset/valid when capturing GLES (the GLES flow does not
   modify it).
 
+## Windows D3D11 capture backend
+
+The default desktop backend (`PERFCATTLE_GPU_API=d3d11`, also the default when
+the variable is unset) injects `perfcattle_gpu_hook.dll` into a local target
+process and records one frame of D3D11 activity into the shared capture format
+v1 (`api: "d3d11"`).
+
+### Hook scope (observation only)
+
+Every hook calls the real implementation first and never changes arguments,
+return values, or rendering behavior:
+
+- `D3D11CreateDevice` and `D3D11CreateDeviceAndSwapChain` (d3d11.dll EAT +
+  module IAT patching, including named imports).
+- `CreateDXGIFactory` / `CreateDXGIFactory1` / `CreateDXGIFactory2` (dxgi.dll
+  EAT + module IAT patching), plus the DXGI factory resolved through
+  `IDXGIDevice::GetAdapter()->GetParent()` at device creation time.
+- `IDXGIFactory(2+)` swapchain creation: `CreateSwapChain`,
+  `CreateSwapChainForHwnd`, `CreateSwapChainForComposition` (per-instance
+  vtable interposition). The swapchain hooks are installed only when the
+  device passed to the factory is a D3D11 device (`ID3D11Device`), so D3D12
+  creation on the same factory is not captured as D3D11. This covers targets
+  that call `D3D11CreateDevice` and create their swapchain later through a
+  DXGI factory (not only `D3D11CreateDeviceAndSwapChain`).
+- `ID3D11Device`: `CreateBuffer`, `CreateTexture2D`,
+  `CreateShaderResourceView`, `CreateRenderTargetView`,
+  `CreateDepthStencilView`, `CreateInputLayout`, `CreateVertexShader`,
+  `CreatePixelShader`, `CreateComputeShader`, `GetImmediateContext`.
+- `ID3D11DeviceContext`: `ClearRenderTargetView`, `ClearDepthStencilView`,
+  `OMSetRenderTargets`, `IASetInputLayout`, `IASetVertexBuffers`,
+  `IASetIndexBuffer`, `IASetPrimitiveTopology`, `VSSetShader`, `PSSetShader`,
+  `CSSetShader`, `PSSetShaderResources`, `CSSetShaderResources`, `Draw`,
+  `DrawIndexed`, `DrawInstanced`, `DrawIndexedInstanced`, `Dispatch`.
+- `IDXGISwapChain(1+)`: `Present` (frame boundary; the writer is finalized
+  `complete=true` after the requested number of presents).
+
+Captures include `swapchain`, texture/buffer/view/shader resources and
+`clear` / `draw` / `dispatch` / `present` events with bound pipeline state.
+Adapter vendor/device/description come from `IDXGIDevice::GetAdapter()`.
+
+### Limitations / notes (D3D11)
+
+- **Observation only, format v1:** no pixel data and no GPU command stream are
+  stored. `gpu_replay.exe` performs an analysis/export (`replay.supported:
+  false`) instead of re-executing commands; render-target thumbnails are never
+  fabricated.
+- **Single capture per process:** a second Trigger after a capture completed or
+  was stopped is rejected explicitly because pre-existing resource/bind state
+  cannot be reconstructed.
+- **Factory scope:** factories created via the DXGI `CreateDXGIFactory*`
+  exports after injection, or resolved from the D3D11 device at creation, are
+  hooked. Factories created before injection, obtained directly via
+  `GetProcAddress` after injection, or brand-new factory instances obtained by
+  calling `IDXGIDevice::GetAdapter()->GetParent()` repeatedly later in the
+  process, are not re-interposed. Swapchains created directly by
+  `D3D11CreateDeviceAndSwapChain` are always covered.
+- **Factory vtable internals:** DXGI factory implementations have private
+  virtual slots after the public `IDXGIFactory7` vtable entries (used while a
+  factory is destroyed). The proxy copies trailing executable vtable entries
+  as well as the public slots so releasing a hooked factory during capture is
+  safe; object and swapchain vtables are probed up to the highest interface the
+  object reports.
+- **Teardown:** on Stop or pipe loss the hook worker restores every IAT/EAT
+  entry, interposed object/factory/swapchain vptr, and finalizes an active
+  capture as incomplete. Copying vtables/trampolines stay allocated for the
+  process lifetime so in-flight calls remain safe; freed/unloaded targets are
+  skipped with recorded warnings, and verification reports any slot that still
+  points at a hook. No hook or patch remains active after teardown.
+- **Unknown APIs** (e.g. `vulkan`, `gles` on Windows desktop) fail explicitly
+  instead of silently falling back to D3D11.
+
 ## Windows D3D12 capture backend
 
 The Windows desktop capture hook DLL (`perfcattle_gpu_hook.dll`) supports two
@@ -688,10 +761,11 @@ DXGI (`IDXGIDevice` when available, otherwise `GetAdapterLuid` matched against
   (idempotent, VirtualQuery-guarded). Stale freed objects/modules are skipped
   with recorded warnings; an object whose vptr was freed/reused or replaced
   externally is never overwritten, and verification only fails for objects
-  still pointing at the hooked table. Function-hook restore resets the install
-  flag and patch records so install/restore/re-install stays consistent. Copied
-  vtables/trampolines stay allocated for the process lifetime so in-flight
-  calls remain safe.
+  still pointing at the hooked table. Function-hook restore keeps patch records until teardown
+  verification has re-read every slot (records are cleared on the next
+  install); failed or skipped restores count as verification failures.
+  Copied vtables/trampolines stay allocated for the process lifetime so
+  in-flight calls remain safe.
 
 ## Configure, build, and test (used by later tasks)
 
@@ -704,10 +778,28 @@ $env:PATH = "D:\tools\pypi_tools\cmake\data\bin;D:\tools\pypi_tools\bin;$env:PAT
 From the repository root:
 
 ```powershell
-cmake -S native/gpu_engine -B native/build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER="$PWD/scripts/zig-cxx.cmd"
+cmake -S native/gpu_engine -B native/build -G Ninja -DCMAKE_BUILD_TYPE=Debug `
+  -DCMAKE_CXX_COMPILER="$PWD/scripts/zig-cxx.cmd" `
+  -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="D:/tools/third_party/googletest-1.15.2"
 cmake --build native/build
 ctest --test-dir native/build --output-on-failure
 ```
+
+### Offline GoogleTest and packaging builds
+
+`BUILD_TESTING` is ON by default (`include(CTest)`), and GoogleTest is fetched
+from GitHub only when no local source is supplied. For clean/offline test
+builds pass `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=<path>` (also accepted via
+environment variables `FETCHCONTENT_SOURCE_DIR_GOOGLETEST` or
+`PC_GOOGLETEST_SOURCE`; this machine's cache is
+`D:/tools/third_party/googletest-1.15.2` and is auto-detected when present).
+`scripts/check_native_toolchain.ps1` prints a diagnostic `GoogleTest:` line for
+the detected local source (it is informational; packaging does not need it).
+
+Packaging builds (`packaging/windows/build.ps1`) configure with
+`-DBUILD_TESTING=OFF`, so they never download or compile GoogleTest and work
+offline with only the toolchain installed. For a test build with no local
+source and no network, configure with `-DBUILD_TESTING=OFF` as well.
 
 Important CMake + zig note: CMake's `link_directories()` does not pass `-L`
 through to `zig c++`. Resolve SDK libraries with full paths instead, for
