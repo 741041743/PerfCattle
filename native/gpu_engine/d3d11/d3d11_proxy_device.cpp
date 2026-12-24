@@ -2,6 +2,10 @@
 
 #include "d3d11_proxy_context.h"
 
+#include <d3d11_4.h>
+#include <dxgi1_5.h>
+
+#include <atomic>
 #include <mutex>
 #include <system_error>
 #include <unordered_map>
@@ -9,13 +13,29 @@
 namespace perfcattle {
 namespace {
 
-/* Full vtable sizes include the derived-interface methods that the D3D11
- * runtime places after the base interface slots in the same vtable
- * (ID3D11Device5 = 69 slots, ID3D11DeviceContext4 = 149 slots, IDXGISwapChain4
- * = 41 slots). Copying the full range keeps calls through interfaces obtained
- * via QueryInterface valid while only base-interface slots are overridden. */
-constexpr size_t kDeviceVtableSlots = 69u;
-constexpr size_t kSwapChainVtableSlots = 41u;
+/* Slot counts of each interface level (from the Windows SDK vtable layouts).
+ * The runtime object's vtable is sized for the highest interface level it
+ * supports, which is determined per object via QueryInterface rather than
+ * assuming the newest interface is always present. */
+constexpr size_t kDeviceBaseVtableSlots = 43u;
+constexpr size_t kSwapChainBaseVtableSlots = 18u;
+
+const InterfaceVtableLevel kDeviceLevels[] = {
+    {"ID3D11Device5", IID_ID3D11Device5, 69u},
+    {"ID3D11Device4", IID_ID3D11Device4, 67u},
+    {"ID3D11Device3", IID_ID3D11Device3, 65u},
+    {"ID3D11Device2", IID_ID3D11Device2, 54u},
+    {"ID3D11Device1", IID_ID3D11Device1, 50u},
+    {"ID3D11Device", IID_ID3D11Device, 43u},
+};
+
+const InterfaceVtableLevel kSwapChainLevels[] = {
+    {"IDXGISwapChain4", IID_IDXGISwapChain4, 41u},
+    {"IDXGISwapChain3", IID_IDXGISwapChain3, 40u},
+    {"IDXGISwapChain2", IID_IDXGISwapChain2, 36u},
+    {"IDXGISwapChain1", IID_IDXGISwapChain1, 29u},
+    {"IDXGISwapChain", IID_IDXGISwapChain, 18u},
+};
 
 constexpr size_t kSlotCreateBuffer = 3u;
 constexpr size_t kSlotCreateTexture2D = 5u;
@@ -32,7 +52,14 @@ constexpr size_t kSlotSwapChainPresent = 8u;
 
 std::mutex g_install_mutex;
 std::mutex g_vtable_mutex;
-std::unordered_map<const void*, std::vector<void*>> g_patched_vtables;
+std::atomic<bool> g_hooks_enabled{true};
+
+struct VtablePatch {
+  void** hooked_vtable = nullptr;
+  void* original_vtable = nullptr;
+};
+
+std::unordered_map<const void*, VtablePatch> g_patched_vtables;
 
 uint64_t pointer_key(const void* pointer) {
   return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pointer));
@@ -470,14 +497,25 @@ bool interpose_vtable(void* object, size_t slot_count,
     return false;
   }
   std::lock_guard<std::mutex> lock(g_vtable_mutex);
-  if (g_patched_vtables.find(object) != g_patched_vtables.end()) {
+  if (!g_hooks_enabled.load(std::memory_order_acquire)) {
     return false;
   }
   void** original_vtable = *reinterpret_cast<void***>(object);
   if (original_vtable == nullptr) {
     return false;
   }
-  std::vector<void*> hooked(slot_count);
+  const auto existing = g_patched_vtables.find(object);
+  if (existing != g_patched_vtables.end()) {
+    if (existing->second.hooked_vtable == original_vtable) {
+      // Already interposed and still the same object: idempotent no-op.
+      return false;
+    }
+    // The address now holds a different object (pointer reuse). Its vptr is
+    // no longer our hooked table, so re-interpose against the new vtable.
+    // The previous hooked array is intentionally retained (in-flight calls on
+    // the old object may still read it) and the map entry is replaced.
+  }
+  void** hooked = new void*[slot_count];
   for (size_t i = 0; i < slot_count; ++i) {
     hooked[i] = original_vtable[i];
   }
@@ -486,12 +524,87 @@ bool interpose_vtable(void* object, size_t slot_count,
       hooked[override_entry.first] = override_entry.second;
     }
   }
-  auto inserted =
-      g_patched_vtables.emplace(object, std::move(hooked));
-  void* hooked_vtable = inserted.first->second.data();
+  g_patched_vtables[object] =
+      VtablePatch{hooked, static_cast<void*>(original_vtable)};
   InterlockedExchangePointer(
-      reinterpret_cast<PVOID volatile*>(object), hooked_vtable);
+      reinterpret_cast<PVOID volatile*>(object), static_cast<void*>(hooked));
   return true;
+}
+
+void set_d3d11_hooks_enabled(bool enabled) {
+  g_hooks_enabled.store(enabled, std::memory_order_release);
+}
+
+bool d3d11_hooks_enabled() {
+  return g_hooks_enabled.load(std::memory_order_acquire);
+}
+
+void restore_d3d11_object_hooks() {
+  std::lock_guard<std::mutex> lock(g_vtable_mutex);
+  for (auto& entry : g_patched_vtables) {
+    void* object = const_cast<void*>(entry.first);
+    void** current = *reinterpret_cast<void***>(object);
+    if (current == entry.second.hooked_vtable) {
+      InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(object),
+                                 entry.second.original_vtable);
+    }
+  }
+}
+
+size_t d3d11_verify_object_vtables_restored() {
+  std::lock_guard<std::mutex> lock(g_vtable_mutex);
+  size_t mismatches = 0;
+  for (const auto& entry : g_patched_vtables) {
+    void* object = const_cast<void*>(entry.first);
+    const void* current = *reinterpret_cast<void***>(object);
+    if (current != entry.second.original_vtable) {
+      ++mismatches;
+    }
+  }
+  return mismatches;
+}
+
+size_t d3d11_patched_object_count() {
+  std::lock_guard<std::mutex> lock(g_vtable_mutex);
+  return g_patched_vtables.size();
+}
+
+VtableSizeSelection probe_interface_vtable_size(
+    void* object, const InterfaceVtableLevel* levels, size_t level_count,
+    size_t fallback_slots, const char* fallback_name) {
+  VtableSizeSelection selection{fallback_slots, fallback_name};
+  if (object == nullptr || levels == nullptr) {
+    return selection;
+  }
+  void** vtable = *reinterpret_cast<void***>(object);
+  if (vtable == nullptr) {
+    return selection;
+  }
+  using QueryInterfaceFn = HRESULT(STDMETHODCALLTYPE*)(void*, REFIID, void**);
+  using ReleaseFn = ULONG(STDMETHODCALLTYPE*)(void*);
+  const auto query_interface =
+      reinterpret_cast<QueryInterfaceFn>(vtable[0]);
+  if (query_interface == nullptr) {
+    return selection;
+  }
+  for (size_t i = 0; i < level_count; ++i) {
+    void* queried = nullptr;
+    if (SUCCEEDED(query_interface(object, levels[i].iid, &queried)) &&
+        queried != nullptr) {
+      void** queried_vtable = *reinterpret_cast<void***>(queried);
+      const auto release =
+          queried_vtable != nullptr
+              ? reinterpret_cast<ReleaseFn>(queried_vtable[2])
+              : nullptr;
+      if (release != nullptr) {
+        release(queried);
+      }
+      selection.slots = levels[i].slots;
+      selection.interface_name = levels[i].name;
+      return selection;
+    }
+  }
+  return selection;
 }
 
 uint32_t resource_id_for_pointer(const void* pointer) {
@@ -567,10 +680,13 @@ uint32_t ensure_resource_for(ID3D11Resource* resource) {
 }
 
 void install_device_hooks(ID3D11Device* device) {
-  if (device == nullptr) {
+  if (device == nullptr || !d3d11_hooks_enabled()) {
     return;
   }
   std::lock_guard<std::mutex> lock(g_install_mutex);
+  if (!d3d11_hooks_enabled()) {
+    return;
+  }
   void** vtable = *reinterpret_cast<void***>(device);
   if (vtable == nullptr) {
     return;
@@ -618,7 +734,11 @@ void install_device_hooks(ID3D11Device* device) {
       {kSlotGetImmediateContext,
        reinterpret_cast<void*>(&Hook_GetImmediateContext)},
   };
-  interpose_vtable(device, kDeviceVtableSlots, overrides);
+  const VtableSizeSelection selection = probe_interface_vtable_size(
+      device, kDeviceLevels,
+      sizeof(kDeviceLevels) / sizeof(kDeviceLevels[0]),
+      kDeviceBaseVtableSlots, "ID3D11Device");
+  interpose_vtable(device, selection.slots, overrides);
 }
 
 void record_device_adapter(ID3D11Device* device) {
@@ -647,10 +767,13 @@ void record_device_adapter(ID3D11Device* device) {
 }
 
 void install_swapchain_hooks(IDXGISwapChain* swapchain) {
-  if (swapchain == nullptr) {
+  if (swapchain == nullptr || !d3d11_hooks_enabled()) {
     return;
   }
   std::lock_guard<std::mutex> lock(g_install_mutex);
+  if (!d3d11_hooks_enabled()) {
+    return;
+  }
 
   DXGI_SWAP_CHAIN_DESC desc{};
   if (SUCCEEDED(swapchain->GetDesc(&desc))) {
@@ -684,7 +807,11 @@ void install_swapchain_hooks(IDXGISwapChain* swapchain) {
       {kSlotSwapChainPresent,
        reinterpret_cast<void*>(&Hook_SwapChainPresent)},
   };
-  interpose_vtable(swapchain, kSwapChainVtableSlots, overrides);
+  const VtableSizeSelection selection = probe_interface_vtable_size(
+      swapchain, kSwapChainLevels,
+      sizeof(kSwapChainLevels) / sizeof(kSwapChainLevels[0]),
+      kSwapChainBaseVtableSlots, "IDXGISwapChain");
+  interpose_vtable(swapchain, selection.slots, overrides);
 }
 
 std::string wide_to_utf8(const wchar_t* text) {

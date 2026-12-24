@@ -17,7 +17,6 @@ namespace {
 
 constexpr uint32_t kStopAckTimeoutMs = 500;
 constexpr uint32_t kTerminateReapTimeoutMs = 2000;
-constexpr uint32_t kMinInjectionTimeoutMs = 5000;
 constexpr DWORD kPipeBufferSize = 65536;
 
 std::atomic<uint32_t> g_session_id_counter{1};
@@ -369,8 +368,11 @@ int launch_d3d11_target(const std::wstring& exe, const std::wstring& args,
     // thread connects to the control pipe and sends Ready before any target
     // code runs, so D3D11CreateDevice* can be intercepted before first use.
     std::string inject_error;
+    // The caller-provided handshake timeout also bounds LoadLibrary injection
+    // instead of imposing a fixed 5 s floor, so CLI --timeout-ms controls the
+    // whole exchange.
     const uint32_t inject_timeout =
-        std::max(options.handshake_timeout_ms, kMinInjectionTimeoutMs);
+        options.handshake_timeout_ms == 0u ? 1u : options.handshake_timeout_ms;
     if (!inject_dll(process, options.hook_dll, inject_timeout,
                     inject_error)) {
       return fail(PC_ERR_INTERNAL,

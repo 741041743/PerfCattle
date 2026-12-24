@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <chrono>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -60,16 +61,36 @@ bool parse_u32(const std::string& text, uint32_t& out) {
   if (text.empty()) {
     return false;
   }
-  char* end = nullptr;
-  const unsigned long value = std::strtoul(text.c_str(), &end, 10);
-  if (end == text.c_str() || (end != nullptr && *end != '\0')) {
-    return false;
-  }
-  if (value > 0xFFFFFFFFul) {
-    return false;
+  uint64_t value = 0;
+  for (char ch : text) {
+    if (ch < '0' || ch > '9') {
+      return false;  // reject signs, whitespace, and non-digits
+    }
+    value = value * 10u + static_cast<uint64_t>(ch - '0');
+    if (value > 0xFFFFFFFFull) {
+      return false;
+    }
   }
   out = static_cast<uint32_t>(value);
   return true;
+}
+
+int64_t now_ms() {
+  return static_cast<int64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+uint32_t remaining_timeout_ms(int64_t deadline_ms) {
+  const int64_t remaining = deadline_ms - now_ms();
+  if (remaining <= 0) {
+    return 1u;
+  }
+  if (remaining > 0x7FFFFFFFll) {
+    return 0x7FFFFFFFu;
+  }
+  return static_cast<uint32_t>(remaining);
 }
 
 int probe_d3d11() {
@@ -172,9 +193,13 @@ int capture_main(int argc, char** argv) {
     return 1;
   }
 
+  // --timeout-ms bounds the whole capture exchange: launch/injection
+  // handshake, trigger acknowledgement, and waiting for the target to exit.
+  const int64_t deadline_ms = now_ms() + static_cast<int64_t>(timeout_ms);
+
   perfcattle::TargetLaunchOptions launch_options;
   launch_options.hook_dll = hook_path;
-  launch_options.handshake_timeout_ms = 5000u;
+  launch_options.handshake_timeout_ms = timeout_ms;
 
   perfcattle::TargetSession session;
   const int launch = perfcattle::launch_d3d11_target(
@@ -186,7 +211,8 @@ int capture_main(int argc, char** argv) {
     return 1;
   }
 
-  const int trigger = perfcattle::trigger_target(session, frames);
+  const int trigger =
+      perfcattle::trigger_target(session, frames, remaining_timeout_ms(deadline_ms));
   if (trigger != PC_OK) {
     std::cerr << "gpu_capture: failed to trigger capture: "
               << perfcattle::last_error() << " (code " << trigger << ")\n";
@@ -194,7 +220,8 @@ int capture_main(int argc, char** argv) {
     return 1;
   }
 
-  const DWORD wait = WaitForSingleObject(session.process, timeout_ms);
+  const DWORD wait = WaitForSingleObject(
+      session.process, remaining_timeout_ms(deadline_ms));
   perfcattle::stop_target(session);
   if (wait == WAIT_TIMEOUT) {
     std::cerr << "gpu_capture: timed out after " << timeout_ms

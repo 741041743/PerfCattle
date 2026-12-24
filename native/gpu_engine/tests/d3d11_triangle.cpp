@@ -21,12 +21,45 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
+#include <string>
 
 namespace {
 
 constexpr UINT kWidth = 256;
 constexpr UINT kHeight = 256;
 constexpr int kFrameCount = 3;
+
+std::wstring get_env_wide(const wchar_t* name) {
+  const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
+  if (required == 0) {
+    return std::wstring();
+  }
+  std::wstring value(required, L'\0');
+  const DWORD written =
+      GetEnvironmentVariableW(name, value.data(), required);
+  if (written == 0 || written >= required) {
+    return std::wstring();
+  }
+  value.resize(written);
+  return value;
+}
+
+void write_text_file(const std::wstring& path, const std::string& text) {
+  if (path.empty()) {
+    return;
+  }
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                            nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                            nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  DWORD written = 0;
+  WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written,
+            nullptr);
+  CloseHandle(file);
+}
 
 const char* const kVertexShaderSource =
     "struct VSIn { float2 pos : POSITION; };\n"
@@ -109,10 +142,22 @@ int main() {
   ID3D11Device* device = nullptr;
   ID3D11DeviceContext* context = nullptr;
   D3D_FEATURE_LEVEL feature_level = D3D_FEATURE_LEVEL_11_0;
-  const HRESULT create_hr = D3D11CreateDeviceAndSwapChain(
-      nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
-      D3D11_SDK_VERSION, &swapchain_desc, &swapchain, &device, &feature_level,
-      &context);
+  HRESULT create_hr = E_FAIL;
+  const D3D_DRIVER_TYPE driver_types[] = {D3D_DRIVER_TYPE_HARDWARE,
+                                          D3D_DRIVER_TYPE_WARP};
+  for (D3D_DRIVER_TYPE driver_type : driver_types) {
+    release_com(swapchain);
+    release_com(context);
+    release_com(device);
+    feature_level = D3D_FEATURE_LEVEL_11_0;
+    create_hr = D3D11CreateDeviceAndSwapChain(
+        nullptr, driver_type, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
+        &swapchain_desc, &swapchain, &device, &feature_level, &context);
+    if (SUCCEEDED(create_hr) && swapchain != nullptr && device != nullptr &&
+        context != nullptr) {
+      break;
+    }
+  }
   if (FAILED(create_hr) || swapchain == nullptr || device == nullptr ||
       context == nullptr) {
     std::fprintf(stderr,
@@ -125,6 +170,19 @@ int main() {
     DestroyWindow(hwnd);
     return 2;
   }
+
+  const std::wstring stay_alive_env =
+      get_env_wide(L"PERFCATTLE_TEST_STAY_ALIVE_MS");
+  const uint32_t stay_alive_ms =
+      stay_alive_env.empty()
+          ? 0u
+          : static_cast<uint32_t>(std::wcstoul(stay_alive_env.c_str(),
+                                                nullptr, 10));
+  const std::wstring verify_env =
+      get_env_wide(L"PERFCATTLE_TEST_VERIFY_TEARDOWN");
+  const bool verify_teardown = !verify_env.empty() && verify_env != L"0";
+  const std::wstring report_path =
+      get_env_wide(L"PERFCATTLE_TEST_TEARDOWN_REPORT");
 
   int exit_code = 0;
   ID3D11Texture2D* backbuffer = nullptr;
@@ -289,6 +347,96 @@ int main() {
         break;
       }
       Sleep(50);
+    }
+
+    // Optional test-only stay-alive mode: after rendering the three startup
+    // frames, keep presenting while the controller sends Stop. In teardown
+    // verification mode, wait for the injected hook DLL to report that all
+    // patches were restored, verify its bookkeeping, then exercise normal
+    // D3D11 calls through the restored vtables before exiting.
+    if (exit_code == 0 && stay_alive_ms > 0u) {
+      const ULONGLONG start = GetTickCount64();
+      bool verified = false;
+      bool d3d_after_ok = false;
+      int verify_code = -1;
+      while (GetTickCount64() - start < stay_alive_ms) {
+        context->OMSetRenderTargets(1, render_targets, nullptr);
+        context->ClearRenderTargetView(resources.rtv, clear_color);
+        context->IASetInputLayout(resources.input_layout);
+        context->IASetVertexBuffers(0, 1, &resources.vertex_buffer,
+                                    &vertex_stride, &vertex_offset);
+        context->IASetIndexBuffer(resources.index_buffer,
+                                  DXGI_FORMAT_R16_UINT, 0);
+        context->VSSetShader(resources.vertex_shader, nullptr, 0);
+        context->PSSetShader(resources.pixel_shader, nullptr, 0);
+        context->DrawIndexed(3, 0, 0);
+        if (FAILED(swapchain->Present(0, 0))) {
+          std::fprintf(stderr, "d3d11_triangle: Present failed after stop\n");
+          exit_code = 6;
+          break;
+        }
+        if (verify_teardown) {
+          HMODULE hook = GetModuleHandleW(L"perfcattle_gpu_hook.dll");
+          if (hook != nullptr) {
+            using TeardownCompleteFn = int (*)();
+            using VerifyTeardownFn = int (*)();
+            const TeardownCompleteFn is_complete =
+                reinterpret_cast<TeardownCompleteFn>(
+                    GetProcAddress(hook, "perfcattle_hook_is_teardown_complete"));
+            if (is_complete != nullptr && is_complete() != 0) {
+              const VerifyTeardownFn verify = reinterpret_cast<VerifyTeardownFn>(
+                  GetProcAddress(hook, "perfcattle_hook_verify_teardown"));
+              verify_code = verify != nullptr ? verify() : 99;
+
+              // Exercise D3D11 through the restored device/context/swapchain
+              // vtables after hooks are gone.
+              D3D11_BUFFER_DESC probe_desc{};
+              probe_desc.ByteWidth = 16;
+              probe_desc.Usage = D3D11_USAGE_DEFAULT;
+              probe_desc.BindFlags = 0;
+              ID3D11Buffer* probe_buffer = nullptr;
+              const HRESULT probe_hr =
+                  device->CreateBuffer(&probe_desc, nullptr, &probe_buffer);
+              if (probe_buffer != nullptr) {
+                probe_buffer->Release();
+              }
+              d3d_after_ok = SUCCEEDED(probe_hr);
+              for (int i = 0; i < 3 && d3d_after_ok; ++i) {
+                context->ClearRenderTargetView(resources.rtv, clear_color);
+                context->DrawIndexed(3, 0, 0);
+                d3d_after_ok = SUCCEEDED(swapchain->Present(0, 0));
+                Sleep(20);
+              }
+              verified = true;
+              const bool ok = (verify_code == 0) && d3d_after_ok;
+              if (!ok) {
+                std::fprintf(stderr,
+                             "d3d11_triangle: teardown verification failed "
+                             "(verify=%d d3d_ok=%d)\n",
+                             verify_code, d3d_after_ok ? 1 : 0);
+                exit_code = 7;
+              } else {
+                std::printf("d3d11_triangle: teardown verification ok\n");
+              }
+              const std::string report =
+                  ok ? std::string("ok\n")
+                     : std::string("fail verify=") +
+                           std::to_string(verify_code) +
+                           " d3d_ok=" + std::to_string(d3d_after_ok ? 1 : 0) +
+                           "\n";
+              write_text_file(report_path, report);
+              break;
+            }
+          }
+        }
+        Sleep(50);
+      }
+      if (verify_teardown && !verified && exit_code == 0) {
+        std::fprintf(stderr,
+                     "d3d11_triangle: timed out waiting for hook teardown\n");
+        write_text_file(report_path, "timeout\n");
+        exit_code = 8;
+      }
     }
   } while (false);
 

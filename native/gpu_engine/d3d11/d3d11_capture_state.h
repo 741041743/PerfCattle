@@ -66,15 +66,28 @@ class D3D11CaptureState {
    * directory. */
   bool begin_capture(uint32_t frames);
   /* If a capture is active, finalizes it with complete=false (with a
-   * warning) and disarms. No-op otherwise. */
+   * warning) and disarms. No-op otherwise. A capture with no completed
+   * Present gets a specific "no Present" warning. */
   void stop_capture();
+
+  /* Clears resource IDs, metadata and tracked bound state. Called when a
+   * capture finishes/stops and on hook teardown so stale pointer keys do not
+   * survive into a later session. During a long capture pointer reuse is
+   * still a limitation because keys are raw object addresses. */
+  void clear_capture_state();
 
   bool capture_active() const;
   /* True when the most recent capture finished all requested frames. */
   bool capture_complete() const;
   uint32_t remaining_frames() const;
   uint32_t current_frame_index() const;
-  const std::string& last_error() const;
+  /* Returns the last error message (copy, safe across threads). */
+  std::string last_error() const;
+
+  /* Test seam: makes the next writer operation fail with `message` without
+   * touching the output file. Used to exercise sticky write-failure
+   * handling. */
+  void inject_writer_failure_for_testing(const std::string& message);
 
   /* Pipeline state tracking. Bound state is updated regardless of whether a
    * capture is currently active, because applications bind state before the
@@ -105,12 +118,14 @@ class D3D11CaptureState {
                        uint32_t z);
   void record_present(uint32_t swapchain_id, uint32_t sync_interval,
                       uint32_t flags);
-  void record_warning(const std::string& message);
 
  private:
   uint64_t start_event_locked(const std::string& kind, const std::string& name,
                               nlohmann::json details);
   void set_error_locked(const std::string& message);
+  void set_write_failure_locked(const std::string& message);
+  bool take_injected_failure_locked(std::string& message);
+  void clear_capture_state_locked();
   nlohmann::json draw_details_locked() const;
 
   mutable std::mutex mutex_;
@@ -132,6 +147,9 @@ class D3D11CaptureState {
   uint64_t frame_begin_ns_ = 0;
   uint32_t event_index_ = 0;
   uint64_t last_timestamp_ns_ = 0;
+  bool any_present_ = false;
+  bool write_failed_ = false;
+  std::string injected_write_failure_;
 
   std::vector<uint32_t> render_targets_;
   uint32_t depth_stencil_ = 0;

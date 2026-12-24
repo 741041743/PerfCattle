@@ -26,17 +26,58 @@ D3D11CaptureState& global_d3d11_capture_state();
 
 /* Per-instance vtable interposition (observation only).
  *
- * Copies `slot_count` entries from the object's current vtable into a private
- * array, overwrites the listed slots with our hook functions, and atomically
- * points the object's vptr at the copy. Every non-hooked slot (including
- * IUnknown QueryInterface/AddRef/Release) remains the real implementation, so
+ * Copies the runtime vtable entries of the object up to the slot count for
+ * the highest interface level the object reports (see
+ * probe_interface_vtable_size) into a private array, overwrites the listed
+ * slots with our hook functions, and atomically points the object's vptr at
+ * the copy. Every non-hooked slot (including IUnknown
+ * QueryInterface/AddRef/Release) remains the real implementation, so
  * reference counting and interface queries behave exactly as before. The
- * original vtable is never modified. Idempotent per object: a second call for
- * the same object is a no-op returning false. The copied vtable arrays are
- * intentionally kept alive for the process lifetime because objects can
- * outlive the hook installation call. */
+ * original vtable is never modified.
+ *
+ * Idempotent per object: a second call for the same object whose vptr still
+ * points at our hooked table is a no-op returning false. If the address now
+ * holds a different object (its vptr changed, e.g. pointer reuse after
+ * release), it is re-interposed against the new vtable and returns true.
+ *
+ * Copied vtable arrays are intentionally retained for the process lifetime
+ * even after teardown, because an in-flight call may still be reading the
+ * hooked table. restore_d3d11_object_hooks() restores every object's vptr to
+ * its original table; the arrays themselves are not freed. */
 bool interpose_vtable(void* object, size_t slot_count,
                       const std::vector<std::pair<size_t, void*>>& overrides);
+
+/* Interface-level probing contract: QueryInterface each level from highest to
+ * lowest on the real object, release every successful query reference, and
+ * use the slot count of the first supported interface (falling back to the
+ * base interface count if nothing succeeds). This prevents copying more
+ * slots than the runtime vtable actually has on older implementations. */
+struct InterfaceVtableLevel {
+  const char* name;
+  GUID iid;
+  size_t slots;
+};
+
+struct VtableSizeSelection {
+  size_t slots = 0;
+  const char* interface_name = nullptr;
+};
+
+VtableSizeSelection probe_interface_vtable_size(
+    void* object, const InterfaceVtableLevel* levels, size_t level_count,
+    size_t fallback_slots, const char* fallback_name);
+
+/* Global hook enable flag and teardown support. Teardown sets the flag false
+ * first so no new object is interposed, then restores all patched vptrs.
+ * Both operations are idempotent and safe while the target is rendering. */
+void set_d3d11_hooks_enabled(bool enabled);
+bool d3d11_hooks_enabled();
+void restore_d3d11_object_hooks();
+/* Returns the number of recorded objects whose vptr does not match the
+ * original table. Must only be called while all recorded objects are still
+ * alive (used by the hook DLL's teardown verification export). */
+size_t d3d11_verify_object_vtables_restored();
+size_t d3d11_patched_object_count();
 
 /* Maps a COM object pointer to its registered resource ID (0 if unknown). */
 uint32_t resource_id_for_pointer(const void* pointer);

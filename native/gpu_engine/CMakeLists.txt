@@ -207,6 +207,23 @@ if(BUILD_TESTING)
   )
   add_test(NAME test_d3d11_records COMMAND test_d3d11_records)
 
+  add_executable(test_d3d11_hooks
+    tests/test_d3d11_hooks.cpp
+    d3d11/d3d11_proxy_device.cpp
+    d3d11/d3d11_proxy_context.cpp
+    d3d11/d3d11_capture_state.cpp
+  )
+  target_include_directories(test_d3d11_hooks PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/d3d11
+  )
+  target_link_libraries(test_d3d11_hooks PRIVATE
+    perfcattle_gpu_capture
+    ${D3D11_LIB}
+    ${DXGI_LIB}
+    GTest::gtest_main
+  )
+  add_test(NAME test_d3d11_hooks COMMAND test_d3d11_hooks)
+
   add_executable(test_pipe_protocol
     tests/test_pipe_protocol.cpp
   )
@@ -240,6 +257,8 @@ if(BUILD_TESTING)
   pc_add_cli_contract_test(gpu_replay_version gpu_replay version)
   pc_add_cli_contract_test(gpu_capture_probe_d3d11 gpu_capture probe)
   pc_add_cli_contract_test(gpu_capture_rejects_unknown_args gpu_capture invalid)
+  pc_add_cli_contract_test(gpu_capture_rejects_invalid_numbers gpu_capture
+                           invalid_numbers)
   pc_add_cli_contract_test(gpu_replay_rejects_unknown_args gpu_replay invalid)
 
   add_executable(test_d3d11_e2e
@@ -247,6 +266,7 @@ if(BUILD_TESTING)
   )
   target_link_libraries(test_d3d11_e2e PRIVATE
     perfcattle_gpu_capture
+    perfcattle_gpu_control
     GTest::gtest_main
   )
   add_dependencies(test_d3d11_e2e

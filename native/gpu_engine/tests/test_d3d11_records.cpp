@@ -411,3 +411,114 @@ TEST(D3D11CaptureState, VertexBufferUnbindRemovesSlot) {
   EXPECT_EQ(json_id_array(doc.events[0].details, "vertex_buffers"),
             (std::vector<uint32_t>{vb1}));
 }
+
+TEST(D3D11CaptureState, StopWithNoPresentWritesSpecificNoPresentWarning) {
+  TempDir dir;
+  D3D11CaptureState state;
+  state.set_capture_directory(dir.path);
+  const uint32_t rtv_id =
+      state.register_resource(0x1, make_resource("rtv", "rtv"));
+  state.bind_render_targets({rtv_id}, 0u);
+
+  ASSERT_TRUE(state.begin_capture(1u));
+  const float color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  state.record_clear_rtv(rtv_id, color);
+  state.record_draw("Draw", 3u, 0u, 0u, 0u, 0, 1u);
+  state.stop_capture();
+
+  EXPECT_FALSE(state.capture_active());
+  EXPECT_FALSE(state.capture_complete());
+  CaptureDocument doc;
+  ASSERT_NO_THROW(doc = CaptureReader::read(dir.path));
+  EXPECT_FALSE(doc.complete);
+  ASSERT_FALSE(doc.warnings.empty());
+  bool found_no_present = false;
+  for (const std::string& warning : doc.warnings) {
+    if (warning.find("no Present") != std::string::npos) {
+      found_no_present = true;
+    }
+  }
+  EXPECT_TRUE(found_no_present) << nlohmann::json(doc.warnings).dump();
+}
+
+TEST(D3D11CaptureState, WriteFailureDuringEventLeavesCaptureIncomplete) {
+  TempDir dir;
+  D3D11CaptureState state;
+  state.set_capture_directory(dir.path);
+  const uint32_t rtv_id =
+      state.register_resource(0x1, make_resource("rtv", "rtv"));
+  state.bind_render_targets({rtv_id}, 0u);
+
+  ASSERT_TRUE(state.begin_capture(1u));
+  state.inject_writer_failure_for_testing("synthetic event write failure");
+  const float color[4] = {0.5f, 0.5f, 0.5f, 1.0f};
+  state.record_clear_rtv(rtv_id, color);
+  EXPECT_NE(state.last_error().find("synthetic event write failure"),
+            std::string::npos)
+      << state.last_error();
+
+  // The later Present must not turn the capture complete nor clear the error.
+  state.record_present(0x300u, 0u, 0u);
+  EXPECT_FALSE(state.capture_active());
+  EXPECT_FALSE(state.capture_complete());
+  EXPECT_NE(state.last_error().find("synthetic event write failure"),
+            std::string::npos)
+      << state.last_error();
+
+  CaptureDocument doc;
+  ASSERT_NO_THROW(doc = CaptureReader::read(dir.path));
+  EXPECT_FALSE(doc.complete);
+}
+
+TEST(D3D11CaptureState,
+     WriteFailureDuringResourceRegistrationLeavesCaptureIncomplete) {
+  TempDir dir;
+  D3D11CaptureState state;
+  state.set_capture_directory(dir.path);
+
+  ASSERT_TRUE(state.begin_capture(1u));
+  state.inject_writer_failure_for_testing("synthetic resource write failure");
+  const uint32_t id = state.register_resource(
+      0x42, make_resource("buffer", "late_buffer"));
+  ASSERT_NE(id, 0u);
+  EXPECT_NE(state.last_error().find("synthetic resource write failure"),
+            std::string::npos)
+      << state.last_error();
+
+  state.record_present(0x300u, 0u, 0u);
+  EXPECT_FALSE(state.capture_complete());
+  EXPECT_NE(state.last_error().find("synthetic resource write failure"),
+            std::string::npos)
+      << state.last_error();
+
+  CaptureDocument doc;
+  ASSERT_NO_THROW(doc = CaptureReader::read(dir.path));
+  EXPECT_FALSE(doc.complete);
+}
+
+TEST(D3D11CaptureState, CaptureEndAndStopClearResourceMaps) {
+  TempDir dir;
+  D3D11CaptureState state;
+  state.set_capture_directory(dir.path);
+
+  const uint32_t first_id =
+      state.register_resource(0x100, make_resource("rtv", "first"));
+  ASSERT_NE(first_id, 0u);
+  state.bind_render_targets({first_id}, 0u);
+
+  ASSERT_TRUE(state.begin_capture(1u));
+  state.record_present(0x10u, 0u, 0u);
+  EXPECT_FALSE(state.capture_active());
+  EXPECT_TRUE(state.capture_complete());
+  EXPECT_EQ(state.find_resource(0x100), 0u);
+
+  // A reused pointer key gets a fresh registration after the maps were cleared.
+  const uint32_t second_id =
+      state.register_resource(0x100, make_resource("rtv", "second"));
+  ASSERT_NE(second_id, 0u);
+  EXPECT_EQ(state.find_resource(0x100), second_id);
+
+  ASSERT_TRUE(state.begin_capture(1u));
+  state.stop_capture();
+  EXPECT_EQ(state.find_resource(0x100), 0u);
+}

@@ -2,14 +2,23 @@
 
 #include "d3d11_proxy_device.h"
 
+#include <d3d11_4.h>
+
 #include <mutex>
 #include <vector>
 
 namespace perfcattle {
 namespace {
 
-/* ID3D11DeviceContext4 vtable size (see d3d11_proxy_device.cpp). */
-constexpr size_t kContextVtableSlots = 149u;
+/* Slot counts of each context interface level (Windows SDK vtable layouts). */
+constexpr size_t kContextBaseVtableSlots = 115u;
+const InterfaceVtableLevel kContextLevels[] = {
+    {"ID3D11DeviceContext4", IID_ID3D11DeviceContext4, 149u},
+    {"ID3D11DeviceContext3", IID_ID3D11DeviceContext3, 147u},
+    {"ID3D11DeviceContext2", IID_ID3D11DeviceContext2, 144u},
+    {"ID3D11DeviceContext1", IID_ID3D11DeviceContext1, 134u},
+    {"ID3D11DeviceContext", IID_ID3D11DeviceContext, 115u},
+};
 
 constexpr size_t kSlotPSSetShaderResources = 8u;
 constexpr size_t kSlotPSSetShader = 9u;
@@ -353,10 +362,13 @@ void STDMETHODCALLTYPE Hook_IASetPrimitiveTopology(
 }  // namespace
 
 void install_context_hooks(ID3D11DeviceContext* context) {
-  if (context == nullptr) {
+  if (context == nullptr || !d3d11_hooks_enabled()) {
     return;
   }
   std::lock_guard<std::mutex> lock(g_context_install_mutex);
+  if (!d3d11_hooks_enabled()) {
+    return;
+  }
   void** vtable = *reinterpret_cast<void***>(context);
   if (vtable == nullptr) {
     return;
@@ -433,7 +445,11 @@ void install_context_hooks(ID3D11DeviceContext* context) {
   global_d3d11_capture_state().register_resource(
       static_cast<uint64_t>(reinterpret_cast<uintptr_t>(context)), record);
 
-  interpose_vtable(context, kContextVtableSlots, overrides);
+  const VtableSizeSelection selection = probe_interface_vtable_size(
+      context, kContextLevels,
+      sizeof(kContextLevels) / sizeof(kContextLevels[0]),
+      kContextBaseVtableSlots, "ID3D11DeviceContext");
+  interpose_vtable(context, selection.slots, overrides);
 }
 
 }  // namespace perfcattle

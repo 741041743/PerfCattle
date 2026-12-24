@@ -9,6 +9,8 @@
 #include <windows.h>
 
 #include "capture_reader.h"
+#include "result.h"
+#include "target_process.h"
 
 #include <atomic>
 #include <cstdint>
@@ -25,6 +27,35 @@ using perfcattle::CaptureDocument;
 using perfcattle::CaptureReader;
 using perfcattle::EventRecord;
 using perfcattle::ResourceRecord;
+
+class ScopedEnvVar {
+ public:
+  ScopedEnvVar(const wchar_t* name, const std::wstring& value) : name_(name) {
+    const DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+    if (needed > 0) {
+      std::wstring previous(needed, L'\0');
+      const DWORD written =
+          GetEnvironmentVariableW(name, previous.data(), needed);
+      if (written > 0 && written < needed) {
+        previous.resize(written);
+        had_previous_ = true;
+        previous_ = previous;
+      }
+    }
+    SetEnvironmentVariableW(name, value.c_str());
+  }
+  ~ScopedEnvVar() {
+    SetEnvironmentVariableW(name_.c_str(),
+                            had_previous_ ? previous_.c_str() : nullptr);
+  }
+  ScopedEnvVar(const ScopedEnvVar&) = delete;
+  ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+ private:
+  std::wstring name_;
+  std::wstring previous_;
+  bool had_previous_ = false;
+};
 
 std::filesystem::path executable_dir() {
   std::vector<wchar_t> buffer(32768);
@@ -334,4 +365,110 @@ TEST_F(D3D11E2ECapture, CapturesClearDrawPresentFromSyntheticTriangle) {
   EXPECT_EQ(backbuffer->width, 256u);
   EXPECT_EQ(backbuffer->height, 256u);
   EXPECT_EQ(rtv->details.at("texture_id").get<uint32_t>(), backbuffer->id);
+}
+
+TEST_F(D3D11E2ECapture, StopTearsDownHooksAndTargetKeepsRendering) {
+  const std::filesystem::path dir = executable_dir();
+  const std::filesystem::path hook_dll = dir / L"perfcattle_gpu_hook.dll";
+  const std::filesystem::path triangle = dir / L"d3d11_triangle.exe";
+  ASSERT_TRUE(std::filesystem::exists(hook_dll)) << hook_dll.string();
+  ASSERT_TRUE(std::filesystem::exists(triangle)) << triangle.string();
+
+  const std::filesystem::path report_path =
+      unique_temp_path(L"perfcattle_d3d11_teardown_report");
+  {
+    std::error_code ec;
+    std::filesystem::remove(report_path, ec);
+  }
+
+  ScopedEnvVar stay_alive(L"PERFCATTLE_TEST_STAY_ALIVE_MS", L"8000");
+  ScopedEnvVar verify_teardown(L"PERFCATTLE_TEST_VERIFY_TEARDOWN", L"1");
+  ScopedEnvVar report_env(L"PERFCATTLE_TEST_TEARDOWN_REPORT",
+                          report_path.wstring());
+
+  perfcattle::TargetLaunchOptions options;
+  options.hook_dll = hook_dll;
+  options.handshake_timeout_ms = 5000u;
+  perfcattle::TargetSession session;
+  ASSERT_EQ(perfcattle::launch_d3d11_target(
+                triangle.wstring(), L"", capture_dir, &session, options),
+            PC_OK)
+      << perfcattle::last_error();
+  ASSERT_EQ(perfcattle::trigger_target(session, 100u, 5000u), PC_OK)
+      << perfcattle::last_error();
+
+  // Let the target render some frames and enter its stay-alive loop, then ask
+  // the controller to Stop while the target is still alive.
+  Sleep(700);
+  ASSERT_EQ(perfcattle::stop_target(session), PC_OK);
+
+  const std::string report = read_text_file(report_path);
+  std::error_code ec;
+  std::filesystem::remove(report_path, ec);
+  ASSERT_FALSE(report.empty())
+      << "target did not write teardown verification report";
+  EXPECT_EQ(report.rfind("ok", 0), 0u) << "teardown report: " << report;
+
+  // Stop arrived before all 100 requested frames: capture is finalized as
+  // incomplete instead of being lost or left complete.
+  CaptureDocument doc;
+  ASSERT_NO_THROW(doc = CaptureReader::read(capture_dir));
+  EXPECT_FALSE(doc.complete);
+}
+
+TEST_F(D3D11E2ECapture, PipeDisconnectTearsDownHooksAndTargetKeepsRendering) {
+  const std::filesystem::path dir = executable_dir();
+  const std::filesystem::path hook_dll = dir / L"perfcattle_gpu_hook.dll";
+  const std::filesystem::path triangle = dir / L"d3d11_triangle.exe";
+  ASSERT_TRUE(std::filesystem::exists(hook_dll)) << hook_dll.string();
+  ASSERT_TRUE(std::filesystem::exists(triangle)) << triangle.string();
+
+  const std::filesystem::path report_path =
+      unique_temp_path(L"perfcattle_d3d11_disconnect_report");
+  {
+    std::error_code ec;
+    std::filesystem::remove(report_path, ec);
+  }
+
+  ScopedEnvVar stay_alive(L"PERFCATTLE_TEST_STAY_ALIVE_MS", L"8000");
+  ScopedEnvVar verify_teardown(L"PERFCATTLE_TEST_VERIFY_TEARDOWN", L"1");
+  ScopedEnvVar report_env(L"PERFCATTLE_TEST_TEARDOWN_REPORT",
+                          report_path.wstring());
+
+  perfcattle::TargetLaunchOptions options;
+  options.hook_dll = hook_dll;
+  options.handshake_timeout_ms = 5000u;
+  perfcattle::TargetSession session;
+  ASSERT_EQ(perfcattle::launch_d3d11_target(
+                triangle.wstring(), L"", capture_dir, &session, options),
+            PC_OK)
+      << perfcattle::last_error();
+  ASSERT_EQ(perfcattle::trigger_target(session, 100u, 5000u), PC_OK)
+      << perfcattle::last_error();
+  Sleep(700);
+
+  // Simulate the controller disappearing without sending Stop.
+  ASSERT_NE(session.control_pipe, nullptr);
+  CloseHandle(session.control_pipe);
+  session.control_pipe = nullptr;
+
+  const DWORD wait = WaitForSingleObject(session.process, 6000);
+  DWORD exit_code = 0xFFFFFFFFul;
+  if (wait == WAIT_OBJECT_0) {
+    GetExitCodeProcess(session.process, &exit_code);
+  }
+  perfcattle::close_target_session(session);
+  ASSERT_EQ(wait, WAIT_OBJECT_0) << "target did not exit after pipe loss";
+  EXPECT_EQ(exit_code, 0ul);
+
+  const std::string report = read_text_file(report_path);
+  std::error_code ec;
+  std::filesystem::remove(report_path, ec);
+  ASSERT_FALSE(report.empty())
+      << "target did not write teardown verification report";
+  EXPECT_EQ(report.rfind("ok", 0), 0u) << "teardown report: " << report;
+
+  CaptureDocument doc;
+  ASSERT_NO_THROW(doc = CaptureReader::read(capture_dir));
+  EXPECT_FALSE(doc.complete);
 }

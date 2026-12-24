@@ -1,10 +1,11 @@
 #include "d3d11_hook.h"
 
 #include "d3d11_capture_state.h"
+#include "d3d11_patch.h"
 #include "d3d11_proxy_context.h"
 #include "d3d11_proxy_device.h"
-#include "perfcattle_gpu.h"
 #include "pipe_protocol.h"
+#include "result.h"
 
 #include <d3d11.h>
 #include <dxgi.h>
@@ -14,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -36,6 +38,23 @@ std::atomic<D3D11CreateDeviceFn> g_real_create_device{nullptr};
 std::atomic<D3D11CreateDeviceAndSwapChainFn>
     g_real_create_device_and_swapchain{nullptr};
 HINSTANCE g_hook_instance = nullptr;
+
+std::mutex g_patch_mutex;
+
+struct IatPatch {
+  ULONGLONG* slot = nullptr;
+  void* original = nullptr;
+  void* replacement = nullptr;
+};
+
+struct EatPatch {
+  DWORD* entry = nullptr;
+  DWORD original_rva = 0;
+  DWORD patched_rva = 0;
+};
+
+std::vector<IatPatch> g_iat_patches;
+std::vector<EatPatch> g_eat_patches;
 
 std::wstring get_env_wide(const wchar_t* name) {
   const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
@@ -148,35 +167,36 @@ struct ExportPatchTarget {
 };
 
 uint8_t* allocate_near_code(HMODULE module, size_t size) {
+  // Export entries are 32-bit unsigned RVAs, so the trampoline must live
+  // above the module base at a delta in (0, 0xFFFFFFFF]. Only scan upward;
+  // a below-base page would wrap when subtracted from the module base.
   const uintptr_t base = reinterpret_cast<uintptr_t>(module);
   const uint64_t max_delta = 0x70000000ull;
   const uint64_t step = 0x100000ull;
-  for (int direction = -1; direction <= 1; direction += 2) {
-    for (uint64_t offset = step; offset < max_delta; offset += step) {
-      uintptr_t candidate = 0;
-      if (direction < 0) {
-        if (base <= offset) {
-          break;
-        }
-        candidate = base - offset;
-      } else {
-        candidate = base + offset;
-      }
-      candidate &= ~static_cast<uintptr_t>(0xFFFF);
-      MEMORY_BASIC_INFORMATION info{};
-      if (VirtualQuery(reinterpret_cast<void*>(candidate), &info,
-                       sizeof(info)) != sizeof(info)) {
-        continue;
-      }
-      if (info.State != MEM_FREE) {
-        continue;
-      }
-      void* allocated = VirtualAlloc(reinterpret_cast<void*>(candidate), size,
-                                     MEM_COMMIT | MEM_RESERVE,
-                                     PAGE_EXECUTE_READWRITE);
-      if (allocated != nullptr) {
-        return static_cast<uint8_t*>(allocated);
-      }
+  for (uint64_t offset = step; offset + size < max_delta; offset += step) {
+    uintptr_t candidate = (base + offset) & ~static_cast<uintptr_t>(0xFFFF);
+    if (candidate <= base) {
+      continue;
+    }
+    uint32_t ignored_delta = 0;
+    if (!compute_export_trampoline_delta(module,
+                                         reinterpret_cast<void*>(candidate),
+                                         &ignored_delta)) {
+      continue;
+    }
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(reinterpret_cast<void*>(candidate), &info,
+                     sizeof(info)) != sizeof(info)) {
+      continue;
+    }
+    if (info.State != MEM_FREE) {
+      continue;
+    }
+    void* allocated = VirtualAlloc(reinterpret_cast<void*>(candidate), size,
+                                   MEM_COMMIT | MEM_RESERVE,
+                                   PAGE_EXECUTE_READWRITE);
+    if (allocated != nullptr) {
+      return static_cast<uint8_t*>(allocated);
     }
   }
   return nullptr;
@@ -265,6 +285,7 @@ void patch_d3d11_exports(HMODULE d3d11) {
     write_trampoline(target.trampoline, target.wrapper);
   }
 
+  size_t patched_count = 0;
   for (DWORD i = 0; i < exports->NumberOfNames; ++i) {
     const char* export_name =
         reinterpret_cast<const char*>(base + name_rvas[i]);
@@ -276,14 +297,15 @@ void patch_d3d11_exports(HMODULE d3d11) {
       const DWORD ordinal = ordinals[i];
       DWORD* entry = &function_rvas[ordinal];
       // Forwarder exports point into the export directory; never patch those.
-      const DWORD rva = *entry;
-      if (rva >= export_directory.VirtualAddress &&
-          rva < export_directory.VirtualAddress + export_directory.Size) {
+      const DWORD original_rva = *entry;
+      if (original_rva >= export_directory.VirtualAddress &&
+          original_rva < export_directory.VirtualAddress + export_directory.Size) {
         continue;
       }
-      const uint64_t delta = reinterpret_cast<uintptr_t>(target.trampoline) -
-                             reinterpret_cast<uintptr_t>(base);
-      if (delta == 0 || delta > 0xFFFFFFFFull) {
+      uint32_t delta = 0;
+      if (!compute_export_trampoline_delta(
+              d3d11, target.trampoline, &delta) ||
+          delta == 0u) {
         continue;
       }
       DWORD old_protect = 0;
@@ -291,11 +313,22 @@ void patch_d3d11_exports(HMODULE d3d11) {
                           &old_protect)) {
         continue;
       }
-      *entry = static_cast<DWORD>(delta);
+      *entry = delta;
       DWORD ignored = 0;
       VirtualProtect(entry, sizeof(DWORD), old_protect, &ignored);
+      ++patched_count;
+      std::lock_guard<std::mutex> lock(g_patch_mutex);
+      g_eat_patches.push_back(
+          EatPatch{entry, original_rva, static_cast<DWORD>(delta)});
     }
   }
+  if (patched_count == 0) {
+    // Nothing could be redirected; release the unused trampoline page.
+    VirtualFree(trampoline_page, 0, MEM_RELEASE);
+  }
+  // Successfully used trampoline pages are intentionally kept for the process
+  // lifetime: an in-flight caller may still be executing the jump stub while
+  // teardown restores the export entry.
 }
 
 struct ImportHook {
@@ -317,6 +350,8 @@ void patch_iat_slot(ULONGLONG* slot, void* original, void* replacement) {
                              replacement);
   DWORD ignored = 0;
   VirtualProtect(slot, sizeof(void*), old_protect, &ignored);
+  std::lock_guard<std::mutex> lock(g_patch_mutex);
+  g_iat_patches.push_back(IatPatch{slot, original, replacement});
 }
 
 void patch_module_imports(HMODULE module, const ImportHook* hooks,
@@ -440,6 +475,97 @@ bool install_function_hooks(std::string* error) {
   return true;
 }
 
+void restore_function_hooks() {
+  std::lock_guard<std::mutex> lock(g_patch_mutex);
+  for (const EatPatch& patch : g_eat_patches) {
+    if (patch.entry == nullptr || *patch.entry != patch.patched_rva) {
+      continue;
+    }
+    DWORD old_protect = 0;
+    if (VirtualProtect(patch.entry, sizeof(DWORD), PAGE_READWRITE,
+                       &old_protect)) {
+      *patch.entry = patch.original_rva;
+      DWORD ignored = 0;
+      VirtualProtect(patch.entry, sizeof(DWORD), old_protect, &ignored);
+    }
+  }
+  for (const IatPatch& patch : g_iat_patches) {
+    if (patch.slot == nullptr ||
+        reinterpret_cast<void*>(*patch.slot) != patch.replacement) {
+      continue;
+    }
+    DWORD old_protect = 0;
+    if (VirtualProtect(patch.slot, sizeof(void*), PAGE_READWRITE,
+                       &old_protect)) {
+      InterlockedExchangePointer(
+          reinterpret_cast<PVOID volatile*>(patch.slot), patch.original);
+      DWORD ignored = 0;
+      VirtualProtect(patch.slot, sizeof(void*), old_protect, &ignored);
+    }
+  }
+}
+
+size_t verify_function_hooks_restored() {
+  std::lock_guard<std::mutex> lock(g_patch_mutex);
+  size_t mismatches = 0;
+  for (const EatPatch& patch : g_eat_patches) {
+    if (patch.entry == nullptr || *patch.entry != patch.original_rva) {
+      ++mismatches;
+    }
+  }
+  for (const IatPatch& patch : g_iat_patches) {
+    if (patch.slot == nullptr ||
+        reinterpret_cast<void*>(*patch.slot) != patch.original) {
+      ++mismatches;
+    }
+  }
+  return mismatches;
+}
+
+std::atomic<bool> g_teardown_started{false};
+std::atomic<bool> g_teardown_complete{false};
+
+/* Restores every patch installed by this worker: function import/export
+ * entries and per-object vptrs, stops/finalizes any active capture, and marks
+ * the DLL inert. Idempotent. The DLL stays mapped and copied vtables /
+ * trampolines stay allocated for the process lifetime so in-flight calls can
+ * finish reading them safely; no hook or patch remains active after this. */
+void teardown_hooks() {
+  if (g_teardown_started.exchange(true)) {
+    return;
+  }
+  set_d3d11_hooks_enabled(false);
+  restore_d3d11_object_hooks();
+  restore_function_hooks();
+  global_d3d11_capture_state().stop_capture();
+  global_d3d11_capture_state().clear_capture_state();
+  g_teardown_complete.store(true, std::memory_order_release);
+}
+
+bool hook_teardown_complete() {
+  return g_teardown_complete.load(std::memory_order_acquire);
+}
+
+/* Bitmask: 0 = fully restored; 1 = teardown not complete; 2 = hooks still
+ * enabled; 4 = an object vptr still points at a hooked table; 8 = an IAT/EAT
+ * slot still differs from its original value. */
+int verify_hook_teardown() {
+  int failures = 0;
+  if (!hook_teardown_complete()) {
+    failures |= 1;
+  }
+  if (d3d11_hooks_enabled()) {
+    failures |= 2;
+  }
+  if (d3d11_verify_object_vtables_restored() != 0) {
+    failures |= 4;
+  }
+  if (verify_function_hooks_restored() != 0) {
+    failures |= 8;
+  }
+  return failures;
+}
+
 }  // namespace
 
 DWORD WINAPI d3d11_hook_worker(LPVOID /*param*/) {
@@ -468,6 +594,11 @@ DWORD WINAPI d3d11_hook_worker(LPVOID /*param*/) {
       }
       return 0;
     }
+    // Every exit path below (Stop, pipe loss, connect/Ready failure) restores
+    // all vtable/IAT/EAT patches and finalizes any active capture.
+    struct TeardownGuard {
+      ~TeardownGuard() { teardown_hooks(); }
+    } teardown_guard;
 
     HANDLE pipe = connect_pipe(pipe_name, kPipeConnectTimeoutMs);
     if (pipe == INVALID_HANDLE_VALUE) {
@@ -483,6 +614,7 @@ DWORD WINAPI d3d11_hook_worker(LPVOID /*param*/) {
       PipeMessage message;
       std::string recv_error;
       if (!recv_pipe_message(pipe, message, -1, &recv_error)) {
+        // Controller gone/crashed or pipe broken: tear down and exit.
         break;
       }
       if (message.type == PipeMessageType::Trigger) {
@@ -500,7 +632,7 @@ DWORD WINAPI d3d11_hook_worker(LPVOID /*param*/) {
           break;
         }
       } else if (message.type == PipeMessageType::Stop) {
-        global_d3d11_capture_state().stop_capture();
+        teardown_hooks();
         (void)send_ack(pipe, PC_OK);
         CloseHandle(pipe);
         return 0;
@@ -508,11 +640,20 @@ DWORD WINAPI d3d11_hook_worker(LPVOID /*param*/) {
         break;
       }
     }
-    global_d3d11_capture_state().stop_capture();
+    teardown_hooks();
     CloseHandle(pipe);
   } catch (...) {
   }
   return 0;
+}
+
+extern "C" __declspec(dllexport) int
+perfcattle_hook_is_teardown_complete() {
+  return hook_teardown_complete() ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) int perfcattle_hook_verify_teardown() {
+  return verify_hook_teardown();
 }
 
 }  // namespace perfcattle

@@ -78,6 +78,54 @@ void D3D11CaptureState::set_error_locked(const std::string& message) {
   last_error_ = message.empty() ? "unknown error" : message;
 }
 
+void D3D11CaptureState::set_write_failure_locked(const std::string& message) {
+  write_failed_ = true;
+  // Keep the first recorded failure; never let a later success clear it.
+  if (last_error_.empty()) {
+    set_error_locked(message);
+  }
+}
+
+bool D3D11CaptureState::take_injected_failure_locked(std::string& message) {
+  if (injected_write_failure_.empty()) {
+    return false;
+  }
+  message = injected_write_failure_;
+  injected_write_failure_.clear();
+  return true;
+}
+
+void D3D11CaptureState::clear_capture_state_locked() {
+  key_to_id_.clear();
+  resources_.clear();
+  next_resource_id_ = 1;
+  render_targets_.clear();
+  depth_stencil_ = 0;
+  input_layout_ = 0;
+  vertex_buffers_.clear();
+  index_buffer_ = 0;
+  index_format_ = 0;
+  index_offset_ = 0;
+  vertex_shader_ = 0;
+  pixel_shader_ = 0;
+  compute_shader_ = 0;
+  topology_ = 0;
+  ps_shader_resources_.clear();
+  cs_shader_resources_.clear();
+  injected_write_failure_.clear();
+}
+
+void D3D11CaptureState::clear_capture_state() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  clear_capture_state_locked();
+}
+
+void D3D11CaptureState::inject_writer_failure_for_testing(
+    const std::string& message) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  injected_write_failure_ = message.empty() ? "injected write failure" : message;
+}
+
 void D3D11CaptureState::set_capture_directory(
     const std::filesystem::path& directory) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -120,8 +168,11 @@ uint32_t D3D11CaptureState::register_resource(uint64_t key,
   resources_[id] = stored;
 
   if (active_ && writer_) {
-    if (!writer_->write_resource(stored)) {
-      set_error_locked(writer_->last_error());
+    std::string injected;
+    if (take_injected_failure_locked(injected)) {
+      set_write_failure_locked(injected);
+    } else if (!writer_->write_resource(stored)) {
+      set_write_failure_locked(writer_->last_error());
     }
   }
   return id;
@@ -176,6 +227,9 @@ bool D3D11CaptureState::begin_capture(uint32_t frames) {
   frame_begin_ns_ = 0;
   event_index_ = 0;
   last_timestamp_ns_ = 0;
+  any_present_ = false;
+  write_failed_ = false;
+  injected_write_failure_.clear();
   last_error_.clear();
   return true;
 }
@@ -185,8 +239,17 @@ void D3D11CaptureState::stop_capture() {
   if (!active_ || !writer_) {
     return;
   }
-  writer_->write_warning(
-      "capture stopped before all requested frames completed");
+  const std::string warning =
+      any_present_
+          ? "capture stopped before all requested frames completed"
+          : "capture armed but no Present was observed before stop; no frame "
+            "completed";
+  std::string injected;
+  if (take_injected_failure_locked(injected)) {
+    set_write_failure_locked(injected);
+  } else if (!writer_->write_warning(warning)) {
+    set_write_failure_locked(writer_->last_error());
+  }
   if (frame_started_) {
     // Leave the incomplete frame's end at the current monotonic time so the
     // sidecar still has a consistent (non-decreasing) frame record.
@@ -197,11 +260,13 @@ void D3D11CaptureState::stop_capture() {
     writer_->set_frame(FrameInfo{frame_index_, frame_begin_ns_, end_ns});
   }
   if (!writer_->finish(false)) {
-    set_error_locked(writer_->last_error());
+    set_write_failure_locked(writer_->last_error());
   }
   writer_.reset();
   active_ = false;
   finished_complete_ = false;
+  any_present_ = false;
+  clear_capture_state_locked();
 }
 
 bool D3D11CaptureState::capture_active() const {
@@ -224,7 +289,8 @@ uint32_t D3D11CaptureState::current_frame_index() const {
   return frame_index_;
 }
 
-const std::string& D3D11CaptureState::last_error() const {
+std::string D3D11CaptureState::last_error() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   return last_error_;
 }
 
@@ -328,8 +394,11 @@ uint64_t D3D11CaptureState::start_event_locked(
   event.name = name;
   event.timestamp_ns = ts;
   event.details = std::move(details);
-  if (!writer_->write_event(event)) {
-    set_error_locked(writer_->last_error());
+  std::string injected;
+  if (take_injected_failure_locked(injected)) {
+    set_write_failure_locked(injected);
+  } else if (!writer_->write_event(event)) {
+    set_write_failure_locked(writer_->last_error());
   }
   return ts;
 }
@@ -337,6 +406,9 @@ uint64_t D3D11CaptureState::start_event_locked(
 void D3D11CaptureState::record_clear_rtv(uint32_t rtv_id,
                                          const float color[4]) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (!active_ || !writer_) {
+    return;
+  }
   nlohmann::json details = nlohmann::json::object();
   details["rtv"] = rtv_id;
   nlohmann::json color_array = nlohmann::json::array();
@@ -351,6 +423,9 @@ void D3D11CaptureState::record_clear_rtv(uint32_t rtv_id,
 void D3D11CaptureState::record_clear_dsv(uint32_t dsv_id, uint32_t flags,
                                          float depth, uint8_t stencil) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (!active_ || !writer_) {
+    return;
+  }
   nlohmann::json details = nlohmann::json::object();
   details["dsv"] = dsv_id;
   details["flags"] = flags;
@@ -407,6 +482,9 @@ void D3D11CaptureState::record_draw(const std::string& name,
                                     uint32_t instance_count,
                                     uint32_t start_instance) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (!active_ || !writer_) {
+    return;
+  }
   nlohmann::json details = draw_details_locked();
   details["vertex_count"] = vertex_count;
   details["index_count"] = index_count;
@@ -421,6 +499,9 @@ void D3D11CaptureState::record_draw(const std::string& name,
 void D3D11CaptureState::record_dispatch(const std::string& name, uint32_t x,
                                         uint32_t y, uint32_t z) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (!active_ || !writer_) {
+    return;
+  }
   nlohmann::json details = nlohmann::json::object();
   details["thread_group_count_x"] = x;
   details["thread_group_count_y"] = y;
@@ -438,6 +519,10 @@ void D3D11CaptureState::record_present(uint32_t swapchain_id,
                                        uint32_t sync_interval,
                                        uint32_t flags) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (!active_ || !writer_) {
+    return;
+  }
+  any_present_ = true;
   nlohmann::json details = nlohmann::json::object();
   details["swapchain"] = swapchain_id;
   details["sync_interval"] = sync_interval;
@@ -459,26 +544,22 @@ void D3D11CaptureState::record_present(uint32_t swapchain_id,
     --remaining_frames_;
   }
   if (remaining_frames_ == 0u) {
-    if (!writer_->finish(true)) {
-      set_error_locked(writer_->last_error());
+    const bool requested_complete = !write_failed_;
+    if (!writer_->finish(requested_complete)) {
+      set_write_failure_locked(writer_->last_error());
       finished_complete_ = false;
-    } else {
+    } else if (requested_complete) {
       finished_complete_ = true;
       last_error_.clear();
+    } else {
+      finished_complete_ = false;
     }
     writer_.reset();
     active_ = false;
+    any_present_ = false;
+    clear_capture_state_locked();
   } else {
     ++frame_index_;
-  }
-}
-
-void D3D11CaptureState::record_warning(const std::string& message) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (active_ && writer_) {
-    if (!writer_->write_warning(message)) {
-      set_error_locked(writer_->last_error());
-    }
   }
 }
 
