@@ -194,7 +194,8 @@ int capture_main(int argc, char** argv) {
   }
 
   // --timeout-ms bounds the whole capture exchange: launch/injection
-  // handshake, trigger acknowledgement, and waiting for the target to exit.
+  // handshake, trigger acknowledgement, and waiting for capture completion
+  // (the finalized capture.json sidecar), not target process exit.
   const int64_t deadline_ms = now_ms() + static_cast<int64_t>(timeout_ms);
 
   perfcattle::TargetLaunchOptions launch_options;
@@ -220,41 +221,76 @@ int capture_main(int argc, char** argv) {
     return 1;
   }
 
-  const DWORD wait = WaitForSingleObject(
-      session.process, remaining_timeout_ms(deadline_ms));
-  perfcattle::stop_target(session);
-  if (wait == WAIT_TIMEOUT) {
-    std::cerr << "gpu_capture: timed out after " << timeout_ms
-              << " ms waiting for target process to exit\n";
-    return 1;
+  // Capture completion is signaled by the finalized capture.json sidecar
+  // (complete == true). Poll for it instead of waiting for the target process
+  // to exit: real targets may keep running long after Present returns, while
+  // Trigger{frames} has already finished the capture.
+  const std::filesystem::path output_path(output_wide);
+  perfcattle::CaptureDocument document;
+  bool capture_complete = false;
+  bool target_exited = false;
+  bool deadline_expired = false;
+  for (;;) {
+    try {
+      document = perfcattle::CaptureReader::read(output_path);
+      if (document.complete) {
+        capture_complete = true;
+        break;
+      }
+    } catch (const std::exception&) {
+      // Capture files may not exist yet or may still be mid-write.
+    }
+    if (WaitForSingleObject(session.process, 0) == WAIT_OBJECT_0) {
+      target_exited = true;
+      // One final check in case the sidecar was finalized just before exit.
+      try {
+        document = perfcattle::CaptureReader::read(output_path);
+        if (document.complete) {
+          capture_complete = true;
+        }
+      } catch (const std::exception&) {
+      }
+      break;
+    }
+    if (now_ms() >= deadline_ms) {
+      deadline_expired = true;
+      break;
+    }
+    Sleep(10);
   }
-  if (wait != WAIT_OBJECT_0) {
-    std::cerr << "gpu_capture: failed while waiting for target process (wait="
-              << static_cast<unsigned long>(wait) << ")\n";
+
+  // Tear hooks down cleanly after completion (or on failure). stop_target
+  // terminates a target that is still alive once its grace period elapses.
+  perfcattle::stop_target(session);
+
+  if (!capture_complete) {
+    if (deadline_expired) {
+      std::cerr << "gpu_capture: timed out after " << timeout_ms
+                << " ms waiting for capture to complete\n";
+    } else if (target_exited) {
+      std::cerr << "gpu_capture: target exited before capture completed: "
+                << output << "\n";
+    } else {
+      std::cerr << "gpu_capture: capture did not complete: " << output
+                << "\n";
+    }
+    try {
+      const perfcattle::CaptureDocument failed =
+          perfcattle::CaptureReader::read(output_path);
+      for (const std::string& warning : failed.warnings) {
+        std::cerr << "gpu_capture: warning: " << warning << "\n";
+      }
+    } catch (const std::exception&) {
+    }
     return 1;
   }
 
-  try {
-    const perfcattle::CaptureDocument document =
-        perfcattle::CaptureReader::read(std::filesystem::path(output_wide));
-    if (!document.complete) {
-      std::cerr << "gpu_capture: capture is incomplete: " << output << "\n";
-      for (const std::string& warning : document.warnings) {
-        std::cerr << "gpu_capture: warning: " << warning << "\n";
-      }
-      return 1;
-    }
-    nlohmann::json summary = nlohmann::json::object();
-    summary["capture"] = output;
-    summary["complete"] = document.complete;
-    summary["events"] = document.events.size();
-    std::cout << summary.dump() << "\n";
-    return 0;
-  } catch (const std::exception& error) {
-    std::cerr << "gpu_capture: failed to verify capture: " << error.what()
-              << "\n";
-    return 1;
-  }
+  nlohmann::json summary = nlohmann::json::object();
+  summary["capture"] = output;
+  summary["complete"] = document.complete;
+  summary["events"] = document.events.size();
+  std::cout << summary.dump() << "\n";
+  return 0;
 }
 
 }  // namespace

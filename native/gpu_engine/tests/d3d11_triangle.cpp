@@ -105,6 +105,13 @@ struct D3D11Resources {
 }  // namespace
 
 int main() {
+  const std::wstring pid_file = get_env_wide(L"PERFCATTLE_TEST_PID_FILE");
+  if (!pid_file.empty()) {
+    write_text_file(pid_file,
+                    std::to_string(static_cast<unsigned long>(
+                        GetCurrentProcessId())) +
+                        "\n");
+  }
   HINSTANCE instance = GetModuleHandleW(nullptr);
   WNDCLASSW window_class{};
   window_class.lpfnWndProc = window_proc;
@@ -190,7 +197,6 @@ int main() {
   ID3DBlob* vertex_blob = nullptr;
   ID3DBlob* pixel_blob = nullptr;
   ID3DBlob* error_blob = nullptr;
-  D3D11_BUFFER_DESC vertex_desc{};
   UINT vertex_stride = static_cast<UINT>(sizeof(float) * 2);
   UINT vertex_offset = 0;
 
@@ -279,7 +285,6 @@ int main() {
       exit_code = 3;
       break;
     }
-    vertex_desc = vertex_buffer_desc;
 
     D3D11_BUFFER_DESC index_buffer_desc{};
     index_buffer_desc.ByteWidth = static_cast<UINT>(sizeof(kIndices));
@@ -440,8 +445,6 @@ int main() {
     }
   } while (false);
 
-  const uint32_t context_flags = context->GetContextFlags();
-  (void)context_flags;
   release_com(resources.input_layout);
   release_com(resources.index_buffer);
   release_com(resources.vertex_buffer);

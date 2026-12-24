@@ -1,11 +1,13 @@
 #include "d3d11_proxy_device.h"
 
 #include "d3d11_proxy_context.h"
+#include "d3d11_safe_mem.h"
 
 #include <d3d11_4.h>
 #include <dxgi1_5.h>
 
 #include <atomic>
+#include <cstdio>
 #include <mutex>
 #include <system_error>
 #include <unordered_map>
@@ -52,6 +54,8 @@ constexpr size_t kSlotSwapChainPresent = 8u;
 
 std::mutex g_install_mutex;
 std::mutex g_vtable_mutex;
+std::mutex g_teardown_warning_mutex;
+std::vector<std::string> g_teardown_warnings;
 std::atomic<bool> g_hooks_enabled{true};
 
 struct VtablePatch {
@@ -63,6 +67,19 @@ std::unordered_map<const void*, VtablePatch> g_patched_vtables;
 
 uint64_t pointer_key(const void* pointer) {
   return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pointer));
+}
+
+std::string pointer_text(const void* pointer) {
+  char buffer[32];
+  std::snprintf(buffer, sizeof(buffer), "0x%llx",
+                static_cast<unsigned long long>(
+                    reinterpret_cast<uintptr_t>(pointer)));
+  return std::string(buffer);
+}
+
+void record_teardown_warning_internal(const std::string& warning) {
+  std::lock_guard<std::mutex> lock(g_teardown_warning_mutex);
+  g_teardown_warnings.push_back(warning);
 }
 
 using CreateBufferFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,
@@ -491,6 +508,25 @@ D3D11CaptureState& global_d3d11_capture_state() {
   return state;
 }
 
+void record_d3d11_teardown_warning(const std::string& warning) {
+  record_teardown_warning_internal(warning);
+}
+
+size_t d3d11_teardown_warning_count() {
+  std::lock_guard<std::mutex> lock(g_teardown_warning_mutex);
+  return g_teardown_warnings.size();
+}
+
+std::vector<std::string> d3d11_teardown_warnings() {
+  std::lock_guard<std::mutex> lock(g_teardown_warning_mutex);
+  return g_teardown_warnings;
+}
+
+void d3d11_reset_object_hook_registry_for_testing() {
+  std::lock_guard<std::mutex> lock(g_vtable_mutex);
+  g_patched_vtables.clear();
+}
+
 bool interpose_vtable(void* object, size_t slot_count,
                       const std::vector<std::pair<size_t, void*>>& overrides) {
   if (object == nullptr || slot_count == 0) {
@@ -541,13 +577,27 @@ bool d3d11_hooks_enabled() {
 
 void restore_d3d11_object_hooks() {
   std::lock_guard<std::mutex> lock(g_vtable_mutex);
-  for (auto& entry : g_patched_vtables) {
-    void* object = const_cast<void*>(entry.first);
-    void** current = *reinterpret_cast<void***>(object);
-    if (current == entry.second.hooked_vtable) {
-      InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(object),
-                                 entry.second.original_vtable);
+  for (auto it = g_patched_vtables.begin(); it != g_patched_vtables.end();) {
+    void* object = const_cast<void*>(it->first);
+    void* current = nullptr;
+    if (!safe_read_pointer(object, current)) {
+      // The target released this COM object (or its memory was unmapped).
+      // Dereferencing it would access freed memory, so drop the stale record
+      // with a warning instead of restoring.
+      record_d3d11_teardown_warning(
+          "skipped restoring vtable for object at " + pointer_text(object) +
+          ": memory is no longer accessible");
+      it = g_patched_vtables.erase(it);
+      continue;
     }
+    if (current == it->second.hooked_vtable) {
+      if (!safe_write_pointer(object, it->second.original_vtable)) {
+        record_d3d11_teardown_warning(
+            "failed to restore vtable for object at " + pointer_text(object) +
+            ": memory is no longer writable");
+      }
+    }
+    ++it;
   }
 }
 
@@ -556,7 +606,13 @@ size_t d3d11_verify_object_vtables_restored() {
   size_t mismatches = 0;
   for (const auto& entry : g_patched_vtables) {
     void* object = const_cast<void*>(entry.first);
-    const void* current = *reinterpret_cast<void***>(object);
+    void* current = nullptr;
+    if (!safe_read_pointer(object, current)) {
+      record_d3d11_teardown_warning(
+          "skipped verifying vtable for object at " + pointer_text(object) +
+          ": memory is no longer accessible");
+      continue;
+    }
     if (current != entry.second.original_vtable) {
       ++mismatches;
     }

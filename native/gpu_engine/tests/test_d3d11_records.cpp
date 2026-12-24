@@ -518,7 +518,51 @@ TEST(D3D11CaptureState, CaptureEndAndStopClearResourceMaps) {
   ASSERT_NE(second_id, 0u);
   EXPECT_EQ(state.find_resource(0x100), second_id);
 
+  // A fresh state exercises stop_capture() clearing tracked state.
+  D3D11CaptureState stoppable;
+  stoppable.set_capture_directory(dir.path);
+  ASSERT_NE(stoppable.register_resource(0x200, make_resource("rtv", "stop")),
+            0u);
+  ASSERT_TRUE(stoppable.begin_capture(1u));
+  stoppable.stop_capture();
+  EXPECT_EQ(stoppable.find_resource(0x200), 0u);
+  EXPECT_FALSE(stoppable.capture_active());
+}
+
+TEST(D3D11CaptureState, SecondTriggerAfterCaptureIsRejected) {
+  TempDir dir;
+  D3D11CaptureState state;
+  state.set_capture_directory(dir.path);
+  ASSERT_FALSE(state.capture_finished());
+
+  state.register_resource(0x1, make_resource("rtv", "rtv"));
   ASSERT_TRUE(state.begin_capture(1u));
+  EXPECT_FALSE(state.capture_finished());
+  state.record_present(0x10u, 0u, 0u);
+  EXPECT_TRUE(state.capture_complete());
+  EXPECT_TRUE(state.capture_finished());
+
+  // The recorder cleared its maps at capture end, so a second trigger would
+  // produce an empty capture; reject it explicitly instead.
+  EXPECT_FALSE(state.begin_capture(1u));
+  EXPECT_NE(state.last_error().find("only one capture"), std::string::npos)
+      << state.last_error();
+  EXPECT_TRUE(state.capture_complete());
+  EXPECT_FALSE(state.capture_active());
+}
+
+TEST(D3D11CaptureState, SecondTriggerAfterStopIsRejected) {
+  TempDir dir;
+  D3D11CaptureState state;
+  state.set_capture_directory(dir.path);
+
+  ASSERT_TRUE(state.begin_capture(3u));
   state.stop_capture();
-  EXPECT_EQ(state.find_resource(0x100), 0u);
+  EXPECT_TRUE(state.capture_finished());
+  EXPECT_FALSE(state.capture_complete());
+
+  EXPECT_FALSE(state.begin_capture(1u));
+  EXPECT_NE(state.last_error().find("only one capture"), std::string::npos)
+      << state.last_error();
+  EXPECT_FALSE(state.capture_active());
 }

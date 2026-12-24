@@ -14,12 +14,14 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
 #include <system_error>
 #include <vector>
+#include <chrono>
 
 namespace {
 
@@ -86,6 +88,33 @@ std::string read_text_file(const std::filesystem::path& path) {
 
 std::wstring quote_arg(const std::filesystem::path& path) {
   return L"\"" + path.wstring() + L"\"";
+}
+
+int64_t elapsed_ms(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now() - start)
+      .count();
+}
+
+uint32_t read_pid_file(const std::filesystem::path& path) {
+  const std::string text = read_text_file(path);
+  if (text.empty()) {
+    return 0;
+  }
+  return static_cast<uint32_t>(std::strtoul(text.c_str(), nullptr, 10));
+}
+
+bool process_terminated(uint32_t pid, DWORD timeout_ms) {
+  if (pid == 0) {
+    return true;
+  }
+  HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+  if (process == nullptr) {
+    return true;
+  }
+  const DWORD wait = WaitForSingleObject(process, timeout_ms);
+  CloseHandle(process);
+  return wait == WAIT_OBJECT_0;
 }
 
 struct ProcessResult {
@@ -365,6 +394,103 @@ TEST_F(D3D11E2ECapture, CapturesClearDrawPresentFromSyntheticTriangle) {
   EXPECT_EQ(backbuffer->width, 256u);
   EXPECT_EQ(backbuffer->height, 256u);
   EXPECT_EQ(rtv->details.at("texture_id").get<uint32_t>(), backbuffer->id);
+}
+
+TEST_F(D3D11E2ECapture, PersistentTargetCliSucceedsOnceCaptureCompletes) {
+  const std::filesystem::path dir = executable_dir();
+  const std::filesystem::path gpu_capture = dir / L"gpu_capture.exe";
+  const std::filesystem::path triangle = dir / L"d3d11_triangle.exe";
+  ASSERT_TRUE(std::filesystem::exists(gpu_capture)) << gpu_capture.string();
+  ASSERT_TRUE(std::filesystem::exists(triangle)) << triangle.string();
+
+  const std::filesystem::path pid_path =
+      unique_temp_path(L"perfcattle_d3d11_pid");
+  {
+    std::error_code ec;
+    std::filesystem::remove(pid_path, ec);
+  }
+  // Keep the target alive far longer than the capture takes (and longer than
+  // the CLI timeout). The old implementation waited for target exit and would
+  // fail; the fixed CLI must return successfully once capture.json is complete
+  // and then tear down/terminate the target.
+  ScopedEnvVar stay_alive(L"PERFCATTLE_TEST_STAY_ALIVE_MS", L"8000");
+  ScopedEnvVar pid_env(L"PERFCATTLE_TEST_PID_FILE", pid_path.wstring());
+
+  const std::wstring command =
+      quote_arg(gpu_capture) + L" --exe " + quote_arg(triangle) +
+      L" --output " + quote_arg(capture_dir) + L" --frames 1 --timeout-ms 6000";
+  const auto start = std::chrono::steady_clock::now();
+  const ProcessResult run =
+      run_and_wait(gpu_capture.wstring(), command, log_path, 30000);
+  const int64_t elapsed = elapsed_ms(start);
+  const uint32_t target_pid = read_pid_file(pid_path);
+  std::error_code remove_ec;
+  std::filesystem::remove(pid_path, remove_ec);
+
+  ASSERT_TRUE(run.launched) << run.output;
+  ASSERT_FALSE(run.timed_out) << "gpu_capture timed out; output:\n" << run.output;
+  ASSERT_EQ(run.exit_code, 0ul) << "gpu_capture output:\n" << run.output;
+  ASSERT_NE(target_pid, 0u) << "target did not record its PID";
+  // Returned promptly after capture completion (before the 8 s stay-alive
+  // timeout and before the 6 s CLI timeout), rather than waiting for exit.
+  EXPECT_LT(elapsed, 6000) << "gpu_capture took " << elapsed << " ms";
+
+  CaptureDocument doc;
+  ASSERT_NO_THROW(doc = CaptureReader::read(capture_dir));
+  EXPECT_TRUE(doc.complete) << "warnings: "
+                            << nlohmann::json(doc.warnings).dump();
+  EXPECT_GE(doc.events.size(), 3u);
+
+  // The CLI tore the session down; a persistent target is terminated.
+  EXPECT_TRUE(process_terminated(target_pid, 3000))
+      << "target process " << target_pid << " is still alive after CLI exit";
+}
+
+TEST_F(D3D11E2ECapture, SecondTriggerAfterCompletedCaptureIsRejected) {
+  const std::filesystem::path dir = executable_dir();
+  const std::filesystem::path hook_dll = dir / L"perfcattle_gpu_hook.dll";
+  const std::filesystem::path triangle = dir / L"d3d11_triangle.exe";
+  ASSERT_TRUE(std::filesystem::exists(hook_dll)) << hook_dll.string();
+  ASSERT_TRUE(std::filesystem::exists(triangle)) << triangle.string();
+
+  ScopedEnvVar stay_alive(L"PERFCATTLE_TEST_STAY_ALIVE_MS", L"5000");
+
+  perfcattle::TargetLaunchOptions options;
+  options.hook_dll = hook_dll;
+  options.handshake_timeout_ms = 5000u;
+  perfcattle::TargetSession session;
+  ASSERT_EQ(perfcattle::launch_d3d11_target(
+                triangle.wstring(), L"", capture_dir, &session, options),
+            PC_OK)
+      << perfcattle::last_error();
+  ASSERT_EQ(perfcattle::trigger_target(session, 1u, 5000u), PC_OK)
+      << perfcattle::last_error();
+
+  bool complete = false;
+  for (int i = 0; i < 500 && !complete; ++i) {
+    try {
+      const CaptureDocument doc = CaptureReader::read(capture_dir);
+      complete = doc.complete;
+    } catch (const std::exception&) {
+    }
+    if (!complete) {
+      Sleep(10);
+    }
+  }
+  ASSERT_TRUE(complete) << "capture did not complete before second trigger";
+
+  // Recorder state was cleared at capture end, so a second trigger must be
+  // rejected explicitly rather than producing another (empty) capture.
+  EXPECT_NE(perfcattle::trigger_target(session, 1u, 5000u), PC_OK);
+  EXPECT_NE(std::string(perfcattle::last_error()).find("code 1"),
+            std::string::npos)
+      << perfcattle::last_error();
+
+  EXPECT_EQ(perfcattle::stop_target(session), PC_OK);
+  CaptureDocument doc;
+  ASSERT_NO_THROW(doc = CaptureReader::read(capture_dir));
+  EXPECT_TRUE(doc.complete);
+  EXPECT_GE(doc.events.size(), 3u);
 }
 
 TEST_F(D3D11E2ECapture, StopTearsDownHooksAndTargetKeepsRendering) {

@@ -69,15 +69,30 @@ VtableSizeSelection probe_interface_vtable_size(
 
 /* Global hook enable flag and teardown support. Teardown sets the flag false
  * first so no new object is interposed, then restores all patched vptrs.
- * Both operations are idempotent and safe while the target is rendering. */
+ * Restoring validates target memory with VirtualQuery and skips stale objects
+ * (released COM objects) with a recorded teardown warning instead of
+ * dereferencing freed memory. Both operations are idempotent and safe while
+ * the target is rendering. */
 void set_d3d11_hooks_enabled(bool enabled);
 bool d3d11_hooks_enabled();
 void restore_d3d11_object_hooks();
-/* Returns the number of recorded objects whose vptr does not match the
- * original table. Must only be called while all recorded objects are still
- * alive (used by the hook DLL's teardown verification export). */
+/* Returns the number of accessible recorded objects whose vptr does not match
+ * the original table. Unreadable (freed) object addresses are skipped with a
+ * warning rather than dereferenced. */
 size_t d3d11_verify_object_vtables_restored();
 size_t d3d11_patched_object_count();
+
+/* Teardown diagnostics: when a recorded object or patch target is no longer
+ * backed by accessible memory (released COM object, unloaded module), teardown
+ * skips it and records a warning here instead of crashing the target. */
+void record_d3d11_teardown_warning(const std::string& warning);
+size_t d3d11_teardown_warning_count();
+std::vector<std::string> d3d11_teardown_warnings();
+
+/* Test-only helper: drops tracked object records without touching memory.
+ * Unit tests use it to isolate themselves from objects that were stack
+ * allocated in other tests and have since gone out of scope. */
+void d3d11_reset_object_hook_registry_for_testing();
 
 /* Maps a COM object pointer to its registered resource ID (0 if unknown). */
 uint32_t resource_id_for_pointer(const void* pointer);

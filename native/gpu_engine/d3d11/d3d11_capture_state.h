@@ -62,23 +62,29 @@ class D3D11CaptureState {
   uint32_t find_resource(uint64_t key) const;
 
   /* Arms a capture for the next `frames` frames and opens the writer.
-   * Rejects frames == 0, an already active capture, and an unset/invalid
-   * directory. */
+   * Rejects frames == 0, an already active capture, a second capture after a
+   * previous capture in this process has completed or been stopped, and an
+   * unset/invalid directory. */
   bool begin_capture(uint32_t frames);
   /* If a capture is active, finalizes it with complete=false (with a
-   * warning) and disarms. No-op otherwise. A capture with no completed
-   * Present gets a specific "no Present" warning. */
+   * warning) and disarms. A capture with no completed Present gets a specific
+   * "no Present" warning. Always clears tracked resources/bind state, even
+   * when no capture was active (teardown relies on this). */
   void stop_capture();
 
-  /* Clears resource IDs, metadata and tracked bound state. Called when a
-   * capture finishes/stops and on hook teardown so stale pointer keys do not
-   * survive into a later session. During a long capture pointer reuse is
-   * still a limitation because keys are raw object addresses. */
-  void clear_capture_state();
-
+  /* Clears resource IDs, metadata and tracked bound state. Internal to
+   * capture end/stop: stop_capture() clears state even when no capture was
+   * active, so teardown needs only a single call. During a long capture
+   * pointer reuse is still a limitation because keys are raw object
+   * addresses. */
   bool capture_active() const;
   /* True when the most recent capture finished all requested frames. */
   bool capture_complete() const;
+  /* True once any capture has completed (complete or incomplete) or been
+   * stopped. The recorder clears its resource/bind maps at capture end, so
+   * only one capture is supported per target process in this slice;
+   * begin_capture() rejects subsequent attempts once this is true. */
+  bool capture_finished() const;
   uint32_t remaining_frames() const;
   uint32_t current_frame_index() const;
   /* Returns the last error message (copy, safe across threads). */
@@ -141,6 +147,7 @@ class D3D11CaptureState {
   std::unique_ptr<CaptureWriter> writer_;
   bool active_ = false;
   bool finished_complete_ = false;
+  bool capture_finished_ = false;
   uint32_t remaining_frames_ = 0;
   uint32_t frame_index_ = 0;
   bool frame_started_ = false;

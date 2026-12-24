@@ -4,6 +4,7 @@
 #include "d3d11_patch.h"
 #include "d3d11_proxy_context.h"
 #include "d3d11_proxy_device.h"
+#include "d3d11_safe_mem.h"
 #include "pipe_protocol.h"
 #include "result.h"
 
@@ -13,6 +14,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
@@ -53,8 +55,22 @@ struct EatPatch {
   DWORD patched_rva = 0;
 };
 
+struct EatTrampolinePage {
+  uint8_t* address = nullptr;
+  size_t size = 0;
+};
+
 std::vector<IatPatch> g_iat_patches;
 std::vector<EatPatch> g_eat_patches;
+std::vector<EatTrampolinePage> g_eat_trampoline_pages;
+
+std::string pointer_text(const void* pointer) {
+  char buffer[32];
+  std::snprintf(buffer, sizeof(buffer), "0x%llx",
+                static_cast<unsigned long long>(
+                    reinterpret_cast<uintptr_t>(pointer)));
+  return std::string(buffer);
+}
 
 std::wstring get_env_wide(const wchar_t* name) {
   const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
@@ -325,10 +341,15 @@ void patch_d3d11_exports(HMODULE d3d11) {
   if (patched_count == 0) {
     // Nothing could be redirected; release the unused trampoline page.
     VirtualFree(trampoline_page, 0, MEM_RELEASE);
+  } else {
+    // The trampoline page is kept for the process lifetime (an in-flight
+    // caller may still be executing the jump stub after teardown restores the
+    // export entry). It starts RWX only so write_trampoline() can populate it;
+    // teardown drops it to PAGE_EXECUTE_READ once EAT restoration completes.
+    std::lock_guard<std::mutex> lock(g_patch_mutex);
+    g_eat_trampoline_pages.push_back(
+        EatTrampolinePage{trampoline_page, kTrampolineSize * 2});
   }
-  // Successfully used trampoline pages are intentionally kept for the process
-  // lifetime: an in-flight caller may still be executing the jump stub while
-  // teardown restores the export entry.
 }
 
 struct ImportHook {
@@ -478,30 +499,65 @@ bool install_function_hooks(std::string* error) {
 void restore_function_hooks() {
   std::lock_guard<std::mutex> lock(g_patch_mutex);
   for (const EatPatch& patch : g_eat_patches) {
-    if (patch.entry == nullptr || *patch.entry != patch.patched_rva) {
+    if (patch.entry == nullptr) {
       continue;
     }
-    DWORD old_protect = 0;
-    if (VirtualProtect(patch.entry, sizeof(DWORD), PAGE_READWRITE,
-                       &old_protect)) {
-      *patch.entry = patch.original_rva;
-      DWORD ignored = 0;
-      VirtualProtect(patch.entry, sizeof(DWORD), old_protect, &ignored);
+    uint32_t current_rva = 0;
+    if (!safe_read_u32(patch.entry, current_rva)) {
+      record_d3d11_teardown_warning(
+          "skipped restoring EAT entry at " + pointer_text(patch.entry) +
+          ": memory is no longer accessible");
+      continue;
+    }
+    if (current_rva != patch.patched_rva) {
+      continue;
+    }
+    if (!safe_write_u32(patch.entry, patch.original_rva)) {
+      record_d3d11_teardown_warning(
+          "failed to restore EAT entry at " + pointer_text(patch.entry));
     }
   }
+  const std::vector<LoadedModuleRange> module_ranges = loaded_module_ranges();
   for (const IatPatch& patch : g_iat_patches) {
-    if (patch.slot == nullptr ||
-        reinterpret_cast<void*>(*patch.slot) != patch.replacement) {
+    if (patch.slot == nullptr) {
+      continue;
+    }
+    // The importing module may have been unloaded before Stop/pipe loss. Its
+    // IAT page can be unmapped or reused for unrelated memory; only restore
+    // slots that still belong to a loaded module and remain accessible.
+    if (!is_address_in_module_ranges(patch.slot, module_ranges)) {
+      record_d3d11_teardown_warning(
+          "skipped restoring IAT slot at " + pointer_text(patch.slot) +
+          ": containing module is no longer loaded");
+      continue;
+    }
+    void* current = nullptr;
+    if (!safe_read_pointer(patch.slot, current)) {
+      record_d3d11_teardown_warning(
+          "skipped restoring IAT slot at " + pointer_text(patch.slot) +
+          ": memory is no longer accessible");
+      continue;
+    }
+    if (current != patch.replacement) {
+      continue;
+    }
+    if (!safe_write_pointer(patch.slot, patch.original)) {
+      record_d3d11_teardown_warning(
+          "failed to restore IAT slot at " + pointer_text(patch.slot));
+    }
+  }
+  // All EAT entries pointing at the trampoline are restored; no further writes
+  // are needed. Keep the pages executable for any in-flight caller but drop
+  // write permission.
+  for (const EatTrampolinePage& page : g_eat_trampoline_pages) {
+    if (page.address == nullptr || page.size == 0) {
+      continue;
+    }
+    if (!is_memory_accessible(page.address, page.size, false)) {
       continue;
     }
     DWORD old_protect = 0;
-    if (VirtualProtect(patch.slot, sizeof(void*), PAGE_READWRITE,
-                       &old_protect)) {
-      InterlockedExchangePointer(
-          reinterpret_cast<PVOID volatile*>(patch.slot), patch.original);
-      DWORD ignored = 0;
-      VirtualProtect(patch.slot, sizeof(void*), old_protect, &ignored);
-    }
+    VirtualProtect(page.address, page.size, PAGE_EXECUTE_READ, &old_protect);
   }
 }
 
@@ -509,13 +565,41 @@ size_t verify_function_hooks_restored() {
   std::lock_guard<std::mutex> lock(g_patch_mutex);
   size_t mismatches = 0;
   for (const EatPatch& patch : g_eat_patches) {
-    if (patch.entry == nullptr || *patch.entry != patch.original_rva) {
+    if (patch.entry == nullptr) {
+      ++mismatches;
+      continue;
+    }
+    uint32_t value = 0;
+    if (!safe_read_u32(patch.entry, value)) {
+      record_d3d11_teardown_warning(
+          "skipped verifying EAT entry at " + pointer_text(patch.entry) +
+          ": memory is no longer accessible");
+      continue;
+    }
+    if (value != patch.original_rva) {
       ++mismatches;
     }
   }
+  const std::vector<LoadedModuleRange> module_ranges = loaded_module_ranges();
   for (const IatPatch& patch : g_iat_patches) {
-    if (patch.slot == nullptr ||
-        reinterpret_cast<void*>(*patch.slot) != patch.original) {
+    if (patch.slot == nullptr) {
+      ++mismatches;
+      continue;
+    }
+    if (!is_address_in_module_ranges(patch.slot, module_ranges)) {
+      record_d3d11_teardown_warning(
+          "skipped verifying IAT slot at " + pointer_text(patch.slot) +
+          ": containing module is no longer loaded");
+      continue;
+    }
+    void* value = nullptr;
+    if (!safe_read_pointer(patch.slot, value)) {
+      record_d3d11_teardown_warning(
+          "skipped verifying IAT slot at " + pointer_text(patch.slot) +
+          ": memory is no longer accessible");
+      continue;
+    }
+    if (value != patch.original) {
       ++mismatches;
     }
   }
@@ -537,8 +621,9 @@ void teardown_hooks() {
   set_d3d11_hooks_enabled(false);
   restore_d3d11_object_hooks();
   restore_function_hooks();
+  // stop_capture() finalizes an active capture incomplete and always clears
+  // tracked resources/bind state (active or not), so teardown needs only this.
   global_d3d11_capture_state().stop_capture();
-  global_d3d11_capture_state().clear_capture_state();
   g_teardown_complete.store(true, std::memory_order_release);
 }
 
@@ -626,7 +711,13 @@ DWORD WINAPI d3d11_hook_worker(LPVOID /*param*/) {
         } else if (frames == 0u) {
           result_code = PC_ERR_INVALID_ARGUMENT;
         } else if (!global_d3d11_capture_state().begin_capture(frames)) {
-          result_code = PC_ERR_IO;
+          // A second trigger after a capture has already completed or been
+          // stopped is rejected explicitly; the target's hooks stay attached
+          // but the recorder maps were cleared at capture end, so a second
+          // capture cannot reconstruct pre-existing resource/bind state.
+          result_code = global_d3d11_capture_state().capture_finished()
+                            ? PC_ERR_INVALID_ARGUMENT
+                            : PC_ERR_IO;
         }
         if (!send_ack(pipe, result_code)) {
           break;
@@ -654,6 +745,10 @@ perfcattle_hook_is_teardown_complete() {
 
 extern "C" __declspec(dllexport) int perfcattle_hook_verify_teardown() {
   return verify_hook_teardown();
+}
+
+extern "C" __declspec(dllexport) int perfcattle_hook_teardown_warning_count() {
+  return static_cast<int>(d3d11_teardown_warning_count());
 }
 
 }  // namespace perfcattle

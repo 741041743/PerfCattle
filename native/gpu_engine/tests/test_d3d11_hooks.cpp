@@ -10,9 +10,11 @@
 
 #include "d3d11_patch.h"
 #include "d3d11_proxy_device.h"
+#include "d3d11_safe_mem.h"
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 namespace {
 
@@ -198,4 +200,100 @@ TEST(D3D11VtableInterpose, ReinterposesAfterPointerReuseAndRestores) {
   object_storage[0] = vtable_c;
   EXPECT_FALSE(perfcattle::interpose_vtable(object, 5u, {{2u, hook}}));
   EXPECT_EQ(object_storage[0], static_cast<void*>(vtable_c));
+}
+
+TEST(D3D11SafeMemory, RejectsInaccessiblePagesAndHandlesReadOnlyWrites) {
+  using perfcattle::is_memory_accessible;
+  using perfcattle::safe_read_pointer;
+  using perfcattle::safe_write_pointer;
+
+  // Unmapped address and nullptr are never accessible.
+  EXPECT_FALSE(is_memory_accessible(nullptr, sizeof(void*), false));
+  EXPECT_FALSE(is_memory_accessible(
+      reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000)),
+      sizeof(void*), false));
+
+  void* inaccessible =
+      VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+  ASSERT_NE(inaccessible, nullptr);
+  EXPECT_FALSE(is_memory_accessible(inaccessible, sizeof(void*), false));
+  EXPECT_FALSE(is_memory_accessible(inaccessible, sizeof(void*), true));
+  void* out = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1234));
+  EXPECT_FALSE(safe_read_pointer(inaccessible, out));
+  EXPECT_EQ(out, reinterpret_cast<void*>(static_cast<uintptr_t>(0x1234)));
+  EXPECT_FALSE(safe_write_pointer(inaccessible,
+                                  reinterpret_cast<void*>(
+                                      static_cast<uintptr_t>(0x5678))));
+  ASSERT_TRUE(VirtualFree(inaccessible, 0, MEM_RELEASE) != FALSE);
+
+  // Freed memory is rejected without touching it.
+  void* freed = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE,
+                             PAGE_READWRITE);
+  ASSERT_NE(freed, nullptr);
+  ASSERT_TRUE(VirtualFree(freed, 0, MEM_RELEASE) != FALSE);
+  EXPECT_FALSE(is_memory_accessible(freed, sizeof(void*), false));
+  EXPECT_FALSE(safe_read_pointer(freed, out));
+
+  // Read-only pages are readable but not directly writable; the safe write
+  // helper temporarily relaxes protection and restores it afterwards.
+  void* page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE,
+                            PAGE_READWRITE);
+  ASSERT_NE(page, nullptr);
+  *static_cast<void**>(page) = reinterpret_cast<void*>(static_cast<uintptr_t>(0xAAAA));
+  DWORD old_protect = 0;
+  ASSERT_TRUE(VirtualProtect(page, 4096, PAGE_READONLY, &old_protect) != FALSE);
+  EXPECT_TRUE(is_memory_accessible(page, sizeof(void*), false));
+  EXPECT_FALSE(is_memory_accessible(page, sizeof(void*), true));
+  EXPECT_TRUE(safe_read_pointer(page, out));
+  EXPECT_EQ(out, reinterpret_cast<void*>(static_cast<uintptr_t>(0xAAAA)));
+  EXPECT_TRUE(safe_write_pointer(
+      page, reinterpret_cast<void*>(static_cast<uintptr_t>(0xBBBB))));
+  EXPECT_EQ(*static_cast<void**>(page),
+            reinterpret_cast<void*>(static_cast<uintptr_t>(0xBBBB)));
+  MEMORY_BASIC_INFORMATION info{};
+  ASSERT_EQ(VirtualQuery(page, &info, sizeof(info)), sizeof(info));
+  EXPECT_EQ(info.Protect, PAGE_READONLY);
+  ASSERT_TRUE(VirtualFree(page, 0, MEM_RELEASE) != FALSE);
+
+  // Module range lookup: stacks are not modules; code addresses are.
+  int local = 0;
+  EXPECT_FALSE(perfcattle::is_address_in_loaded_module(&local));
+  EXPECT_TRUE(perfcattle::is_address_in_loaded_module(
+      reinterpret_cast<void*>(&fake_hook_slot)));
+}
+
+TEST(D3D11VtableInterpose, RestoreSkipsFreedObjectWithRecordedWarning) {
+  EnableGuard enable_guard;
+  perfcattle::d3d11_reset_object_hook_registry_for_testing();
+  perfcattle::set_d3d11_hooks_enabled(true);
+
+  const size_t warnings_before = perfcattle::d3d11_teardown_warning_count();
+  const size_t objects_before = perfcattle::d3d11_patched_object_count();
+
+  void* vtable[3] = {
+      reinterpret_cast<void*>(&fake_query_interface),
+      reinterpret_cast<void*>(&fake_add_ref),
+      reinterpret_cast<void*>(&fake_release),
+  };
+  void* hook = reinterpret_cast<void*>(&fake_hook_slot);
+
+  // Put the fake COM object on a dedicated page, interpose its vtable, then
+  // release the page to simulate a target that freed its device/context before
+  // Stop or pipe loss. Restoring must not dereference the stale pointer.
+  void* page =
+      VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+  ASSERT_NE(page, nullptr);
+  void** object = static_cast<void**>(page);
+  object[0] = vtable;
+  ASSERT_TRUE(perfcattle::interpose_vtable(object, 3u, {{1u, hook}}));
+  EXPECT_EQ(perfcattle::d3d11_patched_object_count(), objects_before + 1u);
+
+  ASSERT_TRUE(VirtualFree(page, 0, MEM_RELEASE) != FALSE);
+
+  perfcattle::set_d3d11_hooks_enabled(false);
+  perfcattle::restore_d3d11_object_hooks();
+  EXPECT_EQ(perfcattle::d3d11_patched_object_count(), objects_before);
+  EXPECT_GT(perfcattle::d3d11_teardown_warning_count(), warnings_before);
+  EXPECT_EQ(perfcattle::d3d11_verify_object_vtables_restored(), 0u);
+  perfcattle::d3d11_reset_object_hook_registry_for_testing();
 }

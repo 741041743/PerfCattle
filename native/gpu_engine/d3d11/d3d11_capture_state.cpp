@@ -115,11 +115,6 @@ void D3D11CaptureState::clear_capture_state_locked() {
   injected_write_failure_.clear();
 }
 
-void D3D11CaptureState::clear_capture_state() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  clear_capture_state_locked();
-}
-
 void D3D11CaptureState::inject_writer_failure_for_testing(
     const std::string& message) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -197,6 +192,11 @@ bool D3D11CaptureState::begin_capture(uint32_t frames) {
     set_error_locked("capture is already active");
     return false;
   }
+  if (capture_finished_) {
+    set_error_locked(
+        "only one capture can be triggered per target process");
+    return false;
+  }
   if (directory_.empty()) {
     set_error_locked("capture directory is not configured");
     return false;
@@ -237,6 +237,8 @@ bool D3D11CaptureState::begin_capture(uint32_t frames) {
 void D3D11CaptureState::stop_capture() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!active_ || !writer_) {
+    // Still clear tracked state so teardown leaves no stale pointer keys.
+    clear_capture_state_locked();
     return;
   }
   const std::string warning =
@@ -265,6 +267,7 @@ void D3D11CaptureState::stop_capture() {
   writer_.reset();
   active_ = false;
   finished_complete_ = false;
+  capture_finished_ = true;
   any_present_ = false;
   clear_capture_state_locked();
 }
@@ -277,6 +280,11 @@ bool D3D11CaptureState::capture_active() const {
 bool D3D11CaptureState::capture_complete() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return finished_complete_;
+}
+
+bool D3D11CaptureState::capture_finished() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return capture_finished_;
 }
 
 uint32_t D3D11CaptureState::remaining_frames() const {
@@ -556,6 +564,7 @@ void D3D11CaptureState::record_present(uint32_t swapchain_id,
     }
     writer_.reset();
     active_ = false;
+    capture_finished_ = true;
     any_present_ = false;
     clear_capture_state_locked();
   } else {

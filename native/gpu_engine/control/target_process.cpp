@@ -15,7 +15,10 @@
 namespace perfcattle {
 namespace {
 
-constexpr uint32_t kStopAckTimeoutMs = 500;
+// Stop now runs full hook teardown plus capture finalization/flush inside the
+// target before Ack, so allow a generous ack window. Healthy targets ack in
+// milliseconds; this only bounds a wedged target before termination.
+constexpr uint32_t kStopAckTimeoutMs = 5000;
 constexpr uint32_t kTerminateReapTimeoutMs = 2000;
 constexpr DWORD kPipeBufferSize = 65536;
 
