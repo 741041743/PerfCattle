@@ -54,4 +54,6 @@ class LogPanel(QWidget):
         return self.text_edit.toPlainText()
 
     def line_count(self):
+        if not self.text_edit.toPlainText():
+            return 0
         return self.text_edit.document().blockCount()

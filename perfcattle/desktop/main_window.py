@@ -65,6 +65,15 @@ class MainWindow(QMainWindow):
         self.nav_list.currentRowChanged.connect(self.stack.setCurrentIndex)
         self.nav_list.setCurrentRow(0)
         self.statusBar().showMessage("就绪")
+        error_signal = getattr(self.service, "errorOccurred", None)
+        if error_signal is not None:
+            try:
+                error_signal.connect(self._on_service_error)
+            except Exception:
+                logger.exception("failed to connect service error signal")
+
+    def _on_service_error(self, message):
+        self.statusBar().showMessage("错误: {}".format(message), 5000)
 
     def closeEvent(self, event):
         if not self._closed:
@@ -73,6 +82,12 @@ class MainWindow(QMainWindow):
                 self.live_page.disconnect_events()
             except Exception:
                 logger.exception("failed to disconnect live page events")
+            error_signal = getattr(self.service, "errorOccurred", None)
+            if error_signal is not None:
+                try:
+                    error_signal.disconnect(self._on_service_error)
+                except (RuntimeError, TypeError, AttributeError):
+                    pass
             close = getattr(self.service, "close", None)
             if not callable(close):
                 close = getattr(self.service, "shutdown", None)

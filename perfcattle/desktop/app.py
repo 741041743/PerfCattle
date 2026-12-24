@@ -18,9 +18,8 @@ def main(argv=None):
         print(PYSIDE_MISSING_MESSAGE, file=sys.stderr)
         return 2
 
+    service = None
     try:
-        from logzero import logger
-
         from perfcattle.application.service import PerfCattleService
         from perfcattle.desktop.main_window import MainWindow
         from perfcattle.desktop.service import DesktopService
@@ -33,16 +32,21 @@ def main(argv=None):
         service = DesktopService(core)
         window = MainWindow(service)
         window.show()
-        try:
-            return int(app.exec())
-        finally:
-            try:
-                service.close()
-            except Exception:
-                logger.exception("failed to close desktop service")
+        return int(app.exec())
     except Exception:
         traceback.print_exc()
         return 1
+    finally:
+        if service is not None:
+            try:
+                service.close()
+            except Exception:
+                try:
+                    from logzero import logger
+
+                    logger.exception("failed to close desktop service")
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":

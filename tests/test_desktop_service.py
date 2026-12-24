@@ -161,10 +161,17 @@ class FakeDesktopService(QObject):
         self.list_devices_threads = []
         self.select_target_calls = []
         self.closed = 0
+        self.is_closed = False
         self.worker_pool = QThreadPool()
         self.worker_pool.setMaxThreadCount(2)
 
+    @property
+    def is_active(self):
+        return bool(self.core.is_running) or bool(self.core.is_stopping)
+
     def list_devices(self, platform):
+        if self.is_closed:
+            raise RuntimeError("DesktopService is closed")
         self.list_devices_threads.append(threading.get_ident())
         self.list_devices_calls.append(platform)
         if self.devices_error is not None:
@@ -172,12 +179,16 @@ class FakeDesktopService(QObject):
         return list(self.devices)
 
     def list_packages(self, platform, device):
+        if self.is_closed:
+            raise RuntimeError("DesktopService is closed")
         self.list_packages_calls.append((platform, device))
         if self.packages_error is not None:
             raise self.packages_error
         return list(self.packages)
 
     def select_target(self, platform, device, package, process=None, **kwargs):
+        if self.is_closed:
+            raise RuntimeError("DesktopService is closed")
         self.select_target_calls.append(
             {
                 "platform": platform,
@@ -196,11 +207,27 @@ class FakeDesktopService(QObject):
             process=process,
         )
 
+    def start_apm(self, options):
+        if self.is_closed:
+            raise RuntimeError("DesktopService is closed")
+        return self.core.start_apm(options)
+
+    def stop_apm(self):
+        if self.is_closed:
+            raise RuntimeError("DesktopService is closed")
+        return self.core.stop_apm()
+
+    def capture_unity_frame(self, frames=1, timeout=10):
+        if self.is_closed:
+            raise RuntimeError("DesktopService is closed")
+        return self.core.capture_unity_frame(frames=frames, timeout=timeout)
+
     def publish(self, kind, payload=None):
         self.eventReceived.emit(AppEvent(kind=str(kind), payload=dict(payload or {})))
 
     def close(self):
         self.closed += 1
+        self.is_closed = True
 
     def shutdown(self):
         self.close()
@@ -293,8 +320,7 @@ def test_desktop_service_close_unsubscribes_and_stops_capture():
     spy = QSignalSpy(bridge.eventReceived)
     bridge.close()
     assert core.unsubscribed == 1
-    assert core.stop_calls == 1
-    assert core.is_running is False
+    assert _wait_until(lambda: core.stop_calls == 1 and core.is_running is False)
 
     core.publish("metric", {"metric": "cpu"})
     QApplication.processEvents()
@@ -303,6 +329,136 @@ def test_desktop_service_close_unsubscribes_and_stops_capture():
     # close/shutdown are idempotent.
     bridge.close()
     bridge.shutdown()
+    assert core.stop_calls == 1
+
+
+def test_desktop_service_active_state_reflects_running_and_stopping():
+    from perfcattle.desktop.service import DesktopService
+
+    core = _FakeCore()
+    bridge = DesktopService(core)
+    try:
+        assert not bridge.is_running
+        assert not bridge.is_stopping
+        assert not bridge.is_active
+        core.is_running = True
+        assert bridge.is_running and bridge.is_active
+        core.is_running = False
+        core.is_stopping = True
+        assert bridge.is_stopping and bridge.is_active
+        assert not bridge.is_running
+    finally:
+        core.is_running = False
+        core.is_stopping = False
+        bridge.close()
+
+
+def test_desktop_service_close_is_inert_and_rejects_later_calls():
+    from perfcattle.desktop.service import DesktopService
+
+    class GuardCore(_FakeCore):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        def list_devices(self, platform):
+            self.calls.append(("list_devices", platform))
+            return []
+
+        def list_packages(self, platform, device):
+            self.calls.append(("list_packages", platform, device))
+            return []
+
+        def describe_device(self, platform, device):
+            self.calls.append(("describe_device", platform, device))
+            return None
+
+        def select_target(self, platform, device, package, process=None, **kwargs):
+            self.calls.append(("select_target", platform, device, package, process))
+            return None
+
+        def start_apm(self, options):
+            self.calls.append(("start_apm", options))
+            return None
+
+        def stop_apm(self):
+            self.calls.append(("stop_apm",))
+            return ReportInfo()
+
+        def unity_status(self):
+            self.calls.append(("unity_status",))
+            return {}
+
+        def capture_unity_frame(self, frames=1, timeout=10):
+            self.calls.append(("capture_unity_frame", frames, timeout))
+            return {}
+
+        def list_reports(self):
+            self.calls.append(("list_reports",))
+            return []
+
+        def load_report(self, scene):
+            self.calls.append(("load_report", scene))
+            return None
+
+        def export_report(self, scene, destination):
+            self.calls.append(("export_report", scene, destination))
+            return destination
+
+    core = GuardCore()
+    bridge = DesktopService(core)
+    bridge.close()
+    assert bridge.is_closed
+    assert core.calls == []
+
+    calls = [
+        lambda: bridge.list_devices("Android"),
+        lambda: bridge.list_packages("Android", "serial-1"),
+        lambda: bridge.describe_device("Android", "serial-1"),
+        lambda: bridge.select_target("Android", "serial-1", "pkg"),
+        lambda: bridge.start_apm(object()),
+        lambda: bridge.stop_apm(),
+        lambda: bridge.unity_status(),
+        lambda: bridge.capture_unity_frame(),
+        lambda: bridge.list_reports(),
+        lambda: bridge.load_report("scene"),
+        lambda: bridge.export_report("scene", "dest"),
+    ]
+    for call in calls:
+        with pytest.raises(RuntimeError, match="closed"):
+            call()
+    assert core.calls == []
+
+
+def test_desktop_service_close_does_not_block_gui_on_slow_stop():
+    from perfcattle.desktop.service import DesktopService
+
+    class SlowStopCore(_FakeCore):
+        def __init__(self):
+            super().__init__()
+            self.stop_started = threading.Event()
+            self.stop_release = threading.Event()
+            self.stop_finished = threading.Event()
+
+        def stop_apm(self):
+            self.stop_started.set()
+            self.stop_release.wait(2.0)
+            self.stop_calls += 1
+            self.is_running = False
+            self.stop_finished.set()
+            return ReportInfo(scene="stopped-scene")
+
+    core = SlowStopCore()
+    core.is_running = True
+    bridge = DesktopService(core)
+    try:
+        bridge.close()
+        # close() returned while the stop worker is still waiting on the core.
+        assert _wait_until(lambda: core.stop_started.is_set())
+        assert not core.stop_finished.is_set()
+    finally:
+        core.stop_release.set()
+    assert _wait_until(lambda: core.stop_finished.is_set())
     assert core.stop_calls == 1
 
 
@@ -425,7 +581,18 @@ def test_metric_grid_formats_all_known_metrics():
         },
         "fps": {"fps": 60, "jank": 2},
         "gpu": {"gpu": 45.5},
-        "gpu_stats": {"data": {"gpu_clock": 500, "gpu_mem_app": 128}},
+        "gpu_stats": {
+            "data": {
+                "gpu_util": 42.5,
+                "gpu_clock": 585,
+                "gpu_bus": 0,
+                "gpu_temp": 48.0,
+                "gpu_mem_total": 512.0,
+                "gpu_mem_app": 128.0,
+                "gpu_bw_read": 12.5,
+                "gpu_bw_write": 3.2,
+            }
+        },
         "network": {"upflow": 5, "downflow": 8},
         "battery": {"level": 80, "temperature": 32.5},
         "disk": {"used": 2048, "free": 4096},
@@ -446,7 +613,9 @@ def test_metric_grid_formats_all_known_metrics():
     assert "MB" in grid.metric_value("memory_detail")
     assert "60" in grid.metric_value("fps")
     assert "%" in grid.metric_value("gpu")
-    assert "500" in grid.metric_value("gpu_stats")
+    assert "500" not in grid.metric_value("gpu_stats")
+    assert "42.5" in grid.metric_value("gpu_stats")
+    assert "%" in grid.metric_value("gpu_stats")
     assert "5" in grid.metric_value("network") and "8" in grid.metric_value("network")
     assert "80" in grid.metric_value("battery")
     assert "2" in grid.metric_value("disk") and "MB" in grid.metric_value("disk")
@@ -459,6 +628,63 @@ def test_metric_grid_formats_all_known_metrics():
     grid.update_metric("unknown_metric", {"values": {"value": "x"}})
     assert grid.metric_card("unknown_metric") is not None
     assert "unknown_metric" in grid.metric_card("unknown_metric").title
+
+
+def test_metric_grid_gpu_stats_uses_real_flattened_keys_and_units():
+    grid = MetricGrid()
+    grid.update_metric(
+        "gpu_stats",
+        {
+            "metric": "gpu_stats",
+            "values": {
+                "data": {
+                    "gpu_util": 42.5,
+                    "gpu_clock": 585,
+                    "gpu_bus": 256,
+                    "gpu_temp": 48.0,
+                    "gpu_mem_total": 512.0,
+                    "gpu_mem_app": 128.0,
+                    "gpu_bw_read": 12.5,
+                    "gpu_bw_write": 3.2,
+                }
+            },
+        },
+    )
+    card = grid.metric_card("gpu_stats")
+    assert "42.5" in card.value
+    assert "负载" in card.value
+    assert "%" in card.value
+    subtitle = card.subtitle_label.text()
+    assert "585 MHz" in subtitle
+    assert "48 °C" in subtitle
+    assert "128 MB" in subtitle
+    assert "512 MB" in subtitle
+    assert "12.5 MB/s" in subtitle
+    assert "3.2 MB/s" in subtitle
+    assert "256 MHz" in subtitle
+    assert "KB" not in subtitle
+    assert "gpu_load" not in subtitle
+
+    # Unknown/legacy gpu keys do not silently fall back to an unlabelled scalar.
+    grid.update_metric("gpu_stats", {"values": {"data": {"gpu_load": 50}}})
+    assert grid.metric_value("gpu_stats") == "--"
+    assert grid.metric_card("gpu_stats").subtitle_label.text() == ""
+
+    # A bandwidth-only payload keeps its real unit.
+    grid.update_metric("gpu_stats", {"values": {"data": {"gpu_bw_read": 7.5}}})
+    assert "7.5" in grid.metric_value("gpu_stats")
+    assert "MB/s" in grid.metric_value("gpu_stats")
+
+
+def test_log_panel_line_count_zero_when_empty():
+    panel = LogPanel()
+    assert panel.line_count() == 0
+    panel.append("one")
+    assert panel.line_count() == 1
+    panel.append("two")
+    assert panel.line_count() == 2
+    panel.clear()
+    assert panel.line_count() == 0
 
 
 def test_log_panel_append_timestamp_cap_and_clear():
@@ -646,6 +872,236 @@ def test_stop_capture_failure_is_logged():
         page.close()
 
 
+def test_stop_capture_retries_when_core_is_stopping_after_timeout():
+    page, fake = _make_ready_page()
+    try:
+        page.start_capture()
+        assert _wait_until(lambda: page.stop_button.isEnabled())
+        attempts = {"count": 0}
+
+        def flaky_stop():
+            attempts["count"] += 1
+            fake.core.stop_calls += 1
+            if attempts["count"] == 1:
+                fake.core.is_running = False
+                fake.core.is_stopping = True
+                raise RuntimeError("join timed out")
+            fake.core.is_stopping = False
+            fake.core.is_running = False
+            return fake.core.stop_result
+
+        fake.core.stop_apm = flaky_stop
+        page.stop_capture()
+        assert _wait_until(lambda: "join timed out" in page.log_panel.text())
+        # STOPPING is active: Start stays disabled and Stop can retry.
+        assert page.stop_button.isEnabled()
+        assert not page.start_button.isEnabled()
+
+        page.stop_capture()
+        assert _wait_until(lambda: attempts["count"] == 2)
+        assert _wait_until(lambda: page.start_button.isEnabled())
+        assert not page.stop_button.isEnabled()
+        assert "已停止" in page.status_label.text()
+    finally:
+        page.close()
+
+
+def test_live_page_skips_actions_when_service_is_closed():
+    from perfcattle.desktop.service import DesktopService
+
+    class RecordingCore(_FakeCore):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        def list_devices(self, platform):
+            self.calls.append(("list_devices", platform))
+            return []
+
+        def list_packages(self, platform, device):
+            self.calls.append(("list_packages", platform, device))
+            return []
+
+        def select_target(self, platform, device, package, process=None, **kwargs):
+            self.calls.append(("select_target", platform, device, package, process))
+            return None
+
+        def start_apm(self, options):
+            self.calls.append(("start_apm",))
+            return None
+
+        def stop_apm(self):
+            self.calls.append(("stop_apm",))
+            return ReportInfo()
+
+        def capture_unity_frame(self, frames=1, timeout=10):
+            self.calls.append(("capture_unity_frame", frames, timeout))
+            return {}
+
+        def list_reports(self):
+            self.calls.append(("list_reports",))
+            return []
+
+        def unity_status(self):
+            self.calls.append(("unity_status",))
+            return {}
+
+    core = RecordingCore()
+    bridge = DesktopService(core)
+    page = LivePage(bridge)
+    try:
+        page.device_combo.addItem("serial-1", "serial-1")
+        page.package_combo.addItem("com.demo.game")
+        bridge.close()
+        page.refresh_devices()
+        page.start_capture()
+        page.stop_capture()
+        page.capture_unity_frame()
+        QApplication.processEvents()
+        assert core.calls == []
+    finally:
+        page.close()
+
+
+def test_pending_start_worker_does_not_call_core_after_close():
+    from perfcattle.desktop.service import DesktopService
+
+    class BlockingCore(_FakeCore):
+        def __init__(self):
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.select_calls = 0
+            self.start_calls = 0
+
+        def select_target(self, platform, device, package, process=None, **kwargs):
+            self.select_calls += 1
+            self.entered.set()
+            self.release.wait(2.0)
+            return TargetInfo(
+                platform=platform,
+                device=device,
+                device_id=device,
+                package=package,
+                process=process,
+            )
+
+        def start_apm(self, options):
+            self.start_calls += 1
+            return SessionInfo(
+                platform=options.platform,
+                device=options.device,
+                package=options.package,
+                running=True,
+            )
+
+    core = BlockingCore()
+    bridge = DesktopService(core)
+    page = LivePage(bridge)
+    try:
+        page.device_combo.addItem("serial-1", "serial-1")
+        page.package_combo.addItem("com.demo.game")
+        page.start_capture()
+        assert core.entered.wait(2.0)
+        bridge.close()
+        core.release.set()
+        assert _wait_until(
+            lambda: "DesktopService is closed" in page.log_panel.text()
+            and page.start_button.isEnabled()
+        )
+        assert core.select_calls == 1
+        assert core.start_calls == 0
+    finally:
+        core.release.set()
+        page.close()
+
+
+def test_capture_unity_frame_deduplicates_real_progress_and_worker_logs():
+    from perfcattle.desktop.service import DesktopService
+
+    class ProgressCore(_FakeCore):
+        def __init__(self, fail=False):
+            super().__init__()
+            self.fail = fail
+
+        def capture_unity_frame(self, frames=1, timeout=10):
+            self.publish(
+                "capture_progress",
+                {
+                    "phase": "started",
+                    "action": "frame_debugger_capture",
+                    "frames": frames,
+                },
+            )
+            if self.fail:
+                error = "no unity player"
+                self.publish(
+                    "capture_progress",
+                    {
+                        "phase": "failed",
+                        "action": "frame_debugger_capture",
+                        "error": error,
+                    },
+                )
+                self.publish(
+                    "error",
+                    {
+                        "scope": "unity",
+                        "action": "frame_debugger_capture",
+                        "message": error,
+                        "error": error,
+                    },
+                )
+                raise RuntimeError(error)
+            result = {"status": 1, "msg": "captured"}
+            self.publish(
+                "capture_progress",
+                {
+                    "phase": "completed",
+                    "action": "frame_debugger_capture",
+                    "frames": frames,
+                    "success": True,
+                    "result": result,
+                },
+            )
+            return result
+
+    core = ProgressCore()
+    bridge = DesktopService(core)
+    page = LivePage(bridge)
+    try:
+        page.capture_unity_frame()
+        assert _wait_until(
+            lambda: "FrameDebugger 抓帧完成" in page.log_panel.text()
+            and page.unity_button.isEnabled()
+        )
+        QApplication.processEvents()
+        log = page.log_panel.text()
+        assert log.count("FrameDebugger 抓帧开始") == 1
+        assert log.count("FrameDebugger 抓帧完成") == 1
+        assert "FrameDebugger 抓帧结果:" not in log
+    finally:
+        page.close()
+
+    core = ProgressCore(fail=True)
+    bridge = DesktopService(core)
+    page = LivePage(bridge)
+    try:
+        page.capture_unity_frame()
+        assert _wait_until(
+            lambda: "no unity player" in page.log_panel.text()
+            and page.unity_button.isEnabled()
+        )
+        QApplication.processEvents()
+        log = page.log_panel.text()
+        lines = [line for line in log.splitlines() if "no unity player" in line]
+        assert len(lines) == 1, log
+        assert page.unity_button.isEnabled()
+        assert "抓帧失败" in page.status_label.text()
+    finally:
+        page.close()
+
+
 def test_capture_unity_frame_delegates_and_logs():
     page, fake = _make_ready_page()
     try:
@@ -763,6 +1219,58 @@ def test_event_emitted_from_background_thread_updates_widgets():
         page.close()
 
 
+def test_worker_result_error_and_event_slots_run_on_gui_thread():
+    gui_thread = threading.get_ident()
+
+    class RecordingPage(LivePage):
+        def __init__(self, service):
+            self.event_threads = []
+            super().__init__(service)
+
+        def _on_event(self, event):
+            self.event_threads.append(threading.get_ident())
+            super()._on_event(event)
+
+    fake = FakeDesktopService()
+    page = RecordingPage(fake)
+    result_threads = []
+    error_threads = []
+    original_loaded = page._on_devices_loaded
+    original_error = page._on_devices_error
+
+    def record_loaded(devices):
+        result_threads.append(threading.get_ident())
+        original_loaded(devices)
+
+    def record_error(message):
+        error_threads.append(threading.get_ident())
+        original_error(message)
+
+    page._on_devices_loaded = record_loaded
+    page._on_devices_error = record_error
+    try:
+        page.refresh_devices()
+        assert _wait_until(lambda: page.device_combo.count() == 1)
+        assert result_threads == [gui_thread]
+
+        fake.devices_error = RuntimeError("adb failed")
+        page.refresh_devices()
+        assert _wait_until(lambda: len(error_threads) == 1)
+        assert error_threads == [gui_thread]
+
+        thread = threading.Thread(
+            target=fake.publish,
+            args=("metric", {"metric": "fps", "values": {"fps": 59.5}}),
+        )
+        thread.start()
+        thread.join(timeout=2.0)
+        assert _wait_until(lambda: len(page.event_threads) == 1)
+        assert page.event_threads == [gui_thread]
+        assert page.metric_grid.metric_card("fps") is not None
+    finally:
+        page.close()
+
+
 def test_buttons_trigger_live_page_actions():
     fake = FakeDesktopService()
     page = LivePage(fake)
@@ -779,6 +1287,170 @@ def test_buttons_trigger_live_page_actions():
         assert _wait_until(lambda: fake.core.stop_calls == 1)
         QTest.mouseClick(page.unity_button, Qt.LeftButton)
         assert _wait_until(lambda: fake.core.frame_calls == [(1, 10)])
+    finally:
+        page.close()
+
+
+def test_refresh_devices_preserves_selected_device():
+    fake = FakeDesktopService()
+    fake.devices = [
+        DeviceInfo(
+            device_id="serial-1",
+            platform="Android",
+            name="Pixel 7",
+            display_name="serial-1(Pixel 7)",
+        ),
+        DeviceInfo(
+            device_id="serial-2",
+            platform="Android",
+            name="Pixel 8",
+            display_name="serial-2(Pixel 8)",
+        ),
+    ]
+    page = LivePage(fake)
+    try:
+        page.refresh_devices()
+        assert _wait_until(lambda: page.device_combo.count() == 2)
+        page.device_combo.setCurrentIndex(1)
+        assert _wait_until(
+            lambda: fake.list_packages_calls == [
+                ("Android", "serial-1"),
+                ("Android", "serial-2"),
+            ]
+        )
+        page.refresh_devices()
+        assert _wait_until(
+            lambda: len(fake.list_devices_calls) == 2
+            and len(fake.list_packages_calls) == 3
+        )
+        assert page.device_combo.currentData() == "serial-2"
+        assert fake.list_packages_calls[-1] == ("Android", "serial-2")
+    finally:
+        page.close()
+
+
+def test_stale_device_response_does_not_overwrite_newer_platform():
+    class SlowDevicesFake(FakeDesktopService):
+        def __init__(self):
+            super().__init__()
+            self.android_started = threading.Event()
+            self.android_done = threading.Event()
+            self.release_android = threading.Event()
+
+        def list_devices(self, platform):
+            if self.is_closed:
+                raise RuntimeError("DesktopService is closed")
+            self.list_devices_threads.append(threading.get_ident())
+            self.list_devices_calls.append(platform)
+            if platform == "Android":
+                self.android_started.set()
+                self.release_android.wait(2.0)
+                self.android_done.set()
+                return [
+                    DeviceInfo(
+                        device_id="android-1",
+                        platform="Android",
+                        name="A",
+                        display_name="android-1(A)",
+                    )
+                ]
+            return [
+                DeviceInfo(
+                    device_id="ios-1",
+                    platform="iOS",
+                    name="ios-1",
+                    display_name="ios-1",
+                )
+            ]
+
+    fake = SlowDevicesFake()
+    page = LivePage(fake)
+    try:
+        page.refresh_devices()
+        assert _wait_until(lambda: fake.android_started.is_set())
+        page.platform_combo.setCurrentText("iOS")
+        assert _wait_until(
+            lambda: page.device_combo.count() == 1
+            and page.device_combo.currentData() == "ios-1"
+        )
+        fake.release_android.set()
+        assert _wait_until(lambda: fake.android_done.is_set())
+        for _ in range(50):
+            QApplication.processEvents()
+            time.sleep(0.002)
+        assert len(fake.list_devices_calls) == 2
+        assert page.platform_combo.currentText() == "iOS"
+        assert page.device_combo.count() == 1
+        assert page.device_combo.currentData() == "ios-1"
+    finally:
+        fake.release_android.set()
+        page.close()
+
+
+def test_stale_package_response_does_not_overwrite_newer_device():
+    class SlowPackagesFake(FakeDesktopService):
+        def __init__(self):
+            super().__init__()
+            self.devices = [
+                DeviceInfo(
+                    device_id="serial-1",
+                    platform="Android",
+                    name="Pixel 7",
+                    display_name="serial-1(Pixel 7)",
+                ),
+                DeviceInfo(
+                    device_id="serial-2",
+                    platform="Android",
+                    name="Pixel 8",
+                    display_name="serial-2(Pixel 8)",
+                ),
+            ]
+            self.first_started = threading.Event()
+            self.first_finished = threading.Event()
+            self.release_first = threading.Event()
+
+        def list_packages(self, platform, device):
+            if self.is_closed:
+                raise RuntimeError("DesktopService is closed")
+            self.list_packages_calls.append((platform, device))
+            if device == "serial-1":
+                self.first_started.set()
+                self.release_first.wait(2.0)
+                self.first_finished.set()
+                return ["com.stale.old"]
+            return ["com.fresh.new"]
+
+    fake = SlowPackagesFake()
+    page = LivePage(fake)
+    try:
+        page.refresh_devices()
+        assert _wait_until(lambda: fake.first_started.is_set())
+        page.device_combo.setCurrentIndex(1)
+        assert _wait_until(
+            lambda: page.package_combo.count() == 1
+            and page.package_combo.currentText() == "com.fresh.new"
+        )
+        fake.release_first.set()
+        assert _wait_until(lambda: fake.first_finished.is_set())
+        for _ in range(50):
+            QApplication.processEvents()
+            time.sleep(0.002)
+        assert page.package_combo.count() == 1
+        assert page.package_combo.currentText() == "com.fresh.new"
+    finally:
+        fake.release_first.set()
+        page.close()
+
+
+def test_package_error_clears_previous_packages():
+    page, fake = _make_ready_page()
+    try:
+        assert page.package_combo.count() == 2
+        fake.packages_error = RuntimeError("pm list failed")
+        page.refresh_devices()
+        assert _wait_until(lambda: "pm list failed" in page.log_panel.text())
+        assert page.package_combo.count() == 0
+        assert page.package_combo.currentText() == ""
     finally:
         page.close()
 
@@ -841,6 +1513,19 @@ def test_main_window_constructs_without_device_io_and_navigates():
         window.close()
 
 
+def test_main_window_surfaces_service_errors_in_status_bar():
+    from perfcattle.desktop.main_window import MainWindow
+
+    fake = FakeDesktopService()
+    window = MainWindow(fake)
+    try:
+        fake.errorOccurred.emit("unity down")
+        QApplication.processEvents()
+        assert "unity down" in window.statusBar().currentMessage()
+    finally:
+        window.close()
+
+
 def test_main_window_close_calls_service_close_once():
     from perfcattle.desktop.main_window import MainWindow
 
@@ -868,6 +1553,33 @@ def test_app_main_reports_missing_pyside_without_traceback(monkeypatch, capsys):
     assert code != 0
     assert "PySide6" in captured.err
     assert "Traceback" not in captured.err
+
+
+def test_app_main_closes_service_when_window_construction_fails(monkeypatch):
+    from perfcattle.desktop import app as app_module
+    from perfcattle.desktop import main_window as main_window_module
+    from perfcattle.desktop import service as service_module
+
+    created = []
+
+    class FakeBridge:
+        def __init__(self, core):
+            self.core = core
+            self.closed = 0
+            created.append(self)
+
+        def close(self):
+            self.closed += 1
+
+    def fail_window(_service):
+        raise RuntimeError("window construction failed")
+
+    monkeypatch.setattr(service_module, "DesktopService", FakeBridge)
+    monkeypatch.setattr(main_window_module, "MainWindow", fail_window)
+    code = app_module.main([])
+    assert code == 1
+    assert len(created) == 1
+    assert created[0].closed == 1
 
 
 def test_desktop_module_import_does_not_import_flask():

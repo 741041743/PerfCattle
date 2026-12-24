@@ -24,6 +24,63 @@ METRIC_TITLES = {
     "energy": "能耗",
 }
 
+#: Flattened ``gpu_stats`` keys, their display labels and units.
+#: Keys/units mirror ``perfcattle/application/samplers.py`` (``data`` dict) and
+#: ``perfcattle/collector/gpu_stats.py``: percentages, MHz, Celsius, MB and
+#: bandwidth in MB/s.
+GPU_STATS_FIELDS = (
+    ("gpu_util", "负载", "%"),
+    ("gpu_clock", "频率", "MHz"),
+    ("gpu_mem_app", "应用显存", "MB"),
+    ("gpu_mem_total", "总显存", "MB"),
+    ("gpu_temp", "温度", "°C"),
+    ("gpu_bw_read", "读", "MB/s"),
+    ("gpu_bw_write", "写", "MB/s"),
+    ("gpu_bus", "总线", "MHz"),
+    ("gpu_overdraw", "Overdraw", "x"),
+)
+
+
+def _format_gpu_stats_field(label, unit, value, *, primary=False):
+    number = _fmt(value, 1)
+    if primary and label == "负载":
+        return "{} {}".format(label, number)
+    if unit == "%":
+        return "{} {}%".format(label, number)
+    if unit == "x":
+        return "{} {}{}".format(label, number, unit)
+    return "{} {} {}".format(label, number, unit)
+
+
+def _format_gpu_stats(values):
+    data = values.get("data")
+    data = data if isinstance(data, dict) else values
+    fields = {key: (label, unit) for key, label, unit in GPU_STATS_FIELDS}
+    primary_key = None
+    for key, _label, _unit in GPU_STATS_FIELDS:
+        if _number(data.get(key)) is not None:
+            primary_key = key
+            break
+    if primary_key is None:
+        return "--", "", ""
+    label, primary_unit = fields[primary_key]
+    if primary_key == "gpu_util":
+        main = _format_gpu_stats_field(
+            label, primary_unit, data[primary_key], primary=True
+        )
+    else:
+        main = _fmt(data[primary_key], 1)
+    parts = []
+    for key, field_label, field_unit in GPU_STATS_FIELDS:
+        if key == primary_key:
+            continue
+        if _number(data.get(key)) is None:
+            continue
+        parts.append(
+            _format_gpu_stats_field(field_label, field_unit, data[key])
+        )
+    return main, primary_unit, " · ".join(parts)
+
 
 def _number(value):
     if value is None or isinstance(value, bool):
@@ -119,30 +176,7 @@ def format_metric(name, values):
         return gpu, "%", " · ".join(parts)
 
     if name == "gpu_stats":
-        data = values.get("data")
-        data = data if isinstance(data, dict) else values
-        if "gpu_clock" in data:
-            main, unit = _fmt(data.get("gpu_clock"), 1), "MHz"
-        elif "gpu_mem_app" in data:
-            main, unit = _fmt(data.get("gpu_mem_app"), 1), "MB"
-        elif "gpu_mem_total" in data:
-            main, unit = _fmt(data.get("gpu_mem_total"), 1), "MB"
-        elif "gpu_load" in data:
-            main, unit = _fmt(data.get("gpu_load"), 1), "%"
-        else:
-            scalar = next(
-                (value for value in data.values() if _number(value) is not None),
-                None,
-            )
-            main, unit = _fmt(scalar, 1), ""
-        parts = []
-        if "gpu_mem_app" in data:
-            parts.append("显存 {} MB".format(_fmt(data.get("gpu_mem_app"), 1)))
-        if "gpu_load" in data:
-            parts.append("负载 {}%".format(_fmt(data.get("gpu_load"), 1)))
-        if "gpu_bw_read" in data:
-            parts.append("读 {} KB".format(_fmt(data.get("gpu_bw_read"), 1)))
-        return main, unit, " · ".join(parts)
+        return _format_gpu_stats(values)
 
     if name == "network":
         up = _fmt(values.get("upflow"), 1)

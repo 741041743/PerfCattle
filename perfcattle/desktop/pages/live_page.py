@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 from perfcattle.application.models import CaptureOptions
 from perfcattle.desktop.widgets.log_panel import LogPanel
 from perfcattle.desktop.widgets.metric_grid import MetricGrid
-from perfcattle.desktop.workers import ServiceWorker
+from perfcattle.desktop.workers import ServiceWorker, format_exception
 
 PLATFORMS = ("Android", "iOS")
 
@@ -35,12 +35,20 @@ class LivePage(QWidget):
         self.setObjectName("livePage")
         self._service = service
         self._workers = set()
+        self._closed = False
         self._event_connected = False
         self._events_enabled = True
         self._syncing = False
         self._start_in_flight = False
         self._stop_in_flight = False
         self._unity_in_flight = False
+        self._devices_seq = 0
+        self._devices_token = None
+        self._packages_seq = 0
+        self._packages_token = None
+        self._unity_started_logged = False
+        self._unity_terminal = False
+        self._unity_failure_logged = False
 
         self._build_ui()
         self._connect_controls()
@@ -181,7 +189,22 @@ class LivePage(QWidget):
             pool = QThreadPool.globalInstance()
         return pool
 
+    def _service_closed(self):
+        try:
+            return bool(getattr(self._service, "is_closed", False))
+        except Exception:
+            return False
+
+    def _reject_if_closed(self):
+        if self._closed or self._service_closed():
+            self._set_status("服务已关闭")
+            self._log("服务已关闭，无法执行操作")
+            return True
+        return False
+
     def _run_worker(self, fn, args=(), kwargs=None, *, on_result=None, on_error=None):
+        if self._closed or self._service_closed():
+            return None
         worker = ServiceWorker(fn, *(args or ()), **(kwargs or {}))
         try:
             worker.signals.worker = worker
@@ -215,9 +238,18 @@ class LivePage(QWidget):
     def _log(self, message):
         self.log_panel.append(message)
 
-    def _core_is_running(self):
+    def _service_is_active(self):
         try:
-            return bool(getattr(self._service.core, "is_running", False))
+            active = getattr(self._service, "is_active", None)
+            if active is not None:
+                return bool(active)
+        except Exception:
+            pass
+        core = getattr(self._service, "core", None)
+        try:
+            return bool(getattr(core, "is_running", False)) or bool(
+                getattr(core, "is_stopping", False)
+            )
         except Exception:
             return False
 
@@ -260,18 +292,38 @@ class LivePage(QWidget):
 
     def refresh_devices(self):
         """Fetch connected devices (off the GUI thread) and load packages."""
+        if self._reject_if_closed():
+            return
         platform = self.current_platform()
+        self._devices_seq += 1
+        token = (self._devices_seq, platform)
+        self._devices_token = token
+        service = self._service
         self._log("刷新设备: {}".format(platform))
         self._set_status("正在获取设备…")
-        self._run_worker(
-            self._service.list_devices,
-            (platform,),
-            on_result=self._on_devices_loaded,
-            on_error=self._on_devices_error,
-        )
+
+        def task():
+            try:
+                return token, True, service.list_devices(platform)
+            except Exception as exc:
+                return token, False, format_exception(exc)
+
+        self._run_worker(task, on_result=self._on_devices_result)
+
+    def _on_devices_result(self, outcome):
+        if self._closed:
+            return
+        token, ok, payload = outcome
+        if token != self._devices_token or token[1] != self.current_platform():
+            return
+        if ok:
+            self._on_devices_loaded(payload)
+        else:
+            self._on_devices_error(payload)
 
     def _on_devices_loaded(self, devices):
         entries = self._device_entries(devices)
+        previous = self.current_device()
         self._syncing = True
         self.device_combo.blockSignals(True)
         try:
@@ -279,12 +331,17 @@ class LivePage(QWidget):
             for device_id, label in entries:
                 self.device_combo.addItem(label, device_id)
             if entries:
-                self.device_combo.setCurrentIndex(0)
+                index = 0
+                for position, (device_id, _label) in enumerate(entries):
+                    if device_id == previous:
+                        index = position
+                        break
+                self.device_combo.setCurrentIndex(index)
         finally:
             self.device_combo.blockSignals(False)
             self._syncing = False
         if not entries:
-            self._populate_packages([])
+            self._clear_packages()
             self._set_status("未发现设备")
             self._log("未发现设备")
             return
@@ -299,34 +356,68 @@ class LivePage(QWidget):
         self._log("[错误] 获取设备失败: {}".format(message))
 
     def _on_device_changed(self, _index):
-        if self._syncing:
+        if self._syncing or self._closed:
             return
         device = self.current_device()
         if device:
             self._load_packages(device)
 
     def _on_platform_changed(self, _text):
-        if self._syncing:
+        if self._syncing or self._closed:
             return
         self._syncing = True
         try:
             self.device_combo.blockSignals(True)
             self.device_combo.clear()
             self.device_combo.blockSignals(False)
-            self._populate_packages([])
+            self._clear_packages()
+            self._packages_seq += 1
+            self._packages_token = None
         finally:
             self._syncing = False
         self.refresh_devices()
 
     def _load_packages(self, device):
+        if self._closed or self._service_closed():
+            return
         platform = self.current_platform()
+        self._packages_seq += 1
+        token = (self._packages_seq, platform, device)
+        self._packages_token = token
+        service = self._service
         self._log("加载应用列表: {}".format(device))
-        self._run_worker(
-            self._service.list_packages,
-            (platform, device),
-            on_result=self._on_packages_loaded,
-            on_error=self._on_packages_error,
-        )
+
+        def task():
+            try:
+                return token, True, service.list_packages(platform, device)
+            except Exception as exc:
+                return token, False, format_exception(exc)
+
+        self._run_worker(task, on_result=self._on_packages_result)
+
+    def _on_packages_result(self, outcome):
+        if self._closed:
+            return
+        token, ok, payload = outcome
+        seq, platform, device = token
+        if (
+            seq != self._packages_seq
+            or platform != self.current_platform()
+            or device != self.current_device()
+        ):
+            return
+        if ok:
+            self._on_packages_loaded(payload)
+        else:
+            self._on_packages_error(payload)
+
+    def _clear_packages(self):
+        self.package_combo.blockSignals(True)
+        try:
+            self.package_combo.clear()
+            self.package_combo.setEditText("")
+        finally:
+            self.package_combo.blockSignals(False)
 
     def _populate_packages(self, packages):
         items = [
@@ -357,12 +448,16 @@ class LivePage(QWidget):
         self._log("发现 {} 个应用".format(self.package_combo.count()))
 
     def _on_packages_error(self, message):
+        self._clear_packages()
+        self._set_status("获取应用列表失败")
         self._log("[错误] 获取应用列表失败: {}".format(message))
 
     # ---------------------------------------------------------------- capture
 
     def start_capture(self):
         """Validate selection, resolve target and start APM in a worker."""
+        if self._reject_if_closed():
+            return
         if self._start_in_flight:
             return
         platform = self.current_platform()
@@ -395,13 +490,17 @@ class LivePage(QWidget):
         service = self._service
 
         def task():
+            if getattr(service, "is_closed", False):
+                raise RuntimeError("DesktopService is closed")
             target = service.select_target(
                 platform=platform,
                 device=device,
                 package=package,
                 process=process,
             )
-            session = service.core.start_apm(options)
+            if getattr(service, "is_closed", False):
+                raise RuntimeError("DesktopService is closed")
+            session = service.start_apm(options)
             return target, session
 
         self._run_worker(
@@ -411,6 +510,8 @@ class LivePage(QWidget):
         )
 
     def _on_capture_started(self, result):
+        if self._closed:
+            return
         self._start_in_flight = False
         target = None
         session = result
@@ -435,13 +536,17 @@ class LivePage(QWidget):
         self._set_running(True)
 
     def _on_start_error(self, message):
+        if self._closed:
+            return
         self._start_in_flight = False
         self._log("[错误] 开始采集失败: {}".format(message))
         self._set_status("开始采集失败")
-        self._set_running(self._core_is_running())
+        self._set_running(self._service_is_active())
 
     def stop_capture(self):
         """Stop the active APM capture in a worker and archive the report."""
+        if self._reject_if_closed():
+            return
         if self._stop_in_flight:
             return
         self._stop_in_flight = True
@@ -449,12 +554,14 @@ class LivePage(QWidget):
         self._set_status("正在停止采集…")
         self._log("停止采集…")
         self._run_worker(
-            self._service.core.stop_apm,
+            self._service.stop_apm,
             on_result=self._on_capture_stopped,
             on_error=self._on_stop_error,
         )
 
     def _on_capture_stopped(self, report):
+        if self._closed:
+            return
         self._stop_in_flight = False
         scene = self._field(report, "scene", "")
         if scene:
@@ -466,37 +573,50 @@ class LivePage(QWidget):
         self._set_running(False)
 
     def _on_stop_error(self, message):
+        if self._closed:
+            return
         self._stop_in_flight = False
         self._log("[错误] 停止采集失败: {}".format(message))
         self._set_status("停止采集失败")
-        self._set_running(self._core_is_running())
+        self._set_running(self._service_is_active())
 
     def capture_unity_frame(self):
         """Trigger Unity FrameDebugger capture through the application facade."""
+        if self._reject_if_closed():
+            return
         if self._unity_in_flight:
             return
         self._unity_in_flight = True
+        self._unity_started_logged = True
+        self._unity_terminal = False
+        self._unity_failure_logged = False
         self.unity_button.setEnabled(False)
         self._set_status("正在抓取 Unity 帧…")
         self._log("FrameDebugger 抓帧开始")
         self._run_worker(
-            self._service.core.capture_unity_frame,
+            self._service.capture_unity_frame,
             kwargs={"frames": 1, "timeout": 10},
             on_result=self._on_unity_frame_result,
             on_error=self._on_unity_error,
         )
 
     def _on_unity_frame_result(self, result):
+        if self._closed:
+            return
         self._unity_in_flight = False
         self.unity_button.setEnabled(True)
-        self._log("FrameDebugger 抓帧结果: {}".format(result))
-        self._set_status("抓帧完成")
+        if not self._unity_terminal:
+            self._log("FrameDebugger 抓帧结果: {}".format(result))
+            self._set_status("抓帧完成")
 
     def _on_unity_error(self, message):
+        if self._closed:
+            return
         self._unity_in_flight = False
         self.unity_button.setEnabled(True)
-        self._log("[错误] FrameDebugger 抓帧失败: {}".format(message))
-        self._set_status("抓帧失败")
+        if not self._unity_terminal:
+            self._log("[错误] FrameDebugger 抓帧失败: {}".format(message))
+            self._set_status("抓帧失败")
 
     # ----------------------------------------------------------------- events
 
@@ -533,6 +653,12 @@ class LivePage(QWidget):
             if name:
                 self.metric_grid.update_metric(name, payload)
         elif kind == "error":
+            if (
+                payload.get("scope") == "unity"
+                and payload.get("action") == "frame_debugger_capture"
+                and self._unity_failure_logged
+            ):
+                return
             scope = payload.get("scope")
             message = (
                 payload.get("message")
@@ -569,17 +695,23 @@ class LivePage(QWidget):
         )
         if phase == "started":
             frames = payload.get("frames", 1)
-            self._log("{}开始 (frames={})".format(label, frames))
+            if not self._unity_started_logged:
+                self._log("{}开始 (frames={})".format(label, frames))
+            self._unity_started_logged = True
             self._set_status("{}中…".format(label))
         elif phase == "completed":
+            self._unity_terminal = True
             if payload.get("success", True):
                 self._log("{}完成".format(label))
                 self._set_status("抓帧完成")
             else:
+                self._unity_failure_logged = True
                 error = payload.get("error") or payload.get("result")
                 self._log("{}失败: {}".format(label, error))
                 self._set_status("抓帧失败")
         elif phase == "failed":
+            self._unity_terminal = True
+            self._unity_failure_logged = True
             error = payload.get("error") or payload.get("message") or ""
             self._log("{}失败: {}".format(label, error))
             self._set_status("抓帧失败")
@@ -590,5 +722,6 @@ class LivePage(QWidget):
     # ---------------------------------------------------------------- closing
 
     def closeEvent(self, event):
+        self._closed = True
         self.disconnect_events()
         super().closeEvent(event)

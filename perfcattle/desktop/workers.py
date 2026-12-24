@@ -12,6 +12,18 @@ import traceback
 from PySide6.QtCore import QObject, QRunnable, Signal
 
 
+def format_exception(exc):
+    """Format an exception with optional traceback for log/error slots."""
+    try:
+        detail = traceback.format_exc()
+    except Exception:
+        detail = ""
+    message = "{}: {}".format(type(exc).__name__, exc)
+    if detail and detail.strip() and "NoneType: None" not in detail:
+        return message + "\n" + detail.rstrip()
+    return message
+
+
 class WorkerSignals(QObject):
     """Signals emitted by :class:`ServiceWorker`."""
 
@@ -33,14 +45,7 @@ class ServiceWorker(QRunnable):
 
     @staticmethod
     def _format_error(exc):
-        try:
-            detail = traceback.format_exc()
-        except Exception:
-            detail = ""
-        message = "{}: {}".format(type(exc).__name__, exc)
-        if detail and detail.strip() and "NoneType: None" not in detail:
-            return message + "\n" + detail.rstrip()
-        return message
+        return format_exception(exc)
 
     def run(self):  # noqa: D401 - QRunnable entry point
         try:

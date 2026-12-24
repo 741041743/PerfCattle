@@ -10,9 +10,10 @@ widgets must never be touched directly from facade callbacks.
 from __future__ import annotations
 
 from logzero import logger
-from PySide6.QtCore import QObject, QThreadPool, Signal
+from PySide6.QtCore import QCoreApplication, QObject, QThread, QThreadPool, Signal
 
 from perfcattle.application.service import PerfCattleService
+from perfcattle.desktop.workers import ServiceWorker
 
 
 class DesktopService(QObject):
@@ -29,6 +30,7 @@ class DesktopService(QObject):
         self._core = core if core is not None else PerfCattleService()
         self._closed = False
         self._unsubscribe = None
+        self._shutdown_worker = None
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(4)
         subscribe = getattr(self._core, "subscribe", None)
@@ -53,6 +55,25 @@ class DesktopService(QObject):
     @property
     def is_closed(self):
         return self._closed
+
+    @property
+    def is_running(self):
+        try:
+            return bool(getattr(self._core, "is_running", False))
+        except Exception:
+            return False
+
+    @property
+    def is_stopping(self):
+        try:
+            return bool(getattr(self._core, "is_stopping", False))
+        except Exception:
+            return False
+
+    @property
+    def is_active(self):
+        """True while a capture is running or still stopping (retryable)."""
+        return self.is_running or self.is_stopping
 
     # --------------------------------------------------------------- events
 
@@ -82,45 +103,111 @@ class DesktopService(QObject):
 
     # ------------------------------------------------------------ delegation
 
+    def _require_open(self, method):
+        if self._closed:
+            raise RuntimeError(
+                "DesktopService is closed; cannot call {}".format(method)
+            )
+
     def list_devices(self, platform):
+        self._require_open("list_devices")
         return self._core.list_devices(platform)
 
     def list_packages(self, platform, device):
+        self._require_open("list_packages")
         return self._core.list_packages(platform, device)
 
     def describe_device(self, platform, device):
+        self._require_open("describe_device")
         return self._core.describe_device(platform, device)
 
     def select_target(self, platform, device, package, process=None, **kwargs):
+        self._require_open("select_target")
         return self._core.select_target(
             platform, device, package, process, **kwargs
         )
 
     def start_apm(self, options):
+        self._require_open("start_apm")
         return self._core.start_apm(options)
 
     def stop_apm(self):
+        self._require_open("stop_apm")
         return self._core.stop_apm()
 
     def unity_status(self):
+        self._require_open("unity_status")
         return self._core.unity_status()
 
     def capture_unity_frame(self, frames=1, timeout=10):
+        self._require_open("capture_unity_frame")
         return self._core.capture_unity_frame(frames=frames, timeout=timeout)
 
     def list_reports(self):
+        self._require_open("list_reports")
         return self._core.list_reports()
 
     def load_report(self, scene):
+        self._require_open("load_report")
         return self._core.load_report(scene)
 
     def export_report(self, scene, destination):
+        self._require_open("export_report")
         return self._core.export_report(scene, destination)
 
     # -------------------------------------------------------------- shutdown
 
+    @staticmethod
+    def _on_gui_thread():
+        app = QCoreApplication.instance()
+        if app is None:
+            return False
+        try:
+            return QThread.currentThread() == app.thread()
+        except Exception:
+            return False
+
+    def _schedule_shutdown_stop(self):
+        core = self._core
+        try:
+            active = bool(getattr(core, "is_running", False)) or bool(
+                getattr(core, "is_stopping", False)
+            )
+        except Exception:
+            active = False
+        if not active:
+            return
+        stop = getattr(core, "stop_apm", None)
+        if not callable(stop):
+            return
+
+        def run_stop():
+            try:
+                stop()
+            except Exception:
+                logger.exception("failed to stop capture on shutdown")
+
+        if not self._on_gui_thread():
+            run_stop()
+            return
+        # Device joins/finalization can take seconds: never block the GUI
+        # thread's closeEvent on core.stop_apm().
+        worker = ServiceWorker(run_stop)
+        self._shutdown_worker = worker
+        try:
+            self._pool.start(worker)
+        except Exception:
+            self._shutdown_worker = None
+            logger.exception("failed to schedule capture stop on shutdown")
+
     def close(self):
-        """Unsubscribe from the facade and stop an active capture cleanly."""
+        """Make the bridge inert, unsubscribe and stop an active capture.
+
+        Idempotent. Pending queued pool tasks are discarded; in-flight bridge
+        calls are rejected by ``_require_open`` before touching the core. The
+        shutdown stop is dispatched to the worker pool from the GUI thread so
+        closing the window does not block on device I/O.
+        """
         if self._closed:
             return
         self._closed = True
@@ -131,20 +218,11 @@ class DesktopService(QObject):
                 unsubscribe()
             except Exception:
                 logger.exception("failed to unsubscribe desktop service")
-        core = self._core
         try:
-            active = bool(getattr(core, "is_running", False)) or bool(
-                getattr(core, "is_stopping", False)
-            )
+            self._pool.clear()
         except Exception:
-            active = False
-        if active:
-            stop = getattr(core, "stop_apm", None)
-            if callable(stop):
-                try:
-                    stop()
-                except Exception:
-                    logger.exception("failed to stop capture on shutdown")
+            logger.exception("failed to clear desktop worker pool")
+        self._schedule_shutdown_stop()
 
     def shutdown(self):
         """Alias for :meth:`close`."""
