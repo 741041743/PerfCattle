@@ -456,10 +456,106 @@ def test_desktop_service_close_does_not_block_gui_on_slow_stop():
         # close() returned while the stop worker is still waiting on the core.
         assert _wait_until(lambda: core.stop_started.is_set())
         assert not core.stop_finished.is_set()
+        # close() must not retain a reference to the auto-deleted runnable.
+        assert getattr(bridge, "_shutdown_worker", None) is None
     finally:
         core.stop_release.set()
     assert _wait_until(lambda: core.stop_finished.is_set())
     assert core.stop_calls == 1
+
+
+def test_desktop_service_wait_for_shutdown_waits_for_slow_stop():
+    from perfcattle.desktop.service import DesktopService
+
+    class SlowStopCore(_FakeCore):
+        def __init__(self):
+            super().__init__()
+            self.stop_started = threading.Event()
+            self.stop_release = threading.Event()
+            self.stop_finished = threading.Event()
+
+        def stop_apm(self):
+            self.stop_started.set()
+            self.stop_release.wait(2.0)
+            self.stop_calls += 1
+            self.is_running = False
+            self.stop_finished.set()
+            return ReportInfo(scene="stopped-scene")
+
+    core = SlowStopCore()
+    core.is_running = True
+    bridge = DesktopService(core)
+    waiter = threading.Thread(target=bridge.wait_for_shutdown)
+    try:
+        bridge.close()
+        assert _wait_until(lambda: core.stop_started.is_set())
+        waiter.start()
+        time.sleep(0.05)
+        assert waiter.is_alive()
+        assert not core.stop_finished.is_set()
+        core.stop_release.set()
+        waiter.join(timeout=2.0)
+        assert not waiter.is_alive()
+        assert core.stop_finished.is_set()
+        assert core.stop_calls == 1
+    finally:
+        core.stop_release.set()
+        if waiter.is_alive():
+            waiter.join(timeout=2.0)
+
+    # Idle/timed wait after shutdown completes returns True.
+    assert bridge.wait_for_shutdown(timeout_ms=100) is True
+
+
+def test_desktop_service_close_during_start_stops_late_session():
+    from perfcattle.desktop.service import DesktopService
+
+    class BlockingStartCore(_FakeCore):
+        def __init__(self):
+            super().__init__()
+            self.start_entered = threading.Event()
+            self.start_release = threading.Event()
+
+        def start_apm(self, options):
+            self.start_entered.set()
+            self.start_release.wait(2.0)
+            self.is_running = True
+            return SessionInfo(running=True)
+
+        def stop_apm(self):
+            self.stop_calls += 1
+            self.is_running = False
+            return ReportInfo(scene="late-stop")
+
+    core = BlockingStartCore()
+    bridge = DesktopService(core)
+    outcome = []
+
+    def call_start():
+        try:
+            outcome.append(("ok", bridge.start_apm(object())))
+        except Exception as exc:
+            outcome.append(("error", exc))
+
+    caller = threading.Thread(target=call_start)
+    try:
+        caller.start()
+        assert core.start_entered.wait(2.0)
+        # close() sees the core idle because start_apm has not reached RUNNING.
+        bridge.close()
+        assert core.stop_calls == 0
+        core.start_release.set()
+        caller.join(timeout=2.0)
+        assert not caller.is_alive()
+        assert outcome and outcome[0][0] == "error"
+        assert isinstance(outcome[0][1], RuntimeError)
+        assert "closed" in str(outcome[0][1])
+        assert core.stop_calls == 1
+        assert core.is_running is False
+    finally:
+        core.start_release.set()
+        if caller.is_alive():
+            caller.join(timeout=2.0)
 
 
 def test_desktop_service_forwards_from_background_thread():
@@ -676,6 +772,17 @@ def test_metric_grid_gpu_stats_uses_real_flattened_keys_and_units():
     assert "MB/s" in grid.metric_value("gpu_stats")
 
 
+def test_gpu_stats_primary_formatting_does_not_depend_on_label_text():
+    from perfcattle.desktop.widgets.metric_grid import _format_gpu_stats_field
+
+    assert _format_gpu_stats_field("负载", "%", 42.5, primary=True) == "负载 42.5"
+    assert (
+        _format_gpu_stats_field("Custom", "%", 42.5, primary=True)
+        == "Custom 42.5"
+    )
+    assert _format_gpu_stats_field("频率", "MHz", 585) == "频率 585 MHz"
+
+
 def test_log_panel_line_count_zero_when_empty():
     panel = LogPanel()
     assert panel.line_count() == 0
@@ -842,6 +949,26 @@ def test_start_capture_failure_reports_and_re_enables_start():
         page.close()
 
 
+def test_start_capture_resets_in_flight_when_worker_not_submitted():
+    page, fake = _make_ready_page()
+    try:
+        original_run_worker = page._run_worker
+        page._run_worker = lambda *args, **kwargs: None
+        page.start_capture()
+        assert not page._start_in_flight
+        assert page.start_button.isEnabled()
+        assert not page.stop_button.isEnabled()
+
+        page._run_worker = original_run_worker
+        page.start_capture()
+        assert _wait_until(
+            lambda: len(fake.core.start_options) == 1
+            and page.stop_button.isEnabled()
+        )
+    finally:
+        page.close()
+
+
 def test_stop_capture_calls_stop_apm_and_logs_report():
     page, fake = _make_ready_page()
     try:
@@ -902,6 +1029,28 @@ def test_stop_capture_retries_when_core_is_stopping_after_timeout():
         assert _wait_until(lambda: page.start_button.isEnabled())
         assert not page.stop_button.isEnabled()
         assert "已停止" in page.status_label.text()
+    finally:
+        page.close()
+
+
+def test_stop_success_keeps_controls_active_if_service_still_reports_active():
+    page, fake = _make_ready_page()
+    try:
+        page.start_capture()
+        assert _wait_until(lambda: page.stop_button.isEnabled())
+
+        def lingering_stop():
+            fake.core.stop_calls += 1
+            fake.core.is_running = False
+            fake.core.is_stopping = True
+            return fake.core.stop_result
+
+        fake.core.stop_apm = lingering_stop
+        page.stop_capture()
+        assert _wait_until(lambda: "scene-1" in page.log_panel.text())
+        # The service still reports STOPPING/active, so Stop stays retryable.
+        assert page.stop_button.isEnabled()
+        assert not page.start_button.isEnabled()
     finally:
         page.close()
 
@@ -1472,9 +1621,29 @@ def test_platform_change_refreshes_devices_for_new_platform():
 def test_live_page_close_disconnects_events():
     page, fake = _make_ready_page()
     page.close()
+    assert page.is_closed
     fake.publish("metric", {"metric": "cpu", "values": {"appCpuRate": 1}})
     QApplication.processEvents()
     assert page.metric_grid.metric_card("cpu") is None
+
+
+def test_live_page_mark_closed_ignores_queued_worker_result_slots():
+    page, fake = _make_ready_page()
+    try:
+        page.mark_closed()
+        assert page.is_closed
+        page._on_capture_started((None, SessionInfo(package="pkg", device="dev")))
+        page._on_start_error("late start error")
+        page._on_capture_stopped(ReportInfo(scene="late-scene"))
+        page._on_unity_frame_result({"status": 1})
+        log = page.log_panel.text()
+        assert "采集已开始" not in log
+        assert "late start error" not in log
+        assert "late-scene" not in log
+        assert "抓帧结果" not in log
+        assert not page.stop_button.isEnabled()
+    finally:
+        page.close()
 
 
 # ------------------------------------------------------------------ MainWindow
@@ -1535,6 +1704,7 @@ def test_main_window_close_calls_service_close_once():
     window.close()
     QApplication.processEvents()
     assert fake.closed == 1
+    assert window.live_page.is_closed
     window.close()
     QApplication.processEvents()
     assert fake.closed == 1
@@ -1580,6 +1750,37 @@ def test_app_main_closes_service_when_window_construction_fails(monkeypatch):
     assert code == 1
     assert len(created) == 1
     assert created[0].closed == 1
+
+
+def test_app_main_waits_for_shutdown_after_close(monkeypatch):
+    from perfcattle.desktop import app as app_module
+    from perfcattle.desktop import main_window as main_window_module
+    from perfcattle.desktop import service as service_module
+
+    events = []
+    created = []
+
+    class FakeBridge:
+        def __init__(self, core):
+            self.core = core
+            created.append(self)
+
+        def close(self):
+            events.append("close")
+
+        def wait_for_shutdown(self):
+            events.append("wait_for_shutdown")
+            return True
+
+    def fail_window(_service):
+        raise RuntimeError("window construction failed")
+
+    monkeypatch.setattr(service_module, "DesktopService", FakeBridge)
+    monkeypatch.setattr(main_window_module, "MainWindow", fail_window)
+    code = app_module.main([])
+    assert code == 1
+    assert len(created) == 1
+    assert events == ["close", "wait_for_shutdown"]
 
 
 def test_desktop_module_import_does_not_import_flask():

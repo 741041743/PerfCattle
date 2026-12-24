@@ -503,11 +503,14 @@ class LivePage(QWidget):
             session = service.start_apm(options)
             return target, session
 
-        self._run_worker(
+        worker = self._run_worker(
             task,
             on_result=self._on_capture_started,
             on_error=self._on_start_error,
         )
+        if worker is None:
+            self._start_in_flight = False
+            self._set_running(self._service_is_active())
 
     def _on_capture_started(self, result):
         if self._closed:
@@ -553,11 +556,14 @@ class LivePage(QWidget):
         self.stop_button.setEnabled(False)
         self._set_status("正在停止采集…")
         self._log("停止采集…")
-        self._run_worker(
+        worker = self._run_worker(
             self._service.stop_apm,
             on_result=self._on_capture_stopped,
             on_error=self._on_stop_error,
         )
+        if worker is None:
+            self._stop_in_flight = False
+            self._set_running(self._service_is_active())
 
     def _on_capture_stopped(self, report):
         if self._closed:
@@ -570,7 +576,7 @@ class LivePage(QWidget):
         else:
             self._log("采集已停止")
             self._set_status("采集已停止")
-        self._set_running(False)
+        self._set_running(self._service_is_active())
 
     def _on_stop_error(self, message):
         if self._closed:
@@ -593,12 +599,15 @@ class LivePage(QWidget):
         self.unity_button.setEnabled(False)
         self._set_status("正在抓取 Unity 帧…")
         self._log("FrameDebugger 抓帧开始")
-        self._run_worker(
+        worker = self._run_worker(
             self._service.capture_unity_frame,
             kwargs={"frames": 1, "timeout": 10},
             on_result=self._on_unity_frame_result,
             on_error=self._on_unity_error,
         )
+        if worker is None:
+            self._unity_in_flight = False
+            self.unity_button.setEnabled(True)
 
     def _on_unity_frame_result(self, result):
         if self._closed:
@@ -721,7 +730,22 @@ class LivePage(QWidget):
 
     # ---------------------------------------------------------------- closing
 
-    def closeEvent(self, event):
+    @property
+    def is_closed(self):
+        return self._closed
+
+    def mark_closed(self):
+        """Mark the page closed and stop listening to bridge events.
+
+        Queued worker result/error slots then ignore late results.
+        """
         self._closed = True
         self.disconnect_events()
+
+    def close(self):
+        self.mark_closed()
+        return super().close()
+
+    def closeEvent(self, event):
+        self.mark_closed()
         super().closeEvent(event)

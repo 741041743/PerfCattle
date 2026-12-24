@@ -47,6 +47,19 @@ def main(argv=None):
                     logger.exception("failed to close desktop service")
                 except Exception:
                     pass
+            # The event loop has already exited; wait for the dispatched
+            # shutdown stop worker so it finishes before process exit.
+            wait_for_shutdown = getattr(service, "wait_for_shutdown", None)
+            if callable(wait_for_shutdown):
+                try:
+                    wait_for_shutdown()
+                except Exception:
+                    try:
+                        from logzero import logger
+
+                        logger.exception("failed to wait for desktop shutdown")
+                    except Exception:
+                        pass
 
 
 if __name__ == "__main__":

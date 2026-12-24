@@ -79,9 +79,9 @@ class MainWindow(QMainWindow):
         if not self._closed:
             self._closed = True
             try:
-                self.live_page.disconnect_events()
+                self.live_page.mark_closed()
             except Exception:
-                logger.exception("failed to disconnect live page events")
+                logger.exception("failed to close live page")
             error_signal = getattr(self.service, "errorOccurred", None)
             if error_signal is not None:
                 try:

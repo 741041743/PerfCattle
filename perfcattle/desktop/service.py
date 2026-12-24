@@ -30,7 +30,6 @@ class DesktopService(QObject):
         self._core = core if core is not None else PerfCattleService()
         self._closed = False
         self._unsubscribe = None
-        self._shutdown_worker = None
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(4)
         subscribe = getattr(self._core, "subscribe", None)
@@ -129,7 +128,22 @@ class DesktopService(QObject):
 
     def start_apm(self, options):
         self._require_open("start_apm")
-        return self._core.start_apm(options)
+        session = self._core.start_apm(options)
+        if self._closed:
+            # close() ran while start_apm was still resolving the target and
+            # before the session entered RUNNING, so close() could not
+            # schedule a shutdown stop. Stop the just-started session on this
+            # worker thread, then reject the start.
+            try:
+                stop = getattr(self._core, "stop_apm", None)
+                if callable(stop):
+                    stop()
+            except Exception:
+                logger.exception(
+                    "failed to stop capture started during close"
+                )
+            raise RuntimeError("DesktopService is closed")
+        return session
 
     def stop_apm(self):
         self._require_open("stop_apm")
@@ -193,11 +207,11 @@ class DesktopService(QObject):
         # Device joins/finalization can take seconds: never block the GUI
         # thread's closeEvent on core.stop_apm().
         worker = ServiceWorker(run_stop)
-        self._shutdown_worker = worker
         try:
+            # Ownership transfers to the pool (auto-delete); keep only the
+            # local reference so no dangling C++ wrapper is retained.
             self._pool.start(worker)
         except Exception:
-            self._shutdown_worker = None
             logger.exception("failed to schedule capture stop on shutdown")
 
     def close(self):
@@ -227,3 +241,15 @@ class DesktopService(QObject):
     def shutdown(self):
         """Alias for :meth:`close`."""
         self.close()
+
+    def wait_for_shutdown(self, timeout_ms=None):
+        """Block until queued shutdown workers finish (or ``timeout_ms``).
+
+        Intended to be called after :meth:`close` once the Qt event loop has
+        exited (for example in ``app.main``'s ``finally`` block), so the
+        shutdown capture stop is deterministically awaited before the process
+        exits. Safe to call when idle. Returns ``True`` if all workers
+        finished, ``False`` on timeout.
+        """
+        timeout = -1 if timeout_ms is None else int(timeout_ms)
+        return bool(self._pool.waitForDone(timeout))

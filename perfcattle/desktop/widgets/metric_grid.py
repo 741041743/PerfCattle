@@ -43,7 +43,8 @@ GPU_STATS_FIELDS = (
 
 def _format_gpu_stats_field(label, unit, value, *, primary=False):
     number = _fmt(value, 1)
-    if primary and label == "负载":
+    if primary:
+        # The primary value's unit is rendered by the metric card itself.
         return "{} {}".format(label, number)
     if unit == "%":
         return "{} {}%".format(label, number)
