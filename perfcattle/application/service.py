@@ -1964,7 +1964,33 @@ class PerfCattleService:
         requested_scene = None
         if opts.get("scene") is not None:
             requested_scene = str(opts["scene"])
-            resolve_scene_dir(self._report_dir(), requested_scene)
+            try:
+                resolve_scene_dir(self._report_dir(), requested_scene)
+            except Exception as exc:
+                self._publish(
+                    "capture_progress",
+                    {
+                        "scope": "gpu",
+                        "phase": "failed",
+                        "action": action,
+                        "error": str(exc),
+                        "exe": str(exe or ""),
+                        "scene": requested_scene,
+                        "timestamp": time.time(),
+                    },
+                )
+                self._publish(
+                    "error",
+                    {
+                        "scope": "gpu",
+                        "action": action,
+                        "message": str(exc),
+                        "error": str(exc),
+                        "exception": type(exc).__name__,
+                        "timestamp": time.time(),
+                    },
+                )
+                raise
         controller = self._get_gpu_controller()
         try:
             capture = controller.capture_desktop_frame(
@@ -2212,8 +2238,9 @@ class PerfCattleService:
             if not os.path.isdir(pending_dir):
                 continue
             try:
-                merge_gpu_captures(pending_dir, dest_dir)
-                shutil.rmtree(pending_dir, ignore_errors=True)
+                _moved, failed_captures = merge_gpu_captures(
+                    pending_dir, dest_dir
+                )
             except Exception as exc:
                 logger.warning(
                     "failed to merge pending GPU scene %s into %s: %s",
@@ -2222,6 +2249,18 @@ class PerfCattleService:
                     exc,
                 )
                 failed.append(pending_scene)
+                continue
+            if failed_captures:
+                logger.warning(
+                    "failed to move %d GPU capture(s) from pending scene %s into %s: %s",
+                    len(failed_captures),
+                    pending_scene,
+                    scene,
+                    ", ".join(failed_captures),
+                )
+                failed.append(pending_scene)
+                continue
+            shutil.rmtree(pending_dir, ignore_errors=True)
         if failed:
             with self._lock:
                 for pending_scene in failed:

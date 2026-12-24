@@ -374,6 +374,32 @@ def test_live_page_gpu_capture_failure_logs_and_reenables(tmp_path):
         page.close()
 
 
+def test_live_page_gpu_standalone_error_logged_after_failed_capture(tmp_path):
+    fake = _FakeGpuDesktopService()
+    fake.gpu_error = RuntimeError("gpu boom")
+    page = _make_page(fake)
+    try:
+        page.gpu_exe_edit.setText("C:/games/demo.exe")
+        page.gpu_capture_button.click()
+        assert _wait_until(
+            lambda: "gpu boom" in page.log_panel.text()
+            and page.gpu_capture_button.isEnabled()
+        )
+        page._on_event(
+            {
+                "kind": "error",
+                "payload": {
+                    "scope": "gpu",
+                    "action": "gpu_probe",
+                    "message": "probe failed later",
+                },
+            }
+        )
+        assert "probe failed later" in page.log_panel.text()
+    finally:
+        page.close()
+
+
 def test_live_page_gpu_capture_requires_exe_and_respects_closed_guard(tmp_path):
     fake = _FakeGpuDesktopService()
     page = _make_page(fake)

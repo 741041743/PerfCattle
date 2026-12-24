@@ -502,6 +502,8 @@ class GpuCaptureController:
             try:
                 self._bridge.stop_capture(sid)
             except Exception as exc:
+                with self._lock:
+                    self._stop_locks.pop(sid, None)
                 if emit:
                     self._surface_error(
                         action,

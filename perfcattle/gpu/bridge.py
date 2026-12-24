@@ -461,6 +461,8 @@ class NativeGpuBridge:
         self._replay_timeout = float(replay_timeout)
         self._lock = threading.RLock()
         self._shutdown_done = False
+        self._active_session_ids: set[int] = set()
+        self._last_session_id = 0
 
     # ------------------------------------------------------- path discovery
 
@@ -745,6 +747,31 @@ class NativeGpuBridge:
                 "GPU start_capture returned an invalid session id",
                 code=PC_ERR_INTERNAL,
             )
+        with self._lock:
+            if (
+                session in self._active_session_ids
+                or session <= self._last_session_id
+            ):
+                # A duplicate/non-monotonic id would make the newly started
+                # native session untrackable (and could overwrite an active
+                # session entry natively). Release the just-started session
+                # and reject the start instead of leaking it.
+                try:
+                    library.stop_capture(session)
+                except Exception:
+                    logger.warning(
+                        "failed to release duplicate GPU session %s",
+                        session,
+                        exc_info=True,
+                    )
+                raise GpuBridgeError(
+                    "duplicate or non-monotonic GPU session id: {}".format(
+                        session
+                    ),
+                    code=PC_ERR_INTERNAL,
+                )
+            self._last_session_id = session
+            self._active_session_ids.add(session)
         return session
 
     def trigger_capture(self, session_id: int, frames: int = 1) -> None:
@@ -801,6 +828,8 @@ class NativeGpuBridge:
                 ) from exc
         if int(code) != PC_OK:
             self._raise_native_error("GPU stop_capture", library, int(code))
+        with self._lock:
+            self._active_session_ids.discard(session)
 
     def shutdown(self) -> None:
         with self._lock:
@@ -822,6 +851,8 @@ class NativeGpuBridge:
                 ) from exc
         if int(code) not in (PC_OK, 0):
             self._raise_native_error("GPU shutdown", library, int(code))
+        with self._lock:
+            self._active_session_ids.clear()
         return None
 
     # ----------------------------------------------------------- CLI calls

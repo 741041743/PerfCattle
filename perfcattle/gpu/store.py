@@ -334,6 +334,48 @@ def _read_summary(scene_dir, name: str, capture) -> dict:
     return {}
 
 
+def _merge_warnings(existing, extra) -> list:
+    merged = []
+    if isinstance(existing, (list, tuple)):
+        for item in existing:
+            text = str(item)
+            if text and text not in merged:
+                merged.append(text)
+    if isinstance(extra, (list, tuple)):
+        for item in extra:
+            text = str(item)
+            if text and text not in merged:
+                merged.append(text)
+    return merged
+
+
+def _update_sidecar_warnings(sidecar: Path, extra_warnings) -> None:
+    """Persist extra capture warnings into an archived ``capture.json`` sidecar."""
+    if not extra_warnings or not sidecar.is_file() or sidecar.is_symlink():
+        return
+    try:
+        document = load_capture_json(sidecar)
+    except Exception:
+        return
+    if not isinstance(document, dict):
+        return
+    existing = document.get("warnings")
+    merged = _merge_warnings(existing, extra_warnings)
+    if merged == existing:
+        return
+    updated = dict(document)
+    updated["warnings"] = merged
+    try:
+        sidecar.write_text(
+            json.dumps(updated, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        logger.warning(
+            "failed to persist capture warnings into %s", sidecar, exc_info=True
+        )
+
+
 def archive_gpu_capture(
     scene_dir,
     capture,
@@ -374,6 +416,8 @@ def archive_gpu_capture(
             except OSError:
                 logger.debug("failed to copy GPU capture file %s", src, exc_info=True)
         replay_path = getattr(capture, "replay_path", "") or ""
+        capture_warnings = getattr(capture, "warnings", None)
+        extra_warnings = _merge_warnings([], capture_warnings)
         if replay_document is None and replay_path:
             src = Path(str(replay_path))
             try:
@@ -419,10 +463,20 @@ def archive_gpu_capture(
                     **base_document,
                     "replay": dict(replay_document),
                 }
+            if isinstance(replay_document, dict) and extra_warnings:
+                replay_document = {
+                    **replay_document,
+                    "warnings": _merge_warnings(
+                        replay_document.get("warnings"), extra_warnings
+                    ),
+                }
             (dest_dir / REPLAY_FILENAME).write_text(
                 json.dumps(replay_document, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
+        _update_sidecar_warnings(
+            dest_dir / CAPTURE_SIDECAR_FILENAME, extra_warnings
+        )
         if not copied_any and not (dest_dir / REPLAY_FILENAME).is_file():
             raise ValueError(
                 "GPU capture directory has no capture files: {}".format(source)
@@ -495,13 +549,19 @@ def archive_gpu_capture(
         raise
 
 
-def merge_gpu_captures(source_scene_dir, dest_scene_dir) -> int:
-    """Move all GPU captures from ``source_scene_dir`` into ``dest_scene_dir``."""
+def merge_gpu_captures(source_scene_dir, dest_scene_dir) -> tuple[int, list[str]]:
+    """Move GPU captures from ``source_scene_dir`` into ``dest_scene_dir``.
+
+    Returns ``(moved, failed)`` where ``failed`` lists the source capture names
+    left behind because moving them raised :class:`OSError`. Successfully moved
+    captures are recorded in the destination manifest even when others fail so
+    a later retry never re-moves them.
+    """
     source = scene_path(source_scene_dir)
     dest = scene_path(dest_scene_dir)
     source_root = gpu_root(source)
     if not source_root.is_dir() or _is_link(source_root):
-        return 0
+        return 0, []
     dest_root = gpu_root(dest)
     dest_root.mkdir(parents=True, exist_ok=True)
     source_manifest = load_manifest(source)
@@ -522,6 +582,7 @@ def merge_gpu_captures(source_scene_dir, dest_scene_dir) -> int:
     dest_manifest = load_manifest(dest)
     existing = {entry.get("name") for entry in dest_manifest.get("captures", [])}
     moved = 0
+    failed: list[str] = []
     for name in names:
         src_dir = capture_dir_path(source, name)
         if src_dir is None or not src_dir.is_dir():
@@ -537,6 +598,7 @@ def merge_gpu_captures(source_scene_dir, dest_scene_dir) -> int:
             shutil.move(str(src_dir), str(dest_dir))
         except OSError:
             logger.warning("failed to move GPU capture %s into %s", name, dest, exc_info=True)
+            failed.append(name)
             continue
         existing.add(new_name)
         moved += 1
@@ -564,4 +626,4 @@ def merge_gpu_captures(source_scene_dir, dest_scene_dir) -> int:
                 dest_manifest.setdefault("captures", []).append(built)
     if moved:
         write_manifest(dest, dest_manifest)
-    return moved
+    return moved, failed

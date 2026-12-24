@@ -785,6 +785,7 @@ class LivePage(QWidget):
         if self._closed:
             return
         self._finish_gpu_capture()
+        self._gpu_failure_logged = False
         if capture is None:
             self._log("GPU 抓帧结果为空")
             self._set_status("GPU 抓帧无结果")
@@ -871,7 +872,11 @@ class LivePage(QWidget):
                 and self._unity_failure_logged
             ):
                 return
-            if payload.get("scope") == "gpu" and self._gpu_failure_logged:
+            if (
+                payload.get("scope") == "gpu"
+                and self._gpu_failure_logged
+                and self._gpu_in_flight
+            ):
                 return
             scope = payload.get("scope")
             message = (
