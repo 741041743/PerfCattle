@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -219,7 +220,8 @@ def test_capture_detail_loads_gpu_capture_by_name(tmp_path):
         assert detail.gpu_detail.events_table.rowCount() == 3
         assert detail.gpu_detail.resources_table.rowCount() == 2
         assert detail.event_count == 3
-        assert detail.tables["events"].rowCount() == 3 if "events" in detail.tables else True
+        assert detail.tables["events"].rowCount() == 3
+        assert detail.tables["resources"].rowCount() == 2
         assert "GPU" in detail.status_label.text()
         notes = detail.gpu_detail.notes_label.text()
         assert "replay" in notes.lower() or "不支持" in notes
@@ -288,14 +290,27 @@ class _FakeGpuDesktopService(QObject):
         self.worker_pool = QThreadPool()
         self.worker_pool.setMaxThreadCount(2)
         self.gpu_calls = []
+        self.cancel_events = []
         self.gpu_error = None
         self.gpu_result = None
+        self.block = False
+        self.frame_started = threading.Event()
         self._make_result = None
 
-    def gpu_capture_desktop_frame(self, exe, args="", frames=1, timeout=10.0, options=None):
+    def gpu_capture_desktop_frame(
+        self, exe, args="", frames=1, timeout=10.0, options=None, cancel_event=None
+    ):
         if self.is_closed:
             raise RuntimeError("DesktopService is closed")
         self.gpu_calls.append((exe, args, frames, timeout))
+        self.cancel_events.append(cancel_event)
+        if self.block:
+            self.frame_started.set()
+            if cancel_event is not None:
+                cancel_event.wait(3.0)
+                if cancel_event.is_set():
+                    raise RuntimeError("GPU capture cancelled")
+            raise RuntimeError("GPU capture blocked")
         if self.gpu_error is not None:
             raise self.gpu_error
         if self.gpu_result is not None:
@@ -328,6 +343,9 @@ def test_live_page_gpu_capture_runs_in_worker_and_shows_detail(tmp_path):
             and page.gpu_detail.events_table.rowCount() == 3
         )
         assert fake.gpu_calls == [("C:/games/demo.exe", "--fullscreen", 2, 7.5)]
+        assert len(fake.cancel_events) == 1
+        assert isinstance(fake.cancel_events[0], threading.Event)
+        assert fake.cancel_events[0].is_set() is False
         log = page.log_panel.text()
         assert str(source) in log
         assert "GPU 抓帧" in log
@@ -369,6 +387,37 @@ def test_live_page_gpu_capture_requires_exe_and_respects_closed_guard(tmp_path):
         page.gpu_capture()
         QApplication.processEvents()
         assert fake.gpu_calls == []
+    finally:
+        page.close()
+
+
+def test_live_page_gpu_cancel_button_sets_event_and_recovers_ui(tmp_path):
+    fake = _FakeGpuDesktopService()
+    fake.block = True
+    page = _make_page(fake)
+    try:
+        page.gpu_exe_edit.setText("C:/games/demo.exe")
+        page.gpu_capture_button.click()
+        assert _wait_until(lambda: fake.frame_started.is_set())
+        assert page.gpu_cancel_button.isEnabled()
+        assert not page.gpu_capture_button.isEnabled()
+
+        page.gpu_cancel_button.click()
+        assert "正在取消" in page.log_panel.text()
+        assert fake.cancel_events and fake.cancel_events[0].is_set()
+        assert _wait_until(
+            lambda: page.gpu_capture_button.isEnabled()
+            and not page.gpu_cancel_button.isEnabled()
+        )
+        assert "GPU capture cancelled" in page.log_panel.text()
+        assert not page.gpu_cancel_button.isEnabled()
+
+        # Closed guard still rejects a late cancel click.
+        page.mark_closed()
+        log_before = page.log_panel.text()
+        page.cancel_gpu_capture()
+        assert page.log_panel.text() != log_before
+        assert "服务已关闭" in page.log_panel.text()
     finally:
         page.close()
 
@@ -448,8 +497,11 @@ def test_desktop_service_gpu_delegation_and_closed_guard(tmp_path):
             self.calls.append(("probe", api))
             return {"api": api, "available": True}
 
-        def gpu_capture_desktop_frame(self, exe, args="", frames=1, timeout=10.0, options=None):
+        def gpu_capture_desktop_frame(
+            self, exe, args="", frames=1, timeout=10.0, options=None, cancel_event=None
+        ):
             self.calls.append(("frame", exe, args, frames, timeout, options))
+            self.last_cancel_event = cancel_event
             return "capture"
 
         def gpu_replay_json(self, capture_path):
@@ -473,6 +525,12 @@ def test_desktop_service_gpu_delegation_and_closed_guard(tmp_path):
             ("replay", "dir"),
             ("shutdown",),
         ]
+        cancel = threading.Event()
+        assert bridge.gpu_capture_desktop_frame(
+            "game.exe", cancel_event=cancel
+        ) == "capture"
+        assert core.last_cancel_event is cancel
+        assert core.calls[-1] == ("frame", "game.exe", "", 1, 10.0, None)
     finally:
         bridge.close()
 

@@ -1,6 +1,8 @@
 """Live capture page: device selection, APM start/stop, metric cards and logs."""
 from __future__ import annotations
 
+import threading
+
 from logzero import logger
 from PySide6.QtCore import QThreadPool
 from PySide6.QtWidgets import (
@@ -55,6 +57,7 @@ class LivePage(QWidget):
         self._unity_failure_logged = False
         self._gpu_in_flight = False
         self._gpu_failure_logged = False
+        self._gpu_cancel_event = None
 
         self._build_ui()
         self._connect_controls()
@@ -160,6 +163,9 @@ class LivePage(QWidget):
         self.gpu_timeout_spin.setSuffix(" s")
         self.gpu_capture_button = QPushButton("GPU 抓帧", gpu_panel)
         self.gpu_capture_button.setObjectName("gpuCaptureButton")
+        self.gpu_cancel_button = QPushButton("取消 GPU 抓帧", gpu_panel)
+        self.gpu_cancel_button.setObjectName("gpuCancelButton")
+        self.gpu_cancel_button.setEnabled(False)
 
         gpu_grid.addWidget(QLabel("GPU 目标", gpu_panel), 0, 0)
         gpu_grid.addWidget(self.gpu_exe_edit, 0, 1)
@@ -171,6 +177,7 @@ class LivePage(QWidget):
         gpu_grid.addWidget(QLabel("超时", gpu_panel), 0, 7)
         gpu_grid.addWidget(self.gpu_timeout_spin, 0, 8)
         gpu_grid.addWidget(self.gpu_capture_button, 0, 9)
+        gpu_grid.addWidget(self.gpu_cancel_button, 0, 10)
         gpu_grid.setColumnStretch(1, 2)
         gpu_grid.setColumnStretch(4, 1)
         root.addWidget(gpu_panel)
@@ -195,6 +202,7 @@ class LivePage(QWidget):
         self.unity_button.clicked.connect(self.capture_unity_frame)
         self.gpu_browse_button.clicked.connect(self.browse_gpu_exe)
         self.gpu_capture_button.clicked.connect(self.gpu_capture)
+        self.gpu_cancel_button.clicked.connect(self.cancel_gpu_capture)
         self.device_combo.currentIndexChanged.connect(self._on_device_changed)
         self.platform_combo.currentTextChanged.connect(self._on_platform_changed)
 
@@ -715,7 +723,10 @@ class LivePage(QWidget):
         timeout = float(self.gpu_timeout_spin.value())
         self._gpu_in_flight = True
         self._gpu_failure_logged = False
+        cancel_event = threading.Event()
+        self._gpu_cancel_event = cancel_event
         self.gpu_capture_button.setEnabled(False)
+        self.gpu_cancel_button.setEnabled(True)
         self._set_status("正在执行 GPU 抓帧…")
         self._log("GPU 抓帧开始: {}".format(exe))
         service = self._service
@@ -725,12 +736,24 @@ class LivePage(QWidget):
                 raise RuntimeError("DesktopService is closed")
             call = getattr(service, "gpu_capture_desktop_frame", None)
             if callable(call):
-                return call(exe, args=args, frames=frames, timeout=timeout)
+                return call(
+                    exe,
+                    args=args,
+                    frames=frames,
+                    timeout=timeout,
+                    cancel_event=cancel_event,
+                )
             core = getattr(service, "core", None)
             core_call = getattr(core, "gpu_capture_desktop_frame", None)
             if not callable(core_call):
                 raise RuntimeError("GPU capture is unavailable")
-            return core_call(exe, args=args, frames=frames, timeout=timeout)
+            return core_call(
+                exe,
+                args=args,
+                frames=frames,
+                timeout=timeout,
+                cancel_event=cancel_event,
+            )
 
         worker = self._run_worker(
             task,
@@ -738,14 +761,30 @@ class LivePage(QWidget):
             on_error=self._on_gpu_capture_error,
         )
         if worker is None:
-            self._gpu_in_flight = False
-            self.gpu_capture_button.setEnabled(True)
+            self._finish_gpu_capture()
+
+    def cancel_gpu_capture(self):
+        """Request cooperative cancellation of the in-flight GPU capture."""
+        if self._reject_if_closed():
+            return
+        event = self._gpu_cancel_event
+        if not self._gpu_in_flight or event is None or event.is_set():
+            return
+        event.set()
+        self.gpu_cancel_button.setEnabled(False)
+        self._log("正在取消 GPU 抓帧…")
+        self._set_status("正在取消 GPU 抓帧…")
+
+    def _finish_gpu_capture(self):
+        self._gpu_in_flight = False
+        self._gpu_cancel_event = None
+        self.gpu_capture_button.setEnabled(True)
+        self.gpu_cancel_button.setEnabled(False)
 
     def _on_gpu_capture_result(self, capture):
         if self._closed:
             return
-        self._gpu_in_flight = False
-        self.gpu_capture_button.setEnabled(True)
+        self._finish_gpu_capture()
         if capture is None:
             self._log("GPU 抓帧结果为空")
             self._set_status("GPU 抓帧无结果")
@@ -780,8 +819,7 @@ class LivePage(QWidget):
     def _on_gpu_capture_error(self, message):
         if self._closed:
             return
-        self._gpu_in_flight = False
-        self.gpu_capture_button.setEnabled(True)
+        self._finish_gpu_capture()
         if not self._gpu_failure_logged:
             self._gpu_failure_logged = True
             self._log("[错误] GPU 抓帧失败: {}".format(message))
@@ -940,6 +978,12 @@ class LivePage(QWidget):
         Queued worker result/error slots then ignore late results.
         """
         self._closed = True
+        event = self._gpu_cancel_event
+        if event is not None:
+            try:
+                event.set()
+            except Exception:
+                pass
         self.disconnect_events()
 
     def close(self):

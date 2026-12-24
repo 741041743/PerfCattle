@@ -9,6 +9,7 @@ desktop UI so the same flows can be driven by tests or the application facade.
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -120,6 +121,7 @@ class GpuCaptureController:
     """
 
     DEFAULT_POLL_INTERVAL = 0.05
+    MAX_COMPLETED_SESSIONS = 64
 
     def __init__(
         self,
@@ -134,6 +136,7 @@ class GpuCaptureController:
         self._lock = threading.RLock()
         self._active: dict[int, GpuSession] = {}
         self._completed: dict[int, GpuCapture] = {}
+        self._stop_locks: dict[int, threading.RLock] = {}
         self._shutdown_done = False
 
     # ------------------------------------------------------------ events
@@ -277,6 +280,7 @@ class GpuCaptureController:
         opts = dict(options or {})
         exe_text = "" if exe is None else str(exe)
         args_text = "" if args is None else str(args)
+        temp_dir = None
         try:
             if not exe_text.strip():
                 raise ValueError("GPU target executable is required")
@@ -301,6 +305,7 @@ class GpuCaptureController:
                 os.makedirs(output_dir, exist_ok=True)
             else:
                 output_dir = tempfile.mkdtemp(prefix="perfcattle_gpu_")
+                temp_dir = output_dir
             hook_path = self._resolve_hook_dll(opts)
             bridge_options = dict(opts)
             if hook_path:
@@ -318,6 +323,12 @@ class GpuCaptureController:
                 raise GpuBridgeError(
                     "invalid GPU session id: {}".format(session_id)
                 )
+            with self._lock:
+                existing = self._active.get(session_id)
+            if existing is not None and existing.active:
+                raise GpuBridgeError(
+                    "GPU capture session id collision: {}".format(session_id)
+                )
             session = GpuSession(
                 session_id=session_id,
                 exe=exe_text,
@@ -329,6 +340,8 @@ class GpuCaptureController:
                 options=dict(opts),
             )
         except Exception as exc:
+            if temp_dir:
+                shutil.rmtree(temp_dir, ignore_errors=True)
             self._surface_error(
                 action,
                 exc,
@@ -460,79 +473,99 @@ class GpuCaptureController:
             error="" if complete else "GPU capture is incomplete",
         )
 
+    def _stop_lock_for(self, session_id: int) -> threading.RLock:
+        with self._lock:
+            lock = self._stop_locks.get(session_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._stop_locks[session_id] = lock
+            return lock
+
     def _stop_session(self, session: GpuSession, *, emit: bool) -> GpuCapture:
         action = GPU_ACTION_CAPTURE
-        with self._lock:
-            sid = session.session_id
-            cached = self._completed.get(sid)
-            if cached is not None and not session.active:
-                return cached
-            if self._active.get(sid) is not session:
-                if sid in self._completed:
-                    return self._completed[sid]
-                raise ValueError("GPU capture session is not active")
-            self._active.pop(sid, None)
-            session.active = False
-        try:
-            self._bridge.stop_capture(sid)
-        except Exception as exc:
+        if not isinstance(session, GpuSession):
+            raise ValueError("GPU capture session is not active")
+        sid = session.session_id
+        # Serialize stop calls for the same session: concurrent callers wait
+        # for the in-flight stop and then reuse its cached capture (without
+        # emitting duplicate events). If the in-flight stop failed, followers
+        # see no cache and raise ValueError because the session is inactive.
+        with self._stop_lock_for(sid):
+            with self._lock:
+                cached = self._completed.get(sid)
+                if cached is not None:
+                    return cached
+                if self._active.get(sid) is not session:
+                    raise ValueError("GPU capture session is not active")
+                self._active.pop(sid, None)
+                session.active = False
+            try:
+                self._bridge.stop_capture(sid)
+            except Exception as exc:
+                if emit:
+                    self._surface_error(
+                        action,
+                        exc,
+                        fields={
+                            "session_id": sid,
+                            "exe": session.exe,
+                            "args": session.args,
+                            "output_dir": session.output_dir,
+                        },
+                    )
+                raise
+            capture = self._load_capture(session)
+            with self._lock:
+                self._completed[sid] = capture
+                while len(self._completed) > self.MAX_COMPLETED_SESSIONS:
+                    oldest = next(iter(self._completed))
+                    if oldest == sid:
+                        break
+                    self._completed.pop(oldest, None)
+                    self._stop_locks.pop(oldest, None)
             if emit:
-                self._surface_error(
-                    action,
-                    exc,
-                    fields={
-                        "session_id": sid,
-                        "exe": session.exe,
-                        "args": session.args,
-                        "output_dir": session.output_dir,
-                    },
-                )
-            raise
-        capture = self._load_capture(session)
-        with self._lock:
-            self._completed[sid] = capture
-        if emit:
-            fields = {
-                "session_id": sid,
-                "exe": session.exe,
-                "args": session.args,
-                "output_dir": session.output_dir,
-                "capture_dir": capture.capture_dir,
-                "json_path": capture.json_path,
-                "complete": capture.complete,
-                "api": capture.api,
-                "summary": capture.summary,
-                "event_count": len(capture.events),
-                "resource_count": len(capture.resources),
-                "capture": capture,
-            }
-            if capture.complete:
-                self._emit_progress(
-                    "completed", action, success=True, **fields
-                )
-            else:
-                error_text = capture.error or "GPU capture is incomplete"
-                self._emit_progress(
-                    "failed", action, error=error_text, **fields
-                )
-                synthetic = GpuBridgeError(error_text, code="incomplete")
-                _mark_error_emitted(synthetic)
-                self._emit_error(
-                    action,
-                    synthetic,
-                    session_id=sid,
-                    exe=session.exe,
-                    output_dir=session.output_dir,
-                )
-        return capture
+                fields = {
+                    "session_id": sid,
+                    "exe": session.exe,
+                    "args": session.args,
+                    "output_dir": session.output_dir,
+                    "capture_dir": capture.capture_dir,
+                    "json_path": capture.json_path,
+                    "complete": capture.complete,
+                    "api": capture.api,
+                    "summary": capture.summary,
+                    "event_count": len(capture.events),
+                    "resource_count": len(capture.resources),
+                    "capture": capture,
+                }
+                if capture.complete:
+                    self._emit_progress(
+                        "completed", action, success=True, **fields
+                    )
+                else:
+                    error_text = capture.error or "GPU capture is incomplete"
+                    self._emit_progress(
+                        "failed", action, error=error_text, **fields
+                    )
+                    synthetic = GpuBridgeError(error_text, code="incomplete")
+                    _mark_error_emitted(synthetic)
+                    self._emit_error(
+                        action,
+                        synthetic,
+                        session_id=sid,
+                        exe=session.exe,
+                        output_dir=session.output_dir,
+                    )
+            return capture
 
     def stop(self, session: GpuSession) -> GpuCapture:
         """Stop ``session``, reap its native resources and return the capture.
 
-        Idempotent: stopping an already-stopped session returns the cached
-        :class:`GpuCapture` without calling the bridge or emitting events.
-        Unknown/inactive sessions that have no cached capture raise
-        :class:`ValueError`.
+        Idempotent and serialized per session: stopping an already-stopped
+        session (including a concurrent caller that waited for an in-flight
+        stop) returns the cached :class:`GpuCapture` without calling the
+        bridge or emitting events again. Unknown/inactive sessions that have
+        no cached capture raise :class:`ValueError`.
         """
         return self._stop_session(session, emit=True)
 
@@ -551,7 +584,11 @@ class GpuCaptureController:
         Returns ``False`` on timeout, cancellation, an inactive session, or an
         incomplete sidecar at timeout.
         """
-        self._require_active_session(session)
+        if not isinstance(session, GpuSession) or not session.active:
+            return False
+        with self._lock:
+            if self._active.get(session.session_id) is not session:
+                return False
         try:
             timeout_value = float(timeout)
         except (TypeError, ValueError):
@@ -624,11 +661,20 @@ class GpuCaptureController:
             if not completed:
                 if cancel_event is not None and cancel_event.is_set():
                     raise GpuBridgeError("GPU capture cancelled", code="cancelled")
-                capture = self._stop_session(session, emit=False)
+                timeout_detail = "timed out after {:.3g}s".format(timeout_value)
+                try:
+                    capture = self._stop_session(session, emit=False)
+                except Exception as stop_exc:
+                    session = None
+                    timed_out = GpuBridgeError(
+                        "GPU capture did not complete: {}; cleanup failed: {}".format(
+                            timeout_detail, stop_exc
+                        ),
+                        code="timeout",
+                    )
+                    raise timed_out from stop_exc
                 session = None
-                detail = capture.error or "timed out after {:.3g}s".format(
-                    timeout_value
-                )
+                detail = capture.error or timeout_detail
                 raise GpuBridgeError(
                     "GPU capture did not complete: {}".format(detail),
                     code="timeout",
@@ -661,8 +707,22 @@ class GpuCaptureController:
                         "{}; cleanup failed: {}".format(exc, cleanup_error),
                         code=getattr(exc, "code", None),
                     )
-                    _mark_error_emitted(chained)
+                    if _error_emitted(exc):
+                        # The original failure was already surfaced (for
+                        # example by trigger()); mark the chained exception so
+                        # callers do not emit a duplicate failed/error pair.
+                        _mark_error_emitted(chained)
+                    else:
+                        self._surface_error(
+                            action,
+                            chained,
+                            fields={"exe": str(exe or "")},
+                        )
                     raise chained from exc
+                if not _error_emitted(exc):
+                    self._surface_error(
+                        action, exc, fields={"exe": str(exe or "")}
+                    )
                 raise
             if not _error_emitted(exc):
                 self._surface_error(action, exc, fields={"exe": str(exe or "")})

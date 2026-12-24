@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -40,6 +41,7 @@ from perfcattle.gpu.store import (
     GPU_DIRNAME,
     MANIFEST_FILENAME,
     archive_gpu_capture,
+    is_safe_component,
     list_gpu_report_captures,
     load_manifest,
     resolve_capture_file,
@@ -238,6 +240,33 @@ def test_probe_available_and_unavailable(tmp_path):
         )
     )
     assert unavailable.probe() == {"available": False, "api": "d3d11"}
+
+
+def test_probe_cli_parses_stdout_json_without_loading_dll(tmp_path):
+    marker = tmp_path / "probe_args.txt"
+    script = write_script(
+        tmp_path,
+        "probe_cli.py",
+        "import json, sys\n"
+        f"open({str(marker)!r}, 'w', encoding='utf-8').write(' '.join(sys.argv[1:]))\n"
+        "print(json.dumps({'available': True, 'adapter': 'cli'}))\n",
+    )
+
+    def fail_factory(path):
+        raise AssertionError("DLL must not be loaded for CLI probe")
+
+    bridge = NativeGpuBridge(
+        capture_command=script,
+        replay_command=script,
+        env={},
+        library_factory=fail_factory,
+    )
+    assert bridge.probe() == {
+        "available": True,
+        "adapter": "cli",
+        "api": "d3d11",
+    }
+    assert "--probe-d3d11" in marker.read_text(encoding="utf-8")
 
 
 def test_probe_rejects_bad_json_and_bad_shape(tmp_path):
@@ -634,6 +663,32 @@ def test_bridge_resolves_tool_and_hook_paths_from_bin_dir(tmp_path):
     assert bridge.find_hook_dll() == hook
 
 
+def test_ctypes_library_wraps_missing_exports_into_bridge_error(monkeypatch):
+    import perfcattle.gpu.bridge as bridge_module
+
+    class _MissingExports:
+        def __getattr__(self, name):
+            raise AttributeError(name)
+
+    monkeypatch.setattr(
+        bridge_module.ctypes,
+        "WinDLL",
+        lambda path: _MissingExports(),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        bridge_module.ctypes,
+        "CDLL",
+        lambda path: _MissingExports(),
+        raising=False,
+    )
+    with pytest.raises(GpuBridgeError) as excinfo:
+        bridge_module.CtypesGpuLibrary("missing-exports.dll")
+    message = str(excinfo.value)
+    assert "missing-exports.dll" in message
+    assert "export" in message.lower() or "incompatible" in message.lower()
+
+
 def test_cli_runner_reports_timeout_and_captures_output(tmp_path):
     runner = CLIRunner()
     ok = runner.run(
@@ -838,6 +893,66 @@ def test_controller_start_without_output_dir_creates_temp_dir(tmp_path):
             shutil.rmtree(session.output_dir, ignore_errors=True)
 
 
+def test_controller_start_cleans_temp_dir_on_failure(tmp_path, monkeypatch):
+    import perfcattle.gpu.controller as controller_module
+
+    controller, bridge, events, exe, hook, out_dir, options = _controller_env(tmp_path)
+    base = tmp_path / "created"
+    base.mkdir()
+    created = []
+
+    def fake_mkdtemp(prefix=None):
+        path = base / "{}_{}".format(prefix or "tmp", len(created))
+        path.mkdir()
+        created.append(path)
+        return str(path)
+
+    monkeypatch.setattr(
+        controller_module,
+        "tempfile",
+        types.SimpleNamespace(mkdtemp=fake_mkdtemp),
+    )
+
+    with pytest.raises(ValueError, match="hook"):
+        controller.start_desktop_capture(
+            str(exe), "", {"hook_dll": str(tmp_path / "missing.dll")}
+        )
+    assert created and not created[0].exists()
+
+    bridge.start_error = GpuBridgeError("start boom", code=4)
+    with pytest.raises(GpuBridgeError, match="start boom"):
+        controller.start_desktop_capture(str(exe), "", {"hook_dll": str(hook)})
+    assert len(created) == 2 and not created[1].exists()
+
+
+def test_controller_start_rejects_session_id_collision(tmp_path):
+    controller, bridge, events, exe, hook, out_dir, options = _controller_env(tmp_path)
+    first = controller.start_desktop_capture(str(exe), "", options)
+    second_options = {**options, "output_dir": str(tmp_path / "raw_second")}
+    with pytest.raises(GpuBridgeError, match="collision"):
+        controller.start_desktop_capture(str(exe), "", second_options)
+    assert first.active is True
+    assert controller.active_sessions == [first]
+    capture = controller.stop(first)
+    assert capture.capture_dir == str(out_dir)
+
+
+def test_controller_completed_cache_is_bounded(tmp_path):
+    controller, bridge, events, exe, hook, out_dir, options = _controller_env(tmp_path)
+    controller.MAX_COMPLETED_SESSIONS = 2
+    sessions = []
+    for index in range(3):
+        bridge.next_session_id = index + 1
+        target_dir = tmp_path / "cap_{}".format(index)
+        session = controller.start_desktop_capture(
+            str(exe), "", {**options, "output_dir": str(target_dir)}
+        )
+        write_capture_dir(target_dir, make_document())
+        controller.stop(session)
+        sessions.append(session)
+    assert set(controller._completed) == {2, 3}
+
+
 def test_controller_trigger_validation_and_failure_keeps_session_active(tmp_path):
     controller, bridge, events, exe, hook, out_dir, options = _controller_env(tmp_path)
     session = controller.start_desktop_capture(str(exe), "", options)
@@ -916,6 +1031,40 @@ def test_controller_wait_for_capture_complete_timeout_and_cancel(tmp_path):
     assert time.monotonic() - started < 0.5
     controller.stop(session)
 
+    # Inactive / unknown sessions return False (never raise) per docstring.
+    assert controller.wait_for_capture(session, timeout=0.05) is False
+    assert controller.wait_for_capture(
+        GpuSession(session_id=999, exe=str(exe)), timeout=0.05
+    ) is False
+
+
+def test_controller_concurrent_stop_serializes_and_reuses_result(tmp_path):
+    controller, bridge, events, exe, hook, out_dir, options = _controller_env(tmp_path)
+    session = controller.start_desktop_capture(str(exe), "", options)
+    write_capture_dir(out_dir, make_document())
+    results = []
+    errors = []
+    barrier = threading.Barrier(2)
+
+    def worker():
+        barrier.wait(timeout=3.0)
+        try:
+            results.append(controller.stop(session))
+        except Exception as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5.0)
+    assert not errors
+    assert len(results) == 2
+    assert results[0] is results[1]
+    assert len([call for call in bridge.calls if call[0] == "stop"]) == 1
+    assert _phases(events).count("completed") == 1
+    assert len([kind for kind, _ in events if kind == "error"]) == 0
+
 
 def test_capture_desktop_frame_happy_path_emits_events_once(tmp_path):
     controller, bridge, events, exe, hook, out_dir, options = _controller_env(tmp_path)
@@ -979,6 +1128,104 @@ def test_capture_desktop_frame_cancel_cleans_up(tmp_path):
     assert controller.active_sessions == []
 
 
+def _assert_single_failure_pair(events):
+    failed = [
+        payload
+        for kind, payload in events
+        if kind == "capture_progress"
+        and payload.get("scope") == "gpu"
+        and payload.get("phase") == "failed"
+    ]
+    errors = [
+        payload
+        for kind, payload in events
+        if kind == "error" and payload.get("scope") == "gpu"
+    ]
+    assert len(failed) == 1
+    assert len(errors) == 1
+    assert failed[0]["action"] == "gpu_capture"
+    assert errors[0]["action"] == "gpu_capture"
+
+
+def test_capture_desktop_frame_trigger_and_cleanup_failure_emits_once(tmp_path):
+    controller, bridge, events, exe, hook, out_dir, options = _controller_env(tmp_path)
+    bridge.trigger_error = GpuBridgeError("trigger boom", code=5)
+    bridge.stop_error = GpuBridgeError("stop boom", code=4)
+    with pytest.raises(GpuBridgeError) as excinfo:
+        controller.capture_desktop_frame(
+            str(exe), "", frames=1, timeout=1.0, options=options
+        )
+    assert "trigger boom" in str(excinfo.value)
+    assert "cleanup failed" in str(excinfo.value)
+    assert excinfo.value.code == 5
+    assert [call[0] for call in bridge.calls] == ["start", "trigger", "stop"]
+    _assert_single_failure_pair(events)
+    assert controller.active_sessions == []
+
+
+def test_capture_desktop_frame_timeout_and_cleanup_failure_emits_once(tmp_path):
+    controller, bridge, events, exe, hook, out_dir, options = _controller_env(tmp_path)
+    bridge.stop_error = GpuBridgeError("stop boom", code=4)
+    with pytest.raises(GpuBridgeError) as excinfo:
+        controller.capture_desktop_frame(
+            str(exe), "", frames=1, timeout=0.1, options=options
+        )
+    assert excinfo.value.code == "timeout"
+    assert "cleanup failed" in str(excinfo.value)
+    assert [call[0] for call in bridge.calls] == ["start", "trigger", "stop"]
+    _assert_single_failure_pair(events)
+    assert controller.active_sessions == []
+
+
+def test_capture_desktop_frame_cancel_and_cleanup_failure_emits_once(tmp_path):
+    controller, bridge, events, exe, hook, out_dir, options = _controller_env(tmp_path)
+    cancel = threading.Event()
+    bridge.on_trigger = lambda _session_id, _frames: cancel.set()
+    bridge.stop_error = GpuBridgeError("stop boom", code=4)
+    with pytest.raises(GpuBridgeError) as excinfo:
+        controller.capture_desktop_frame(
+            str(exe), "", frames=1, timeout=2.0, options=options, cancel_event=cancel
+        )
+    assert excinfo.value.code == "cancelled"
+    assert "cleanup failed" in str(excinfo.value)
+    assert [call[0] for call in bridge.calls] == ["start", "trigger", "stop"]
+    _assert_single_failure_pair(events)
+    assert controller.active_sessions == []
+
+
+def test_controller_cancel_during_wait_cleans_up_once(tmp_path):
+    controller, bridge, events, exe, hook, out_dir, options = _controller_env(tmp_path)
+    ready = threading.Event()
+    bridge.on_trigger = lambda _session_id, _frames: ready.set()
+    cancel = threading.Event()
+    outcome = []
+
+    def run():
+        try:
+            controller.capture_desktop_frame(
+                str(exe),
+                "",
+                frames=1,
+                timeout=5.0,
+                options=options,
+                cancel_event=cancel,
+            )
+        except BaseException as exc:  # pragma: no cover - asserted below
+            outcome.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert ready.wait(timeout=3.0)
+    cancel.set()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    assert outcome and isinstance(outcome[0], GpuBridgeError)
+    assert outcome[0].code == "cancelled"
+    assert [call[0] for call in bridge.calls] == ["start", "trigger", "stop"]
+    _assert_single_failure_pair(events)
+    assert controller.active_sessions == []
+
+
 def test_controller_probe_replay_and_shutdown(tmp_path):
     controller, bridge, events, exe, hook, out_dir, options = _controller_env(tmp_path)
     assert controller.probe("d3d11") == {"available": True, "api": "d3d11"}
@@ -1030,6 +1277,27 @@ def test_store_sanitizes_and_rejects_traversal(tmp_path):
     assert resolve_capture_file(scene_dir, "") is None
     found = resolve_capture_file(scene_dir, "gpu_1")
     assert found == scene_dir / "gpu" / "gpu_1" / "capture.json"
+
+
+def test_store_sanitizes_windows_reserved_device_names():
+    reserved = (
+        "CON",
+        "con.txt",
+        "PRN",
+        "prn.log",
+        "AUX",
+        "NUL",
+        "COM1",
+        "com9.tmp",
+        "LPT1",
+        "lpt9.dat",
+    )
+    for name in reserved:
+        assert sanitize_component(name) == "capture", name
+        assert is_safe_component(name) is False, name
+    assert sanitize_component("console") == "console"
+    assert sanitize_component("COM10") == "COM10"
+    assert is_safe_component("console") is True
 
 
 def test_store_archive_writes_manifest_and_prefers_replay_for_detail(tmp_path):
@@ -1314,7 +1582,7 @@ def test_service_gpu_capture_archives_standalone_scene_and_exposes_report(tmp_pa
     assert (capture_dir / CAPTURE_BINARY_FILENAME).is_file()
     assert (capture_dir / CAPTURE_SIDECAR_FILENAME).is_file()
     assert (capture_dir / "replay.json").is_file()
-    assert entry["kind"] if "kind" in entry else True
+    assert entry["kind"] == "gpu"
     assert entry["path"] == f"gpu/{entry['name']}/capture.json"
     assert entry["api"] == "d3d11"
     assert entry["complete"] is True
@@ -1514,6 +1782,114 @@ def test_service_gpu_archive_failure_publishes_error_and_raises(tmp_path):
         event.kind == "error" and event.payload.get("scope") == "gpu"
         for event in events
     )
+
+
+def test_service_gpu_replay_failure_updates_manifest_warning_count(tmp_path):
+    source = write_capture_dir(tmp_path / "raw")
+    fake = _FakeGpuController(source)
+    fake.replay_error = GpuBridgeError("replay failed", code=4)
+    service = _make_service(tmp_path, fake)
+    exe = tmp_path / "game.exe"
+    exe.write_bytes(b"MZ")
+    capture = service.gpu_capture_desktop_frame(str(exe), "", options={"app": "demo"})
+    assert capture.complete is True
+    assert any("replay export failed" in warning for warning in capture.warnings)
+    assert len(capture.warnings) == 2
+    assert capture.summary["warning_count"] == 2
+    scene_dir = Path(service.store.report_dir) / capture.scene
+    manifest = load_manifest(scene_dir)
+    entry = manifest["captures"][0]
+    assert entry["name"] == capture.name
+    assert entry["warning_count"] == 2
+    assert entry["summary"]["warning_count"] == 2
+
+
+def test_service_gpu_cancel_during_wait_stops_and_emits_once(tmp_path):
+    controller, bridge, _events, exe, hook, out_dir, options = _controller_env(tmp_path)
+    service = _make_service(tmp_path, controller)
+    events = []
+    service.subscribe(lambda event: events.append(event))
+    ready = threading.Event()
+    bridge.on_trigger = lambda _session_id, _frames: ready.set()
+    cancel = threading.Event()
+    outcome = []
+
+    def run():
+        try:
+            service.gpu_capture_desktop_frame(
+                str(exe),
+                "",
+                frames=1,
+                timeout=5.0,
+                options=options,
+                cancel_event=cancel,
+            )
+        except BaseException as exc:  # pragma: no cover - asserted below
+            outcome.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert ready.wait(timeout=3.0)
+    cancel.set()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    assert outcome and isinstance(outcome[0], GpuBridgeError)
+    assert outcome[0].code == "cancelled"
+    assert [call[0] for call in bridge.calls] == ["start", "trigger", "stop"]
+    assert controller.active_sessions == []
+    failed = [
+        event
+        for event in events
+        if event.kind == "capture_progress"
+        and event.payload.get("scope") == "gpu"
+        and event.payload.get("phase") == "failed"
+    ]
+    errors = [
+        event
+        for event in events
+        if event.kind == "error" and event.payload.get("scope") == "gpu"
+    ]
+    assert len(failed) == 1
+    assert len(errors) == 1
+
+
+def test_service_pending_gpu_merge_failure_keeps_scene_for_retry(tmp_path, monkeypatch):
+    from perfcattle.application import service as service_module
+
+    source = write_capture_dir(tmp_path / "raw")
+    fake = _FakeGpuController(source)
+    service = _make_service(tmp_path, fake)
+    exe = tmp_path / "game.exe"
+    exe.write_bytes(b"MZ")
+    service._state = service_module._STATE_RUNNING
+    capture = service.gpu_capture_desktop_frame(
+        str(exe), "", options={"app": "demo"}
+    )
+    pending_scene = capture.scene
+    report_dir = Path(service.store.report_dir)
+    pending_dir = report_dir / pending_scene
+    dest_scene = "apm_retry_scene"
+    dest_dir = report_dir / dest_scene
+    dest_dir.mkdir()
+    service._state = service_module._STATE_IDLE
+
+    real_merge = service_module.merge_gpu_captures
+
+    def failing_merge(src, dst):
+        raise OSError("merge boom")
+
+    monkeypatch.setattr(service_module, "merge_gpu_captures", failing_merge)
+    service._merge_pending_gpu_scenes(dest_scene)
+    assert service._pending_gpu_scenes == [pending_scene]
+    assert pending_dir.is_dir()
+
+    monkeypatch.setattr(service_module, "merge_gpu_captures", real_merge)
+    service._merge_pending_gpu_scenes(dest_scene)
+    assert service._pending_gpu_scenes == []
+    assert not pending_dir.exists()
+    merged = list_gpu_report_captures(dest_dir)
+    assert len(merged) == 1
+    assert merged[0]["name"] == capture.name
 
 
 # --------------------------------------------------- optional real native e2e

@@ -174,11 +174,20 @@ class DesktopService(QObject):
         return self._core.gpu_stop_capture(session)
 
     def gpu_capture_desktop_frame(
-        self, exe, args="", frames=1, timeout=10.0, options=None
+        self,
+        exe,
+        args="",
+        frames=1,
+        timeout=10.0,
+        options=None,
+        cancel_event=None,
     ):
         self._require_open("gpu_capture_desktop_frame")
+        kwargs = {}
+        if cancel_event is not None:
+            kwargs["cancel_event"] = cancel_event
         result = self._core.gpu_capture_desktop_frame(
-            exe, args=args, frames=frames, timeout=timeout, options=options
+            exe, args=args, frames=frames, timeout=timeout, options=options, **kwargs
         )
         if self._closed:
             # close() ran while the GPU capture was in flight; best-effort

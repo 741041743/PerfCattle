@@ -244,7 +244,16 @@ class CtypesGpuLibrary:
                     self.path, exc
                 )
             ) from exc
-        self._configure()
+        try:
+            self._configure()
+        except GpuBridgeError:
+            raise
+        except Exception as exc:
+            detail = str(exc) or type(exc).__name__
+            raise GpuBridgeError(
+                "native GPU library '{}' is incompatible or missing required "
+                "exports: {}".format(self.path, detail)
+            ) from exc
 
     def _configure(self) -> None:
         lib = self._lib

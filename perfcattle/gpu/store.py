@@ -41,6 +41,17 @@ MANIFEST_VERSION = 1
 REPLAY_FILENAME = "replay.json"
 
 _SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_RESERVED_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {"COM{}".format(index) for index in range(1, 10)}
+    | {"LPT{}".format(index) for index in range(1, 10)}
+)
+
+
+def _is_reserved_device_name(name: str) -> bool:
+    """True for Windows reserved device names (with or without extension)."""
+    stem = str(name or "").split(".", 1)[0].strip().upper()
+    return stem in _RESERVED_DEVICE_NAMES
 
 
 def sanitize_component(value, fallback="capture") -> str:
@@ -48,7 +59,7 @@ def sanitize_component(value, fallback="capture") -> str:
     text = str(value or "").strip()
     text = _SAFE_COMPONENT_RE.sub("_", text)
     text = text.strip("._-")
-    if not text or text in (".", ".."):
+    if not text or text in (".", "..") or _is_reserved_device_name(text):
         return fallback
     return text[:80]
 
@@ -59,6 +70,8 @@ def is_safe_component(name) -> bool:
     if not name or name in (".", ".."):
         return False
     if any(char in name for char in "/\\:\0"):
+        return False
+    if _is_reserved_device_name(name):
         return False
     return True
 
@@ -422,6 +435,15 @@ def archive_gpu_capture(
                 )
             except Exception:
                 summary = {}
+        if isinstance(summary, dict) and summary:
+            capture_warnings = getattr(capture, "warnings", None)
+            if isinstance(capture_warnings, (list, tuple)):
+                summary = dict(summary)
+                try:
+                    recorded = int(summary.get("warning_count") or 0)
+                except (TypeError, ValueError):
+                    recorded = 0
+                summary["warning_count"] = max(recorded, len(capture_warnings))
         api = (
             getattr(capture, "api", "")
             or summary.get("api")

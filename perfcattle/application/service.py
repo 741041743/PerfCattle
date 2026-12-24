@@ -1946,6 +1946,7 @@ class PerfCattleService:
         frames=1,
         timeout=10.0,
         options=None,
+        cancel_event=None,
     ):
         """Run the full desktop GPU capture flow and archive the capture.
 
@@ -1972,6 +1973,7 @@ class PerfCattleService:
                 frames=frames,
                 timeout=timeout,
                 options=opts,
+                cancel_event=cancel_event,
             )
         except Exception as exc:
             self._publish_gpu_error_unless_emitted(
@@ -1995,6 +1997,11 @@ class PerfCattleService:
                     warnings = list(getattr(capture, "warnings", []) or [])
                     warnings.append("replay export failed: {}".format(exc))
                     capture.warnings = warnings
+                    summary = getattr(capture, "summary", None)
+                    if isinstance(summary, dict) and summary:
+                        updated_summary = dict(summary)
+                        updated_summary["warning_count"] = len(warnings)
+                        capture.summary = updated_summary
                 except Exception:
                     pass
             else:
@@ -2199,6 +2206,7 @@ class PerfCattleService:
             with self._lock:
                 self._pending_gpu_scenes.extend(pending)
             return
+        failed = []
         for pending_scene in pending:
             pending_dir = os.path.join(report_dir, pending_scene)
             if not os.path.isdir(pending_dir):
@@ -2213,4 +2221,10 @@ class PerfCattleService:
                     scene,
                     exc,
                 )
+                failed.append(pending_scene)
+        if failed:
+            with self._lock:
+                for pending_scene in failed:
+                    if pending_scene not in self._pending_gpu_scenes:
+                        self._pending_gpu_scenes.append(pending_scene)
 
