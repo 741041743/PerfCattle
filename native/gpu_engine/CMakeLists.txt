@@ -29,6 +29,38 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 include(CTest)
 enable_testing()
 
+if(ANDROID)
+  # Android native Vulkan capture layer. The layer chains to the platform
+  # loader/implementation and observes calls; see native/README.md.
+  add_library(VkLayer_perfcattle_capture SHARED
+    vulkan/vk_layer.cpp
+    vulkan/vk_capture_state.cpp
+    capture/capture_schema.cpp
+    capture/capture_writer.cpp
+  )
+  target_include_directories(VkLayer_perfcattle_capture PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan
+    ${CMAKE_CURRENT_SOURCE_DIR}/capture
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+  )
+  target_compile_options(VkLayer_perfcattle_capture PRIVATE
+    -Wall -Wextra -Wno-unused-parameter
+    -fvisibility=hidden -ffunction-sections -fdata-sections
+  )
+  target_link_options(VkLayer_perfcattle_capture PRIVATE
+    -Wl,--gc-sections
+  )
+  target_link_libraries(VkLayer_perfcattle_capture PRIVATE
+    vulkan
+    log
+  )
+  # Produced artifact: libVkLayer_perfcattle_capture.so
+  set_target_properties(VkLayer_perfcattle_capture PROPERTIES
+    OUTPUT_NAME "VkLayer_perfcattle_capture"
+  )
+  return()
+endif()
+
 # zig c++ does not receive -L from link_directories(), so resolve SDK import
 # libraries to absolute paths (see native/README.md).
 set(PC_WINSDK_LIB_DIR
@@ -58,6 +90,20 @@ target_include_directories(perfcattle_gpu_capture PUBLIC
 )
 target_link_libraries(perfcattle_gpu_capture PUBLIC
   perfcattle_gpu_common
+)
+
+# Platform-independent Vulkan capture recorder state (unit-tested on the host,
+# compiled into the Android layer as well).
+add_library(perfcattle_gpu_vulkan_state STATIC
+  vulkan/vk_capture_state.cpp
+)
+target_include_directories(perfcattle_gpu_vulkan_state PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/vulkan
+  ${CMAKE_CURRENT_SOURCE_DIR}/capture
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_link_libraries(perfcattle_gpu_vulkan_state PUBLIC
+  perfcattle_gpu_capture
 )
 
 add_library(perfcattle_gpu_control STATIC
@@ -163,6 +209,36 @@ target_link_libraries(d3d11_triangle PRIVATE
   ${D3DCOMPILER_LIB}
 )
 
+# Host-side Android adb control/deploy helpers (pure command plans plus an
+# injectable controller), compiled into Windows builds and the gpu_android CLI.
+add_library(perfcattle_gpu_android STATIC
+  android/android_control.cpp
+  android/android_deployer.cpp
+)
+target_include_directories(perfcattle_gpu_android PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/android
+  ${CMAKE_CURRENT_SOURCE_DIR}/capture
+  ${CMAKE_CURRENT_SOURCE_DIR}/replay
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_link_libraries(perfcattle_gpu_android PUBLIC
+  perfcattle_gpu_capture
+  perfcattle_gpu_common
+)
+
+add_executable(gpu_android
+  cli/gpu_android_main.cpp
+)
+target_include_directories(gpu_android PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/common
+)
+target_link_libraries(gpu_android PRIVATE
+  perfcattle_gpu_android
+  perfcattle_gpu_capture
+  perfcattle_gpu_common
+)
+
 # gpu_replay exports capture JSON through the static capture/replay libraries
 # and does not link perfcattle_gpu (or load its DLL).
 add_executable(gpu_replay
@@ -222,6 +298,27 @@ if(BUILD_TESTING)
   )
   add_test(NAME test_d3d11_records COMMAND test_d3d11_records)
 
+  add_executable(test_vulkan_records
+    tests/test_vulkan_records.cpp
+  )
+  target_link_libraries(test_vulkan_records PRIVATE
+    perfcattle_gpu_vulkan_state
+    perfcattle_gpu_capture
+    GTest::gtest_main
+  )
+  add_test(NAME test_vulkan_records COMMAND test_vulkan_records)
+
+  add_executable(test_android_deployer
+    tests/test_android_deployer.cpp
+  )
+  target_link_libraries(test_android_deployer PRIVATE
+    perfcattle_gpu_android
+    perfcattle_gpu_capture
+    perfcattle_gpu_common
+    GTest::gtest_main
+  )
+  add_test(NAME test_android_deployer COMMAND test_android_deployer)
+
   add_executable(test_d3d11_hooks
     tests/test_d3d11_hooks.cpp
     d3d11/d3d11_proxy_device.cpp
@@ -270,6 +367,7 @@ if(BUILD_TESTING)
   endfunction()
 
   pc_add_cli_contract_test(gpu_replay_version gpu_replay version)
+  pc_add_cli_contract_test(gpu_android_version gpu_android version)
   pc_add_cli_contract_test(gpu_capture_probe_d3d11 gpu_capture probe)
   pc_add_cli_contract_test(gpu_capture_rejects_unknown_args gpu_capture invalid)
   pc_add_cli_contract_test(gpu_capture_rejects_invalid_numbers gpu_capture

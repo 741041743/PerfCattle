@@ -1,0 +1,603 @@
+# -*- encoding: utf-8 -*-
+"""Tests for the Android Vulkan capture controller (no device required)."""
+from __future__ import annotations
+
+import json
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from perfcattle.gpu.android_controller import (
+    ANDROID_CAPTURE_PROPS,
+    ANDROID_GPU_DEBUG_SETTINGS,
+    AndroidGpuCapture,
+    AndroidGpuController,
+    AndroidGpuError,
+    GPU_ANDROID_LAYER_NAME,
+    GPU_ANDROID_LAYER_PACKAGE,
+)
+from perfcattle.gpu.schema import load_capture_json, validate_capture
+
+SERIAL = "R5CX21L23NE"
+PACKAGE = "com.perfcattle.vulkantest"
+REMOTE_DIR = "/data/user/0/com.perfcattle.vulkantest/files/perfcattle"
+
+
+@dataclass
+class Result:
+    returncode: int
+    stdout: bytes | str = b""
+    stderr: bytes | str = b""
+
+
+def _document(**overrides):
+    doc = {
+        "format": "perfcattle-gpu-capture",
+        "format_version": 1,
+        "api": "vulkan",
+        "adapter": {
+            "vendor_id": 20803,
+            "device_id": 1124406273,
+            "description": "Adreno (TM) 750",
+        },
+        "frame": {"index": 0, "begin_ns": 1000, "end_ns": 250000},
+        "resources": [
+            {"id": 1, "kind": "swapchain", "name": "swapchain", "width": 2340, "height": 1080},
+            {"id": 2, "kind": "image", "name": "swapchain_image_0", "width": 2340, "height": 1080},
+            {"id": 3, "kind": "buffer", "name": "buffer", "length": 24},
+            {"id": 4, "kind": "pipeline", "name": "graphics_pipeline"},
+        ],
+        "events": [
+            {"index": 0, "kind": "acquire", "name": "AcquireNextImageKHR", "timestamp_ns": 1000, "details": {}},
+            {"index": 1, "kind": "render_pass", "name": "BeginRenderPass", "timestamp_ns": 2000, "details": {}},
+            {"index": 2, "kind": "draw", "name": "Draw", "timestamp_ns": 3000, "details": {"vertex_count": 3}},
+            {"index": 3, "kind": "present", "name": "QueuePresentKHR", "timestamp_ns": 4000, "details": {}},
+        ],
+        "warnings": [],
+        "complete": True,
+    }
+    doc.update(overrides)
+    return doc
+
+
+PCCAP_BYTES = b"PCGPUCAP" + (1).to_bytes(4, "little") + (2).to_bytes(4, "little") + b"\x00" * 32
+
+
+_DEFAULT = object()
+
+
+class FakeAdb:
+    """Stateful fake adb backend that records every invocation."""
+
+    def __init__(
+        self,
+        serial=SERIAL,
+        *,
+        devices=None,
+        sdk="36",
+        abi="arm64-v8a",
+        model="SM-S9260",
+        release="16",
+        vkjson=_DEFAULT,
+        capture_document=_DEFAULT,
+        pccap=PCCAP_BYTES,
+        json_ready_after=1,
+        fail=None,
+        install_output="Success",
+        install_rc=0,
+        setting_delete_ignores=(),
+        prop_clear_ignores=(),
+    ):
+        self.serial = serial
+        self.devices = devices if devices is not None else [serial]
+        self.props = {
+            "ro.build.version.sdk": sdk,
+            "ro.product.cpu.abi": abi,
+            "ro.product.model": model,
+            "ro.build.version.release": release,
+        }
+        self.vkjson = vkjson if vkjson is not _DEFAULT else json.dumps({
+            "devices": [{
+                "properties": {
+                    "deviceName": "Adreno (TM) 750",
+                    "vendorID": 20803.0,
+                    "deviceID": 1124406273.0,
+                }
+            }]
+        })
+        self.capture_document = capture_document if capture_document is not _DEFAULT else _document()
+        self.pccap = pccap
+        self.json_ready_after = json_ready_after
+        self.json_poll_count = 0
+        self.fail = fail or (lambda args, command: None)
+        self.install_output = install_output
+        self.install_rc = install_rc
+        self.setting_delete_ignores = set(setting_delete_ignores)
+        self.prop_clear_ignores = set(prop_clear_ignores)
+        self.settings = {}
+        self.custom_props = {}
+        self.calls = []
+        self.force_stops = []
+        self.started = []
+        self.installed = []
+        self.mkdirs = []
+        self.removed = []
+        self.pulled_capture_dir = None
+        self.timeouts = []
+
+    # -- helpers ---------------------------------------------------------
+    @staticmethod
+    def _decode(value):
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace")
+        return str(value)
+
+    def _device_output(self):
+        lines = ["List of devices attached"]
+        for item in self.devices:
+            if isinstance(item, tuple):
+                serial, state = item
+            else:
+                serial, state = item, "device"
+            lines.append(f"{serial}\t{state}")
+        return "\n".join(lines) + "\n"
+
+    def _files(self):
+        return {
+            f"{REMOTE_DIR}/capture.json": json.dumps(self.capture_document).encode(),
+            f"{REMOTE_DIR}/capture.pccap": self.pccap,
+        }
+
+    def __call__(self, args, timeout=None):
+        args = list(args)
+        self.calls.append(args)
+        self.timeouts.append(timeout)
+        text = " ".join(args)
+        forced = self.fail(args, text)
+        if forced is not None:
+            return forced
+        if args[0] != "adb":
+            return Result(127, "", f"not adb: {args}")
+        rest = args[1:]
+        if not rest:
+            return Result(1, "", "no args")
+        if rest[0] == "devices":
+            return Result(0, self._device_output(), "")
+        serial = None
+        if rest[0] == "-s":
+            if len(rest) < 2:
+                return Result(1, "", "missing serial")
+            serial = rest[1]
+            rest = rest[2:]
+        if serial is not None and serial not in self.devices and not any(
+            isinstance(item, tuple) and item[0] == serial for item in self.devices
+        ):
+            return Result(1, "", f"device '{serial}' not found")
+        if not rest:
+            return Result(1, "", "no command")
+        verb = rest[0]
+        if verb == "install":
+            path = rest[-1]
+            self.installed.append(path)
+            if self.install_rc != 0:
+                return Result(self.install_rc, "", "Failure [INSTALL_FAILED_INVALID_APK]")
+            return Result(0, self.install_output, "")
+        if verb == "exec-out":
+            command = rest[1] if len(rest) > 1 else ""
+            if "run-as" in command and "cat" in command:
+                if "capture.pccap" in command:
+                    return Result(0, self.pccap, "")
+                if "capture.json" in command:
+                    return Result(0, json.dumps(self.capture_document).encode(), "")
+            return Result(1, b"", b"unsupported exec-out")
+        if verb == "shell":
+            command = rest[1] if len(rest) > 1 else " ".join(rest[1:])
+            return self._shell(command)
+        return Result(1, "", f"unsupported adb verb: {verb}")
+
+    def _shell(self, command):
+        parts = command.split()
+        if not parts:
+            return Result(1, "", "empty shell command")
+        if parts[0] == "getprop":
+            name = parts[1] if len(parts) > 1 else ""
+            return Result(0, self.props.get(name, "") + "\n", "")
+        if parts[0] == "setprop":
+            name = parts[1] if len(parts) > 1 else ""
+            raw = parts[2] if len(parts) > 2 else ""
+            value = "" if raw in ("''", '""') else " ".join(parts[2:])
+            if name in self.prop_clear_ignores and value == "":
+                continue_val = self.custom_props.get(name, "stale")
+                self.custom_props[name] = continue_val
+                return Result(0, "", "")
+            self.custom_props[name] = value
+            return Result(0, "", "")
+        if parts[0] == "settings":
+            if len(parts) >= 4 and parts[1] == "put" and parts[2] == "global":
+                self.settings[parts[3]] = " ".join(parts[4:])
+                return Result(0, "", "")
+            if len(parts) >= 4 and parts[1] == "delete" and parts[2] == "global":
+                key = parts[3]
+                if key not in self.setting_delete_ignores:
+                    self.settings.pop(key, None)
+                return Result(0, "", "")
+            if len(parts) >= 4 and parts[1] == "get" and parts[2] == "global":
+                return Result(0, self.settings.get(parts[3], "null") + "\n", "")
+            return Result(1, "", f"bad settings command: {command}")
+        if parts[0] == "cmd" and len(parts) > 2 and parts[1] == "gpu" and parts[2] == "vkjson":
+            if self.vkjson is None:
+                return Result(1, "", "gpu service unavailable")
+            return Result(0, self.vkjson, "")
+        if parts[0] == "run-as":
+            pkg = parts[1] if len(parts) > 1 else ""
+            remainder = parts[2:]
+            if not remainder:
+                return Result(1, "", "missing run-as command")
+            sub = remainder[0]
+            if sub == "mkdir":
+                target = remainder[-1]
+                self.mkdirs.append((pkg, target))
+                return Result(0, "", "")
+            if sub == "rm":
+                self.removed.append((pkg, remainder[1:]))
+                return Result(0, "", "")
+            if sub == "cat":
+                target = remainder[1] if len(remainder) > 1 else ""
+                if target.endswith("capture.json"):
+                    self.json_poll_count += 1
+                    if self.json_poll_count < self.json_ready_after:
+                        return Result(1, b"", b"cat: capture.json: No such file or directory")
+                    return Result(0, json.dumps(self.capture_document).encode(), "")
+                if target.endswith("capture.pccap"):
+                    return Result(0, self.pccap, "")
+                return Result(1, b"", b"No such file")
+            return Result(1, "", f"unsupported run-as command: {command}")
+        if parts[0] == "am":
+            if len(parts) > 1 and parts[1] == "force-stop":
+                self.force_stops.append(parts[2] if len(parts) > 2 else "")
+                return Result(0, "", "")
+            if len(parts) > 1 and parts[1] == "start":
+                self.started.append(command)
+                return Result(0, "Starting: Intent { cmp=com.perfcattle.vulkantest/android.app.NativeActivity }", "")
+        return Result(1, "", f"unsupported shell command: {command}")
+
+
+@pytest.fixture
+def apks(tmp_path):
+    layer = tmp_path / "perfcattle-gpulayer.apk"
+    app = tmp_path / "perfcattle-vulkantest.apk"
+    layer.write_bytes(b"layer-apk")
+    app.write_bytes(b"app-apk")
+    return layer, app
+
+
+def make_controller(fake, **kwargs):
+    return AndroidGpuController(runner=fake, sleep=lambda _s: None, **kwargs)
+
+
+def _assert_cleanup_ran(fake):
+    for key in ANDROID_GPU_DEBUG_SETTINGS:
+        assert key not in fake.settings, key
+    for prop in ANDROID_CAPTURE_PROPS:
+        assert fake.custom_props.get(prop, "") == "", prop
+    assert PACKAGE in fake.force_stops
+
+
+# --------------------------------------------------------------- probe
+
+
+def test_probe_parses_device_and_vulkan_info():
+    fake = FakeAdb()
+    controller = make_controller(fake)
+    info = controller.probe()
+
+    assert info["serial"] == SERIAL
+    assert info["online"] is True
+    assert info["sdk_version"] == 36
+    assert info["android_version"] == "16"
+    assert info["abi"] == "arm64-v8a"
+    assert info["model"] == "SM-S9260"
+    assert info["vulkan_supported"] is True
+    assert info["vulkan_device"] == "Adreno (TM) 750"
+    assert info["vendor_id"] == 20803
+    assert info["device_id"] == 1124406273
+    joined = [" ".join(call) for call in fake.calls]
+    assert any("devices" in call for call in joined)
+    assert any("getprop ro.build.version.sdk" in call for call in joined)
+    assert any("cmd gpu vkjson" in call for call in joined)
+
+
+def test_probe_reports_vulkan_unavailable_without_failing():
+    fake = FakeAdb(vkjson=None)
+    info = make_controller(fake).probe(SERIAL)
+    assert info["online"] is True
+    assert info["vulkan_supported"] is False
+    assert info["vulkan_device"] == ""
+
+
+def test_probe_errors_for_no_device_multiple_devices_and_offline():
+    with pytest.raises(AndroidGpuError, match="no Android device"):
+        make_controller(FakeAdb(devices=[])).probe()
+
+    with pytest.raises(AndroidGpuError, match="multiple Android devices"):
+        make_controller(FakeAdb(devices=["A", "B"])).probe()
+
+    offline = FakeAdb(devices=[(SERIAL, "offline")])
+    with pytest.raises(AndroidGpuError, match="offline|not available|online"):
+        make_controller(offline).probe()
+
+    with pytest.raises(AndroidGpuError, match="not connected|online"):
+        make_controller(FakeAdb(devices=["OTHER"])).probe(SERIAL)
+
+
+def test_probe_wraps_missing_adb_executable():
+    def boom(args, timeout=None):
+        raise FileNotFoundError("adb not found")
+
+    controller = AndroidGpuController(runner=boom, sleep=lambda _s: None)
+    with pytest.raises(AndroidGpuError, match="adb"):
+        controller.probe()
+
+
+# --------------------------------------------------------------- deploy
+
+
+def test_deploy_layer_installs_and_checks_success(tmp_path):
+    fake = FakeAdb()
+    layer = tmp_path / "perfcattle-gpulayer.apk"
+    layer.write_bytes(b"apk")
+    result = make_controller(fake).deploy_layer(SERIAL, layer)
+    assert result["installed"] is True
+    assert ["adb", "-s", SERIAL, "install", "-r", "-t", str(layer)] in fake.calls
+
+
+def test_deploy_layer_rejects_missing_file_and_install_failure(tmp_path):
+    fake = FakeAdb()
+    controller = make_controller(fake)
+    with pytest.raises(AndroidGpuError, match="not found"):
+        controller.deploy_layer(SERIAL, tmp_path / "missing.apk")
+
+    layer = tmp_path / "layer.apk"
+    layer.write_bytes(b"apk")
+    failing = FakeAdb(install_rc=1)
+    with pytest.raises(AndroidGpuError, match="install failed"):
+        make_controller(failing).deploy_layer(SERIAL, layer)
+
+    bad_output = FakeAdb(install_output="Failure [INSTALL_FAILED_TEST_ONLY]")
+    bad_output.install_rc = 0
+    with pytest.raises(AndroidGpuError, match="install failed"):
+        make_controller(bad_output).deploy_layer(SERIAL, layer)
+
+
+# --------------------------------------------------------------- capture
+
+
+def test_capture_end_to_end_builds_commands_validates_and_cleans_up(tmp_path, apks):
+    layer, app = apks
+    fake = FakeAdb(json_ready_after=2)
+    out = tmp_path / "out"
+    controller = make_controller(fake)
+
+    result = controller.capture(
+        SERIAL, PACKAGE, layer, out, app_apk=app, frames=2, timeout=5.0
+    )
+
+    assert isinstance(result, AndroidGpuCapture)
+    assert result.complete is True
+    assert result.api == "vulkan"
+    assert result.summary["draw_count"] == 1
+    assert result.summary["event_counts"]["present"] == 1
+    assert result.summary["resource_counts"]["swapchain"] == 1
+    assert result.capture_dir == str(out)
+    assert result.json_path == str(out / "capture.json")
+    assert (out / "capture.pccap").read_bytes() == PCCAP_BYTES
+    loaded = load_capture_json(out / "capture.json")
+    assert validate_capture(loaded) == []
+    assert result.cleanup["ok"] is True
+    assert result.warnings == []
+
+    joined = [" ".join(call) for call in fake.calls]
+    has = lambda needle: any(needle in call for call in joined)
+    assert any("install -r -t" in call and str(layer) in call for call in joined)
+    assert any("install -r -t" in call and str(app) in call for call in joined)
+    assert has(f"shell run-as {PACKAGE} mkdir -p files/perfcattle")
+    assert has(f"shell run-as {PACKAGE} rm -f")
+    assert has("settings put global enable_gpu_debug_layers 1")
+    assert has(f"settings put global gpu_debug_app {PACKAGE}")
+    assert has(f"settings put global gpu_debug_layers {GPU_ANDROID_LAYER_NAME}")
+    assert has(f"settings put global gpu_debug_layer_app {GPU_ANDROID_LAYER_PACKAGE}")
+    assert has(f"setprop debug.perfcattle.capture_dir {REMOTE_DIR}")
+    assert has("setprop debug.perfcattle.frames 2")
+    assert has(f"am force-stop {PACKAGE}")
+    assert has(f"am start -n {PACKAGE}/android.app.NativeActivity")
+    assert any("exec-out run-as" in call and "capture.pccap" in call for call in joined)
+    assert any("run-as" in call and f"cat {REMOTE_DIR}/capture.json" in call for call in joined)
+    _assert_cleanup_ran(fake)
+    # Cleanup verified by reading back settings/props.
+    assert any(f"settings get global {key}" in call for call in joined for key in ANDROID_GPU_DEBUG_SETTINGS)
+    assert any("getprop debug.perfcattle.capture_dir" in call for call in joined)
+    assert any("getprop debug.perfcattle.frames" in call for call in joined)
+    # Binary pull uses exec-out and is not decoded.
+    exec_out = [c for c in fake.calls if len(c) > 3 and c[3] == "exec-out"]
+    assert exec_out
+
+
+def test_capture_auto_detects_single_device_and_validates_frames(tmp_path, apks):
+    layer, _app = apks
+    fake = FakeAdb()
+    controller = make_controller(fake)
+    result = controller.capture(None, PACKAGE, layer, tmp_path / "out", timeout=5.0)
+    assert result.complete is True
+    for bad in (0, -1, True, "1", 1.5, None):
+        with pytest.raises((ValueError, AndroidGpuError)):
+            controller.capture(SERIAL, PACKAGE, layer, tmp_path / "bad", frames=bad)
+    with pytest.raises((ValueError, AndroidGpuError)):
+        controller.capture(SERIAL, PACKAGE, layer, tmp_path / "bad", timeout=0)
+
+
+def test_capture_timeout_raises_and_cleans_up(tmp_path, apks):
+    layer, _app = apks
+    fake = FakeAdb(json_ready_after=10_000)
+    fake.fail = lambda args, text: (
+        Result(1, b"", b"No such file or directory")
+        if "cat files/perfcattle/capture.json" in text
+        else None
+    )
+    controller = make_controller(fake, clock=lambda: 0.0)
+    # clock stays at 0 -> force an immediate deadline with timeout=0? Use a
+    # stepping clock instead so the poll loop times out after a few iterations.
+    ticks = iter([0.0, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 10.0])
+
+    def clock():
+        return next(ticks, 10.0)
+
+    controller = AndroidGpuController(runner=fake, sleep=lambda _s: None, clock=clock)
+    with pytest.raises(AndroidGpuError, match="timed out") as excinfo:
+        controller.capture(SERIAL, PACKAGE, layer, tmp_path / "out", timeout=0.05)
+
+    assert excinfo.value.stage == "capture"
+    assert excinfo.value.cleanup["ok"] is True
+    _assert_cleanup_ran(fake)
+
+
+def test_capture_cancel_event_raises_and_cleans_up(tmp_path, apks):
+    layer, _app = apks
+    cancel = threading.Event()
+    fake = FakeAdb(json_ready_after=10_000)
+    fake.fail = lambda args, text: (
+        Result(1, b"", b"No such file or directory")
+        if "cat files/perfcattle/capture.json" in text
+        else None
+    )
+    controller = make_controller(fake, clock=lambda: 0.0)
+    controller.sleep = lambda _s: cancel.set()
+    cancel.set()
+    with pytest.raises(AndroidGpuError, match="cancelled|canceled") as excinfo:
+        controller.capture(
+            SERIAL, PACKAGE, layer, tmp_path / "out", timeout=5.0, cancel_event=cancel
+        )
+    assert excinfo.value.cleanup["ok"] is True
+    _assert_cleanup_ran(fake)
+
+
+def test_capture_adb_failure_cleans_up_partial_settings(tmp_path, apks):
+    layer, _app = apks
+    fake = FakeAdb()
+    fake.fail = lambda args, text: (
+        Result(1, "", "settings provider unavailable")
+        if "settings put global gpu_debug_layers " in text
+        else None
+    )
+    controller = make_controller(fake)
+    with pytest.raises(AndroidGpuError, match="settings provider unavailable") as excinfo:
+        controller.capture(SERIAL, PACKAGE, layer, tmp_path / "out", timeout=5.0)
+    assert excinfo.value.stage == "settings"
+    assert excinfo.value.cleanup["ok"] is True
+    # Settings set before the failure are still cleaned up.
+    _assert_cleanup_ran(fake)
+    assert "enable_gpu_debug_layers" not in fake.settings
+    assert "gpu_debug_app" not in fake.settings
+
+
+def test_capture_invalid_sidecar_times_out_with_cleanup(tmp_path, apks):
+    layer, _app = apks
+    bad = _document(format="wrong-format")
+    fake = FakeAdb(capture_document=bad)
+    ticks = iter([0.0, 0.02, 0.04, 0.06, 0.08, 0.1, 10.0])
+    controller = AndroidGpuController(
+        runner=fake, sleep=lambda _s: None, clock=lambda: next(ticks, 10.0)
+    )
+    with pytest.raises(AndroidGpuError, match="timed out|invalid") as excinfo:
+        controller.capture(SERIAL, PACKAGE, layer, tmp_path / "out", timeout=0.05)
+    assert excinfo.value.cleanup["ok"] is True
+    _assert_cleanup_ran(fake)
+
+
+def test_capture_invalid_pccap_magic_raises_and_cleans_up(tmp_path, apks):
+    layer, _app = apks
+    fake = FakeAdb(pccap=b"NOT-A-CAPTURE")
+    controller = make_controller(fake)
+    with pytest.raises(AndroidGpuError, match="invalid capture") as excinfo:
+        controller.capture(SERIAL, PACKAGE, layer, tmp_path / "out", timeout=5.0)
+    assert excinfo.value.cleanup["ok"] is True
+    _assert_cleanup_ran(fake)
+
+
+def test_capture_invalid_schema_raises_and_cleans_up(tmp_path, apks):
+    layer, _app = apks
+    bad = _document(events="not-a-list")
+    fake = FakeAdb(capture_document=bad)
+    ticks = iter([0.0, 0.02, 0.04, 0.06, 0.08, 0.1, 10.0])
+    controller = AndroidGpuController(
+        runner=fake, sleep=lambda _s: None, clock=lambda: next(ticks, 10.0)
+    )
+    with pytest.raises(AndroidGpuError, match="timed out|invalid") as excinfo:
+        controller.capture(SERIAL, PACKAGE, layer, tmp_path / "out", timeout=0.05)
+    assert excinfo.value.cleanup["ok"] is True
+    _assert_cleanup_ran(fake)
+
+
+def test_capture_cleanup_failure_is_reported_without_hiding_success_or_error(
+    tmp_path, apks
+):
+    layer, _app = apks
+    sticky = FakeAdb(setting_delete_ignores={"gpu_debug_app"})
+    controller = make_controller(sticky)
+    result = controller.capture(SERIAL, PACKAGE, layer, tmp_path / "out", timeout=5.0)
+    assert result.complete is True
+    assert result.cleanup["ok"] is False
+    assert any("gpu_debug_app" in err for err in result.cleanup["errors"])
+    assert any("cleanup" in warning for warning in result.warnings)
+
+    sticky_timeout = FakeAdb(
+        json_ready_after=10_000, setting_delete_ignores={"gpu_debug_layers"}
+    )
+    sticky_timeout.fail = lambda args, text: (
+        Result(1, b"", b"No such file or directory")
+        if "cat files/perfcattle/capture.json" in text
+        else None
+    )
+    ticks = iter([0.0, 0.02, 0.04, 0.06, 10.0])
+    failing = AndroidGpuController(
+        runner=sticky_timeout, sleep=lambda _s: None, clock=lambda: next(ticks, 10.0)
+    )
+    with pytest.raises(AndroidGpuError, match="timed out") as excinfo:
+        failing.capture(SERIAL, PACKAGE, layer, tmp_path / "out2", timeout=0.05)
+    assert "timed out" in str(excinfo.value)
+    assert excinfo.value.cleanup["ok"] is False
+    assert any("cleanup" in str(excinfo.value) for _ in [0])
+    assert any("gpu_debug_layers" in err for err in excinfo.value.cleanup["errors"])
+
+
+def test_capture_missing_apks_and_unsafe_package(tmp_path):
+    fake = FakeAdb()
+    controller = make_controller(fake)
+    with pytest.raises(AndroidGpuError, match="not found"):
+        controller.capture(SERIAL, PACKAGE, tmp_path / "missing.apk", tmp_path / "out")
+    with pytest.raises((ValueError, AndroidGpuError), match="package|invalid"):
+        controller.capture(SERIAL, "bad pkg; rm -rf /", tmp_path / "x.apk", tmp_path / "out")
+
+
+def test_cleanup_is_idempotent_and_tolerates_adb_failures():
+    fake = FakeAdb()
+    fake.settings = {k: "value" for k in ANDROID_GPU_DEBUG_SETTINGS}
+    fake.custom_props = {p: "value" for p in ANDROID_CAPTURE_PROPS}
+    controller = make_controller(fake)
+
+    first = controller.cleanup(SERIAL, PACKAGE)
+    second = controller.cleanup(SERIAL, PACKAGE)
+    assert first["ok"] is True
+    assert second["ok"] is True
+    assert first["verified"]["settings"] == {k: "null" for k in ANDROID_GPU_DEBUG_SETTINGS}
+    assert first["verified"]["props"] == {p: "" for p in ANDROID_CAPTURE_PROPS}
+    _assert_cleanup_ran(fake)
+
+    def fail_all(args, timeout=None):
+        raise OSError("adb disappeared")
+
+    broken = AndroidGpuController(runner=fail_all, sleep=lambda _s: None)
+    result = broken.cleanup(SERIAL, PACKAGE)
+    assert result["ok"] is False
+    assert result["errors"]

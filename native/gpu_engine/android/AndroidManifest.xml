@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug-only APK that ships libVkLayer_perfcattle_capture.so so the Android
+     Vulkan loader can discover the layer via the gpu_debug_layer_app setting. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.perfcattle.gpulayer"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="35" />
+
+    <application
+        android:hasCode="false"
+        android:debuggable="true"
+        android:extractNativeLibs="true" />
+</manifest>

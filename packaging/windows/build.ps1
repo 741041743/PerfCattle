@@ -13,6 +13,8 @@
 # Parameters:
 #   -SkipNativeBuild   Reuse existing native/build binaries
 #   -SkipSmoke         Skip launching the packaged --self-test
+#   -BuildAndroidLayer Build Android Vulkan layer/test APKs via the NDK/SDK
+#                      and copy them into dist/android (requires NDK + SDK)
 #   -Configuration     CMake build type (default: Release)
 #
 # This script never signs the executable. Signing with signtool is a release
@@ -21,6 +23,7 @@
 param(
     [switch]$SkipNativeBuild,
     [switch]$SkipSmoke,
+    [switch]$BuildAndroidLayer,
     [string]$Configuration = "Release"
 )
 
@@ -35,7 +38,8 @@ $NativeBinaries = @(
     'perfcattle_gpu.dll',
     'perfcattle_gpu_hook.dll',
     'gpu_capture.exe',
-    'gpu_replay.exe'
+    'gpu_replay.exe',
+    'gpu_android.exe'
 )
 
 function Fail {
@@ -202,6 +206,39 @@ try {
         }
     }
 
+    # ------------------------------------------------------- Android artifacts
+    if ($BuildAndroidLayer) {
+        $androidScript = Join-Path $RepoRoot 'native\gpu_engine\android\build_android.ps1'
+        if (-not (Test-Path -LiteralPath $androidScript -PathType Leaf)) {
+            Fail "Android build script missing: $androidScript"
+        }
+        Write-Host "`n-- Building Android Vulkan layer artifacts"
+        $previous = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $androidScript -Configuration $Configuration
+            $androidExit = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $previous
+        }
+        if ($androidExit -ne 0) { Fail "Android layer build failed (exit $androidExit)" }
+        $androidOut = Join-Path $NativeBuildDir 'android'
+        $androidDist = Join-Path $DistDir 'android'
+        New-Item -ItemType Directory -Force -Path $androidDist | Out-Null
+        foreach ($artifact in @('perfcattle-gpulayer.apk', 'perfcattle-vulkantest.apk', 'VkLayer_perfcattle_capture.so')) {
+            $source = Join-Path $androidOut $artifact
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+                Fail "Android artifact missing: $source"
+            }
+            Copy-Item -LiteralPath $source -Destination (Join-Path $androidDist $artifact) -Force
+        }
+        Write-Host "-- Android artifacts copied to $androidDist"
+    }
+    else {
+        Write-Host "`n-- Skipping Android layer artifacts (pass -BuildAndroidLayer to build with NDK/SDK)"
+    }
+
     # ---------------------------------------------------------- Python / PyInstaller
     $python = Find-Python
     $pyInstallerProbe = Invoke-NativeCapture -FilePath $python -Arguments @('-m', 'PyInstaller', '--version')
@@ -240,6 +277,7 @@ try {
         (Join-Path $internalDir 'native\gpu_engine\perfcattle_gpu_hook.dll'),
         (Join-Path $internalDir 'native\gpu_engine\gpu_capture.exe'),
         (Join-Path $internalDir 'native\gpu_engine\gpu_replay.exe'),
+        (Join-Path $internalDir 'native\gpu_engine\gpu_android.exe'),
         (Join-Path $internalDir 'perfcattle\assets\adb\windows\adb.exe'),
         (Join-Path $internalDir 'perfcattle\assets\unity\PerfCattleCapture.cs'),
         (Join-Path $internalDir 'perfcattle\assets\report_template\android.html'),

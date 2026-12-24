@@ -24,6 +24,7 @@ NATIVE_BINARIES = (
     "perfcattle_gpu_hook.dll",
     "gpu_capture.exe",
     "gpu_replay.exe",
+    "gpu_android.exe",
 )
 
 # ---------------------------------------------------------------- binaries

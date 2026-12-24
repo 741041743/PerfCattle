@@ -1,0 +1,224 @@
+#include "perfcattle_gpu.h"
+
+#include "android_control.h"
+#include "android_deployer.h"
+
+#include <nlohmann/json.hpp>
+
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+const char* kUsage =
+    "usage: gpu_android probe [--serial S] [--adb PATH]\n"
+    "       gpu_android capture --package P --layer-apk APK --output DIR\n"
+    "              [--app-apk APK] [--serial S] [--frames N]\n"
+    "              [--timeout-seconds N] [--activity NAME] [--adb PATH]\n"
+    "       gpu_android cleanup --package P [--serial S] [--adb PATH]\n";
+
+bool parse_u32(const std::string& text, uint32_t* out) {
+  if (text.empty()) {
+    return false;
+  }
+  uint64_t value = 0;
+  for (char ch : text) {
+    if (ch < '0' || ch > '9') {
+      return false;
+    }
+    value = value * 10u + static_cast<uint64_t>(ch - '0');
+    if (value > 0xFFFFFFFFull) {
+      return false;
+    }
+  }
+  *out = static_cast<uint32_t>(value);
+  return true;
+}
+
+bool parse_double(const std::string& text, double* out) {
+  if (text.empty()) {
+    return false;
+  }
+  char* end = nullptr;
+  const double value = std::strtod(text.c_str(), &end);
+  if (end == text.c_str() || *end != '\0' || !std::isfinite(value) || value <= 0.0) {
+    return false;
+  }
+  *out = value;
+  return true;
+}
+
+int probe_command(int argc, char** argv) {
+  std::string serial;
+  std::string adb = "adb";
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--serial" && i + 1 < argc) {
+      serial = argv[++i];
+    } else if (arg == "--adb" && i + 1 < argc) {
+      adb = argv[++i];
+    } else {
+      std::cerr << "gpu_android: unknown argument: " << arg << "\n" << kUsage;
+      return 2;
+    }
+  }
+  perfcattle::AndroidAdbController controller(adb);
+  const perfcattle::AndroidProbeResult probe = controller.Probe(serial);
+  nlohmann::json out = {
+      {"ok", probe.ok},
+      {"serial", probe.serial},
+      {"sdk_version", probe.sdk_version},
+      {"android_version", probe.android_version},
+      {"abi", probe.abi},
+      {"model", probe.model},
+      {"vulkan_supported", probe.vulkan_supported},
+      {"vulkan_device", probe.vulkan_device},
+      {"vendor_id", probe.vendor_id},
+      {"device_id", probe.device_id},
+      {"error", probe.error},
+  };
+  std::cout << out.dump(2) << "\n";
+  return probe.ok ? 0 : 1;
+}
+
+int cleanup_command(int argc, char** argv) {
+  std::string serial;
+  std::string adb = "adb";
+  std::string package;
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--serial" && i + 1 < argc) {
+      serial = argv[++i];
+    } else if (arg == "--adb" && i + 1 < argc) {
+      adb = argv[++i];
+    } else if (arg == "--package" && i + 1 < argc) {
+      package = argv[++i];
+    } else {
+      std::cerr << "gpu_android: unknown argument: " << arg << "\n" << kUsage;
+      return 2;
+    }
+  }
+  if (!perfcattle::IsValidAndroidPackage(package)) {
+    std::cerr << "gpu_android: --package is required and must be a valid package name\n"
+              << kUsage;
+    return 2;
+  }
+  perfcattle::AndroidAdbController controller(adb);
+  const perfcattle::AndroidCleanupResult cleanup = controller.Cleanup(serial, package);
+  nlohmann::json out = {
+      {"ok", cleanup.ok},
+      {"executed", cleanup.executed},
+      {"serial", cleanup.serial},
+      {"package", cleanup.package},
+      {"errors", cleanup.errors},
+      {"verified_settings", cleanup.verified_settings},
+      {"verified_properties", cleanup.verified_properties},
+  };
+  std::cout << out.dump(2) << "\n";
+  return cleanup.ok ? 0 : 1;
+}
+
+int capture_command(int argc, char** argv) {
+  perfcattle::AndroidCaptureOptions options;
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--serial" && i + 1 < argc) {
+      options.serial = argv[++i];
+    } else if (arg == "--adb" && i + 1 < argc) {
+      options.adb = argv[++i];
+    } else if (arg == "--package" && i + 1 < argc) {
+      options.package = argv[++i];
+    } else if (arg == "--layer-apk" && i + 1 < argc) {
+      options.layer_apk = argv[++i];
+    } else if (arg == "--app-apk" && i + 1 < argc) {
+      options.app_apk = argv[++i];
+    } else if (arg == "--output" && i + 1 < argc) {
+      options.output_dir = argv[++i];
+    } else if (arg == "--activity" && i + 1 < argc) {
+      options.activity = argv[++i];
+    } else if (arg == "--remote-dir" && i + 1 < argc) {
+      options.remote_dir = argv[++i];
+    } else if (arg == "--frames" && i + 1 < argc) {
+      uint32_t frames = 0;
+      if (!parse_u32(argv[++i], &frames) || frames == 0) {
+        std::cerr << "gpu_android: --frames must be a positive integer\n";
+        return 2;
+      }
+      options.frames = frames;
+    } else if (arg == "--timeout-seconds" && i + 1 < argc) {
+      if (!parse_double(argv[++i], &options.timeout_seconds)) {
+        std::cerr << "gpu_android: --timeout-seconds must be a positive number\n";
+        return 2;
+      }
+    } else {
+      std::cerr << "gpu_android: unknown argument: " << arg << "\n" << kUsage;
+      return 2;
+    }
+  }
+  if (options.package.empty() || options.layer_apk.empty() ||
+      options.output_dir.empty()) {
+    std::cerr << "gpu_android: --package, --layer-apk and --output are required\n"
+              << kUsage;
+    return 2;
+  }
+  perfcattle::AndroidAdbController controller(options.adb);
+  const perfcattle::AndroidCaptureResult capture = controller.Capture(options);
+  nlohmann::json out = {
+      {"ok", capture.ok},
+      {"complete", capture.complete},
+      {"api", capture.api},
+      {"error", capture.error},
+      {"serial", capture.serial},
+      {"package", capture.package},
+      {"output_dir", capture.output_dir},
+      {"capture_dir", capture.capture_dir},
+      {"json_path", capture.json_path},
+      {"event_count", capture.event_count},
+      {"resource_count", capture.resource_count},
+      {"warning_count", capture.warning_count},
+      {"draw_calls", capture.draw_calls},
+      {"dispatches", capture.dispatches},
+      {"frame_duration_ns", capture.frame_duration_ns},
+      {"events_by_kind", capture.events_by_kind},
+      {"resources_by_kind", capture.resources_by_kind},
+      {"warnings", capture.warnings},
+      {"cleanup",
+       {
+           {"ok", capture.cleanup.ok},
+           {"executed", capture.cleanup.executed},
+           {"errors", capture.cleanup.errors},
+           {"verified_settings", capture.cleanup.verified_settings},
+           {"verified_properties", capture.cleanup.verified_properties},
+       }},
+  };
+  std::cout << out.dump(2) << "\n";
+  return capture.ok ? 0 : 1;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc == 2 && std::string(argv[1]) == "--version") {
+    std::cout << PC_GPU_SCHEMA_VERSION << "\n";
+    return 0;
+  }
+  if (argc < 2) {
+    std::cerr << kUsage;
+    return 2;
+  }
+  const std::string command = argv[1];
+  if (command == "probe") {
+    return probe_command(argc, argv);
+  }
+  if (command == "capture") {
+    return capture_command(argc, argv);
+  }
+  if (command == "cleanup") {
+    return cleanup_command(argc, argv);
+  }
+  std::cerr << "gpu_android: unknown command: " << command << "\n" << kUsage;
+  return 2;
+}

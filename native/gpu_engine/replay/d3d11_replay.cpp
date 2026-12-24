@@ -27,6 +27,33 @@ namespace {
 constexpr const char* kUnsupportedReplayWarning =
     "D3D11 GPU command replay is not supported for capture format v1; "
     "exporting captured events and resources only";
+
+const char* api_display_name(Api api) {
+  switch (api) {
+    case Api::D3D11:
+      return "D3D11";
+    case Api::Vulkan:
+      return "Vulkan";
+    case Api::GLES:
+      return "GLES";
+    case Api::D3D12:
+      return "D3D12";
+    default:
+      return "GPU";
+  }
+}
+
+/* Capture format v1 has no command stream for any API; keep the D3D11
+ * wording byte-identical (existing fixtures/tests) and name the API for
+ * other backends such as Vulkan. */
+std::string unsupported_replay_warning(const CaptureDocument& document) {
+  if (document.api == Api::D3D11) {
+    return kUnsupportedReplayWarning;
+  }
+  return std::string(api_display_name(document.api)) +
+         " GPU command replay is not supported for capture format v1; "
+         "exporting captured events and resources only";
+}
 constexpr const char* kThumbnailWarning =
     "render-target thumbnail readback is unavailable because capture format v1 "
     "stores no pixel data";
@@ -69,7 +96,7 @@ ReplaySummary analyze_document(const CaptureDocument& document,
   summary.replay_supported = false;
   summary.unsupported = {kUnsupportedGpuCommandReplay,
                          kUnsupportedThumbnailReadback};
-  summary.warnings.push_back(kUnsupportedReplayWarning);
+  summary.warnings.push_back(unsupported_replay_warning(document));
   if (options.include_thumbnail) {
     summary.warnings.push_back(kThumbnailWarning);
   }

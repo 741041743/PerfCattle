@@ -1,0 +1,799 @@
+# -*- encoding: utf-8 -*-
+"""Android Vulkan GPU capture controller over adb.
+
+Drives the PerfCattle Android Vulkan capture layer end-to-end:
+
+1. ``probe`` verifies the adb device is online and reports Android/Vulkan info.
+2. ``capture`` deploys the layer APK (and optional target APK), creates a
+   capture directory inside the target app's private files dir, configures the
+   Android GPU debug layer settings and PerfCattle system properties, launches
+   the target, polls for ``capture.json``, pulls ``capture.pccap`` +
+   ``capture.json`` (binary-safe via ``adb exec-out``), validates the capture
+   with :mod:`perfcattle.gpu.schema`, and always restores device state.
+3. ``cleanup`` removes the GPU debug settings/properties and force-stops the
+   target; it is idempotent and verifies the device state afterwards.
+
+All adb invocations go through an injectable runner so tests never need a
+device. Commands are executed without a shell on the host, with timeouts.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from logzero import logger
+
+from perfcattle.gpu.schema import (
+    CAPTURE_BINARY_FILENAME,
+    CAPTURE_SIDECAR_FILENAME,
+    CaptureSchemaError,
+    load_capture_json,
+    summarize_capture,
+    validate_capture,
+)
+
+GPU_ANDROID_LAYER_NAME = "VK_LAYER_perfcattle_capture"
+GPU_ANDROID_LAYER_PACKAGE = "com.perfcattle.gpulayer"
+GPU_ANDROID_DEFAULT_ACTIVITY = "android.app.NativeActivity"
+
+ANDROID_GPU_DEBUG_SETTINGS = (
+    "enable_gpu_debug_layers",
+    "gpu_debug_app",
+    "gpu_debug_layers",
+    "gpu_debug_layer_app",
+)
+ANDROID_CAPTURE_PROPS = (
+    "debug.perfcattle.capture_dir",
+    "debug.perfcattle.frames",
+)
+
+_PCCAP_MAGIC = b"PCGPUCAP"
+_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
+_SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+
+_REJECT_JSON_CONSTANTS = object()
+
+
+class AndroidGpuError(RuntimeError):
+    """Raised when an Android GPU capture operation fails."""
+
+    def __init__(self, message, *, stage="", cleanup=None, returncode=None):
+        super().__init__(message)
+        self.stage = stage
+        self.cleanup = dict(cleanup or {})
+        self.returncode = returncode
+
+
+@dataclass
+class AndroidGpuCapture:
+    """Result of one Android Vulkan capture."""
+
+    complete: bool = False
+    api: str = ""
+    capture_dir: str = ""
+    json_path: str = ""
+    summary: dict = field(default_factory=dict)
+    events: list = field(default_factory=list)
+    resources: list = field(default_factory=list)
+    warnings: list = field(default_factory=list)
+    cleanup: dict = field(default_factory=dict)
+    device: dict = field(default_factory=dict)
+    error: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"non-standard JSON constant not allowed: {value}")
+
+
+def _decode(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _to_bytes(value) -> bytes:
+    if value is None:
+        return b""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    return str(value).encode("utf-8")
+
+
+class AndroidGpuController:
+    """Probe/deploy/capture/cleanup driver for Android Vulkan captures."""
+
+    DEFAULT_POLL_INTERVAL = 0.2
+    DEFAULT_COMMAND_TIMEOUT = 30.0
+
+    def __init__(
+        self,
+        adb="adb",
+        *,
+        runner=None,
+        sleep=time.sleep,
+        clock=time.monotonic,
+        poll_interval=DEFAULT_POLL_INTERVAL,
+        command_timeout=DEFAULT_COMMAND_TIMEOUT,
+    ):
+        self.adb = str(adb)
+        self._runner = runner if runner is not None else self._subprocess_runner
+        self._sleep = sleep
+        self._clock = clock
+        self.poll_interval = max(0.005, float(poll_interval))
+        self.command_timeout = max(0.1, float(command_timeout))
+
+    # ------------------------------------------------------------ plumbing
+
+    @staticmethod
+    def _subprocess_runner(args, timeout=None):
+        return subprocess.run(
+            list(args), capture_output=True, timeout=timeout, shell=False
+        )
+
+    def _adb_args(self, serial, *args):
+        prefix = [self.adb]
+        if serial:
+            prefix.extend(["-s", str(serial)])
+        prefix.extend(str(item) for item in args)
+        return prefix
+
+    def _run(self, args, *, timeout=None, stage="", allow_failure=False):
+        try:
+            result = self._runner(args, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise AndroidGpuError(
+                f"adb command timed out after {timeout}s: {' '.join(args)}",
+                stage=stage,
+            ) from exc
+        except OSError as exc:
+            raise AndroidGpuError(
+                f"failed to run adb executable '{self.adb}': {exc}", stage=stage
+            ) from exc
+        returncode = int(getattr(result, "returncode", 1))
+        if returncode != 0 and not allow_failure:
+            stderr = _decode(getattr(result, "stderr", b"")).strip()
+            stdout = _decode(getattr(result, "stdout", b"")).strip()
+            detail = stderr or stdout or f"exit code {returncode}"
+            raise AndroidGpuError(
+                f"adb command failed: {' '.join(args)}: {detail}",
+                stage=stage,
+                returncode=returncode,
+            )
+        return result
+
+    def _shell(self, serial, command, *, timeout=None, stage="", allow_failure=False):
+        return self._run(
+            self._adb_args(serial, "shell", command),
+            timeout=timeout or self.command_timeout,
+            stage=stage,
+            allow_failure=allow_failure,
+        )
+
+    def _getprop(self, serial, name, stage="probe") -> str:
+        result = self._shell(
+            serial, f"getprop {name}", timeout=self.command_timeout, stage=stage
+        )
+        return _decode(result.stdout).strip()
+
+    # ------------------------------------------------------------- helpers
+
+    @staticmethod
+    def _validate_package(package) -> str:
+        text = "" if package is None else str(package)
+        if not _PACKAGE_RE.match(text):
+            raise ValueError(f"invalid Android package name: {package!r}")
+        return text
+
+    @staticmethod
+    def _validate_serial(serial) -> str:
+        text = "" if serial is None else str(serial)
+        if not text or not _SERIAL_RE.match(text):
+            raise ValueError(f"invalid Android device serial: {serial!r}")
+        return text
+
+    @staticmethod
+    def _validate_frames(frames) -> int:
+        if isinstance(frames, bool) or not isinstance(frames, int) or frames <= 0:
+            raise ValueError("frames must be a positive integer")
+        return frames
+
+    @staticmethod
+    def _validate_timeout(timeout) -> float:
+        try:
+            value = float(timeout)
+        except (TypeError, ValueError):
+            raise ValueError("timeout must be a number") from None
+        if not value > 0:
+            raise ValueError("timeout must be a positive number")
+        return value
+
+    def _list_devices(self) -> list[tuple[str, str]]:
+        result = self._run(
+            self._adb_args(None, "devices"),
+            timeout=self.command_timeout,
+            stage="devices",
+        )
+        devices = []
+        for raw_line in _decode(result.stdout).splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("List of devices attached") or line.startswith("*"):
+                continue
+            parts = line.split()
+            if len(parts) >= 2:
+                devices.append((parts[0], parts[1]))
+        return devices
+
+    def _select_serial(self, serial=None) -> str:
+        devices = self._list_devices()
+        online = [dev_serial for dev_serial, state in devices if state == "device"]
+        if serial is not None:
+            wanted = self._validate_serial(serial)
+            if wanted in online:
+                return wanted
+            if any(dev_serial == wanted for dev_serial, _state in devices):
+                raise AndroidGpuError(
+                    f"Android device {wanted} is not online (adb state is not 'device')",
+                    stage="devices",
+                )
+            raise AndroidGpuError(
+                f"Android device {wanted} is not connected or online",
+                stage="devices",
+            )
+        if not online:
+            if devices:
+                raise AndroidGpuError(
+                    "no Android device is online (found: "
+                    + ", ".join(f"{s}={st}" for s, st in devices)
+                    + ")",
+                    stage="devices",
+                )
+            raise AndroidGpuError("no Android device connected", stage="devices")
+        if len(online) > 1:
+            raise AndroidGpuError(
+                "multiple Android devices connected ("
+                + ", ".join(online)
+                + "); pass serial explicitly",
+                stage="devices",
+            )
+        return online[0]
+
+    # --------------------------------------------------------------- probe
+
+    def probe(self, serial=None) -> dict:
+        selected = self._select_serial(serial)
+        sdk_text = self._getprop(selected, "ro.build.version.sdk")
+        release = self._getprop(selected, "ro.build.version.release")
+        abi = self._getprop(selected, "ro.product.cpu.abi")
+        model = self._getprop(selected, "ro.product.model")
+        try:
+            sdk_version = int(sdk_text)
+        except (TypeError, ValueError):
+            sdk_version = None
+
+        vulkan_supported = False
+        vulkan_device = ""
+        vendor_id = None
+        device_id = None
+        vulkan_result = self._shell(
+            selected,
+            "cmd gpu vkjson",
+            timeout=self.command_timeout,
+            stage="probe",
+            allow_failure=True,
+        )
+        vkjson_text = _decode(getattr(vulkan_result, "stdout", b"")).strip()
+        if int(getattr(vulkan_result, "returncode", 1)) == 0 and vkjson_text:
+            try:
+                parsed = json.loads(vkjson_text)
+            except ValueError:
+                parsed = None
+            devices = None
+            if isinstance(parsed, dict):
+                devices = parsed.get("devices")
+            if isinstance(devices, list) and devices:
+                vulkan_supported = True
+                first = devices[0] if isinstance(devices[0], dict) else {}
+                properties = first.get("properties") if isinstance(first, dict) else None
+                if isinstance(properties, dict):
+                    vulkan_device = str(properties.get("deviceName") or "")
+                    try:
+                        if "vendorID" in properties:
+                            vendor_id = int(properties["vendorID"])
+                    except (TypeError, ValueError):
+                        vendor_id = None
+                    try:
+                        if "deviceID" in properties:
+                            device_id = int(properties["deviceID"])
+                    except (TypeError, ValueError):
+                        device_id = None
+                else:
+                    vulkan_device = "Vulkan device"
+            elif '"deviceName"' in vkjson_text:
+                vulkan_supported = True
+                vulkan_device = "Vulkan device"
+        return {
+            "serial": selected,
+            "online": True,
+            "sdk_version": sdk_version,
+            "android_version": release,
+            "abi": abi,
+            "model": model,
+            "vulkan_supported": vulkan_supported,
+            "vulkan_device": vulkan_device,
+            "vendor_id": vendor_id,
+            "device_id": device_id,
+        }
+
+    # -------------------------------------------------------------- deploy
+
+    def _install_apk(self, serial, apk_path, label) -> dict:
+        path = Path(apk_path)
+        if not path.is_file():
+            raise AndroidGpuError(f"{label} APK not found: {path}", stage="deploy")
+        result = self._run(
+            self._adb_args(serial, "install", "-r", "-t", str(path)),
+            timeout=max(self.command_timeout, 60.0),
+            stage="deploy",
+            allow_failure=True,
+        )
+        returncode = int(getattr(result, "returncode", 1))
+        output = _decode(getattr(result, "stdout", b"")).strip()
+        error = _decode(getattr(result, "stderr", b"")).strip()
+        if returncode != 0 or "Success" not in output:
+            detail = error or output or f"exit code {returncode}"
+            raise AndroidGpuError(
+                f"{label} APK install failed for {path}: {detail}",
+                stage="deploy",
+                returncode=returncode,
+            )
+        return {"installed": True, "apk": str(path), "output": output}
+
+    def deploy_layer(self, serial, layer_apk) -> dict:
+        selected = self._select_serial(serial)
+        return self._install_apk(selected, layer_apk, "layer")
+
+    def install_app(self, serial, app_apk) -> dict:
+        selected = self._select_serial(serial)
+        return self._install_apk(selected, app_apk, "app")
+
+    # ------------------------------------------------------------- cleanup
+
+    @staticmethod
+    def _empty_cleanup(serial, package, message):
+        return {
+            "ok": False,
+            "errors": [message],
+            "serial": serial or "",
+            "package": package or "",
+            "verified": {"settings": {}, "props": {}},
+        }
+
+    def cleanup(self, serial, package) -> dict:
+        errors = []
+        package_text = "" if package is None else str(package)
+        try:
+            selected = self._select_serial(serial)
+        except AndroidGpuError as exc:
+            return self._empty_cleanup(
+                serial, package_text, f"cannot resolve device for cleanup: {exc}"
+            )
+
+        def run_soft(args, label):
+            try:
+                result = self._runner(args, timeout=self.command_timeout)
+            except Exception as exc:  # cleanup must always continue
+                errors.append(f"{label}: {exc}")
+                return None
+            returncode = int(getattr(result, "returncode", 1))
+            if returncode != 0:
+                detail = (
+                    _decode(getattr(result, "stderr", b"")).strip()
+                    or _decode(getattr(result, "stdout", b"")).strip()
+                    or f"exit code {returncode}"
+                )
+                errors.append(f"{label}: {detail}")
+            return result
+
+        for key in ANDROID_GPU_DEBUG_SETTINGS:
+            run_soft(
+                self._adb_args(selected, "shell", f"settings delete global {key}"),
+                f"delete setting {key}",
+            )
+        for prop in ANDROID_CAPTURE_PROPS:
+            run_soft(
+                self._adb_args(selected, "shell", f"setprop {prop} ''"),
+                f"clear property {prop}",
+            )
+        if package_text:
+            run_soft(
+                self._adb_args(selected, "shell", f"am force-stop {package_text}"),
+                f"force-stop {package_text}",
+            )
+
+        verified_settings = {}
+        verified_props = {}
+        for key in ANDROID_GPU_DEBUG_SETTINGS:
+            result = run_soft(
+                self._adb_args(selected, "shell", f"settings get global {key}"),
+                f"verify setting {key}",
+            )
+            if result is not None and int(getattr(result, "returncode", 1)) == 0:
+                value = _decode(getattr(result, "stdout", b"")).strip()
+                verified_settings[key] = value
+                if value not in ("", "null"):
+                    errors.append(f"setting {key} is still set: {value}")
+        for prop in ANDROID_CAPTURE_PROPS:
+            result = run_soft(
+                self._adb_args(selected, "shell", f"getprop {prop}"),
+                f"verify property {prop}",
+            )
+            if result is not None and int(getattr(result, "returncode", 1)) == 0:
+                value = _decode(getattr(result, "stdout", b"")).strip()
+                verified_props[prop] = value
+                if value not in ("", "null"):
+                    errors.append(f"property {prop} is still set: {value}")
+        return {
+            "ok": not errors,
+            "errors": errors,
+            "serial": selected,
+            "package": package_text,
+            "verified": {"settings": verified_settings, "props": verified_props},
+        }
+
+    # ------------------------------------------------------------- capture
+
+    def _poll_for_sidecar(
+        self, serial, package, remote_dir, *, timeout, cancel_event, poll_interval
+    ):
+        sidecar = f"{remote_dir}/{CAPTURE_SIDECAR_FILENAME}"
+        deadline = self._clock() + timeout
+        interval = self.poll_interval if poll_interval is None else max(0.005, float(poll_interval))
+        last_status = "capture.json not found"
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise AndroidGpuError(
+                    "Android GPU capture cancelled", stage="capture"
+                )
+            result = self._shell(
+                serial,
+                f"run-as {package} cat {sidecar}",
+                timeout=min(self.command_timeout, max(1.0, timeout)),
+                stage="capture",
+                allow_failure=True,
+            )
+            if int(getattr(result, "returncode", 1)) == 0:
+                text = _decode(getattr(result, "stdout", b"")).strip()
+                if not text:
+                    last_status = "capture.json is empty"
+                else:
+                    try:
+                        document = json.loads(text, parse_constant=_reject_json_constant)
+                    except ValueError as exc:
+                        last_status = f"invalid capture.json: {exc}"
+                    else:
+                        if not isinstance(document, dict):
+                            last_status = "capture.json is not a JSON object"
+                        else:
+                            errors = validate_capture(document)
+                            if errors:
+                                last_status = "invalid capture.json: " + "; ".join(errors)
+                            elif document.get("complete") is not True:
+                                last_status = "capture.json reports complete=false"
+                            else:
+                                return document
+            else:
+                last_status = "capture.json not found"
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise AndroidGpuError(
+                    f"timed out after {timeout:g}s waiting for capture from "
+                    f"{package}: {last_status}",
+                    stage="capture",
+                )
+            wait_for = min(interval, remaining)
+            if cancel_event is not None:
+                if cancel_event.wait(wait_for):
+                    raise AndroidGpuError(
+                        "Android GPU capture cancelled", stage="capture"
+                    )
+            else:
+                self._sleep(wait_for)
+
+    def _pull_capture_files(
+        self, serial, package, remote_dir, output_dir: Path
+    ) -> tuple[dict, bytes]:
+        # Pull the binary first, binary-safe through exec-out.
+        remote_binary = f"run-as {package} cat {remote_dir}/{CAPTURE_BINARY_FILENAME}"
+        binary_result = self._run(
+            self._adb_args(serial, "exec-out", remote_binary),
+            timeout=max(self.command_timeout, 30.0),
+            stage="pull",
+            allow_failure=True,
+        )
+        if int(getattr(binary_result, "returncode", 1)) != 0:
+            detail = (
+                _decode(getattr(binary_result, "stderr", b"")).strip()
+                or _decode(getattr(binary_result, "stdout", b"")).strip()
+            )
+            raise AndroidGpuError(
+                f"failed to pull {CAPTURE_BINARY_FILENAME}: {detail}",
+                stage="pull",
+            )
+        binary = _to_bytes(getattr(binary_result, "stdout", b""))
+        if len(binary) < 16 or not binary.startswith(_PCCAP_MAGIC):
+            raise AndroidGpuError(
+                "invalid capture: capture.pccap is missing the PCGPUCAP header",
+                stage="validate",
+            )
+
+        remote_sidecar = f"run-as {package} cat {remote_dir}/{CAPTURE_SIDECAR_FILENAME}"
+        sidecar_result = self._run(
+            self._adb_args(serial, "exec-out", remote_sidecar),
+            timeout=max(self.command_timeout, 30.0),
+            stage="pull",
+            allow_failure=True,
+        )
+        if int(getattr(sidecar_result, "returncode", 1)) != 0:
+            detail = (
+                _decode(getattr(sidecar_result, "stderr", b"")).strip()
+                or _decode(getattr(sidecar_result, "stdout", b"")).strip()
+            )
+            raise AndroidGpuError(
+                f"failed to pull {CAPTURE_SIDECAR_FILENAME}: {detail}",
+                stage="pull",
+            )
+        sidecar_bytes = _to_bytes(getattr(sidecar_result, "stdout", b""))
+
+        # Validate the pulled sidecar before writing anything to output_dir so
+        # a bad capture never leaves partial/invalid files behind.
+        try:
+            sidecar_text = sidecar_bytes.decode("utf-8-sig")
+            document = json.loads(sidecar_text, parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise AndroidGpuError(
+                f"invalid capture: capture.json is not valid JSON: {exc}",
+                stage="validate",
+            ) from exc
+        if not isinstance(document, dict):
+            raise AndroidGpuError(
+                f"invalid capture: capture.json must be a JSON object, got "
+                f"{type(document).__name__}",
+                stage="validate",
+            )
+        errors = validate_capture(document)
+        if errors:
+            raise AndroidGpuError(
+                "invalid capture: " + "; ".join(errors), stage="validate"
+            )
+        if document.get("api") != "vulkan":
+            raise AndroidGpuError(
+                f"invalid capture: expected api 'vulkan', got {document.get('api')!r}",
+                stage="validate",
+            )
+        if document.get("complete") is not True:
+            raise AndroidGpuError(
+                "invalid capture: capture.json is not complete", stage="validate"
+            )
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        binary_path = output_dir / CAPTURE_BINARY_FILENAME
+        sidecar_path = output_dir / CAPTURE_SIDECAR_FILENAME
+        temp_binary = binary_path.with_name(binary_path.name + ".tmp")
+        temp_sidecar = sidecar_path.with_name(sidecar_path.name + ".tmp")
+        temp_binary.write_bytes(binary)
+        temp_sidecar.write_bytes(sidecar_bytes)
+        os.replace(temp_binary, binary_path)
+        os.replace(temp_sidecar, sidecar_path)
+        try:
+            # Confirm the written sidecar round-trips through the shared loader.
+            load_capture_json(sidecar_path)
+        except (CaptureSchemaError, OSError, ValueError) as exc:
+            raise AndroidGpuError(
+                f"invalid capture: failed to load capture.json: {exc}",
+                stage="validate",
+            ) from exc
+        return document, binary
+
+    def capture(
+        self,
+        serial,
+        package,
+        layer_apk,
+        output_dir,
+        app_apk=None,
+        frames=1,
+        timeout=10.0,
+        cancel_event=None,
+        *,
+        activity=GPU_ANDROID_DEFAULT_ACTIVITY,
+        remote_dir=None,
+        poll_interval=None,
+        install_layer=True,
+    ) -> AndroidGpuCapture:
+        package_text = self._validate_package(package)
+        frames_value = self._validate_frames(frames)
+        timeout_value = self._validate_timeout(timeout)
+        if remote_dir is None:
+            remote_dir = f"/data/user/0/{package_text}/files/perfcattle"
+        remote_dir = str(remote_dir)
+        activity_text = str(activity or GPU_ANDROID_DEFAULT_ACTIVITY)
+
+        layer_path = Path(layer_apk) if layer_apk is not None else None
+        if install_layer and layer_path is None:
+            raise AndroidGpuError("layer APK path is required", stage="deploy")
+        if install_layer and not layer_path.is_file():
+            raise AndroidGpuError(
+                f"layer APK not found: {layer_path}", stage="deploy"
+            )
+        app_path = None
+        if app_apk is not None:
+            app_path = Path(app_apk)
+            if not app_path.is_file():
+                raise AndroidGpuError(f"app APK not found: {app_path}", stage="deploy")
+
+        output_root = Path(os.path.expanduser(os.fspath(output_dir)))
+        if output_root.exists() and not output_root.is_dir():
+            raise ValueError(f"GPU output path is not a directory: {output_root}")
+
+        selected = self._select_serial(serial)
+        device_info = {
+            "serial": selected,
+            "package": package_text,
+            "frames": frames_value,
+            "remote_dir": remote_dir,
+            "activity": activity_text,
+        }
+        stage = "deploy"
+        try:
+            if install_layer:
+                self._install_apk(selected, layer_path, "layer")
+            if app_path is not None:
+                self._install_apk(selected, app_path, "app")
+
+            stage = "prepare"
+            self._shell(
+                selected,
+                f"run-as {package_text} mkdir -p files/perfcattle",
+                timeout=self.command_timeout,
+                stage=stage,
+            )
+            self._shell(
+                selected,
+                f"run-as {package_text} rm -f files/perfcattle/{CAPTURE_BINARY_FILENAME} "
+                f"files/perfcattle/{CAPTURE_SIDECAR_FILENAME}",
+                timeout=self.command_timeout,
+                stage=stage,
+                allow_failure=True,
+            )
+
+            stage = "settings"
+            settings_values = {
+                "enable_gpu_debug_layers": "1",
+                "gpu_debug_app": package_text,
+                "gpu_debug_layers": GPU_ANDROID_LAYER_NAME,
+                "gpu_debug_layer_app": GPU_ANDROID_LAYER_PACKAGE,
+            }
+            for key in ANDROID_GPU_DEBUG_SETTINGS:
+                value = settings_values[key]
+                self._shell(
+                    selected,
+                    f"settings put global {key} {value}",
+                    timeout=self.command_timeout,
+                    stage=stage,
+                )
+
+            stage = "props"
+            self._shell(
+                selected,
+                f"setprop debug.perfcattle.capture_dir {remote_dir}",
+                timeout=self.command_timeout,
+                stage=stage,
+            )
+            self._shell(
+                selected,
+                f"setprop debug.perfcattle.frames {frames_value}",
+                timeout=self.command_timeout,
+                stage=stage,
+            )
+
+            stage = "launch"
+            self._shell(
+                selected,
+                f"am force-stop {package_text}",
+                timeout=self.command_timeout,
+                stage=stage,
+                allow_failure=True,
+            )
+            start_result = self._shell(
+                selected,
+                f"am start -n {package_text}/{activity_text}",
+                timeout=max(self.command_timeout, 30.0),
+                stage=stage,
+                allow_failure=True,
+            )
+            start_output = (
+                _decode(getattr(start_result, "stdout", b"")).strip()
+                + "\n"
+                + _decode(getattr(start_result, "stderr", b"")).strip()
+            )
+            if (
+                int(getattr(start_result, "returncode", 1)) != 0
+                or "Error:" in start_output
+                or "Error type" in start_output
+            ):
+                raise AndroidGpuError(
+                    f"failed to start {package_text}/{activity_text}: {start_output.strip()}",
+                    stage=stage,
+                    returncode=int(getattr(start_result, "returncode", 1)),
+                )
+
+            stage = "capture"
+            self._poll_for_sidecar(
+                selected,
+                package_text,
+                remote_dir,
+                timeout=timeout_value,
+                cancel_event=cancel_event,
+                poll_interval=poll_interval,
+            )
+
+            stage = "pull"
+            output_root.mkdir(parents=True, exist_ok=True)
+            document, _binary = self._pull_capture_files(
+                selected, package_text, remote_dir, output_root
+            )
+            summary = summarize_capture(document)
+            events = document.get("events")
+            resources = document.get("resources")
+            warnings = document.get("warnings")
+            result = AndroidGpuCapture(
+                complete=document.get("complete") is True,
+                api=str(document.get("api") or ""),
+                capture_dir=str(output_root),
+                json_path=str(output_root / CAPTURE_SIDECAR_FILENAME),
+                summary=summary,
+                events=list(events) if isinstance(events, list) else [],
+                resources=list(resources) if isinstance(resources, list) else [],
+                warnings=[str(w) for w in warnings] if isinstance(warnings, list) else [],
+                device=device_info,
+            )
+        except BaseException as exc:
+            cleanup_result = self.cleanup(selected, package_text)
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            if isinstance(exc, AndroidGpuError):
+                if not cleanup_result.get("ok", False):
+                    errors = "; ".join(cleanup_result.get("errors", []))
+                    raise AndroidGpuError(
+                        f"{exc}; cleanup failed: {errors}",
+                        stage=exc.stage or stage,
+                        cleanup=cleanup_result,
+                        returncode=exc.returncode,
+                    ) from exc
+                exc.cleanup = cleanup_result
+                raise
+            raise AndroidGpuError(
+                f"Android GPU capture failed: {exc}",
+                stage=stage,
+                cleanup=cleanup_result,
+            ) from exc
+
+        cleanup_result = self.cleanup(selected, package_text)
+        result.cleanup = cleanup_result
+        if not cleanup_result.get("ok", False):
+            warning = "Android GPU cleanup incomplete: " + "; ".join(
+                cleanup_result.get("errors", [])
+            )
+            result.warnings.append(warning)
+            logger.warning(warning)
+        return result

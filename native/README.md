@@ -169,6 +169,206 @@ Notes:
   deterministically from the synthetic capture in `tests/test_replay.cpp`:
   `PERFCATTLE_FIXTURE_DIR=tests/fixtures native/build/test_replay.exe --gtest_filter=*GeneratesExpectedFixture*`.
 
+## Android Vulkan capture backend
+
+The Android backend is an observation-only Vulkan layer built for `arm64-v8a`
+(Android API 24+) plus a minimal NativeActivity test app and host-side
+deploy/control helpers. It targets the Adreno/Samsung device verified for this
+task (`R5CX21L23NE`, SM-S9260, Android 16 / SDK 36, Adreno 750), but uses only
+standard Android Vulkan loader mechanisms.
+
+### Components
+
+| Path | Purpose |
+| --- | --- |
+| `native/gpu_engine/vulkan/vk_layer.cpp` | Vulkan layer (`VK_LAYER_perfcattle_capture`), chains to the platform loader/driver and records metadata into the shared capture schema |
+| `native/gpu_engine/vulkan/vk_capture_state.{h,cpp}` | Platform-independent, mutex-protected capture state (resources, events, frame, finish); unit-tested on the host |
+| `native/gpu_engine/android/AndroidManifest.xml` | Layer APK manifest (`com.perfcattle.gpulayer`, `hasCode=false`) |
+| `native/gpu_engine/android/testapp/` | Minimal NativeActivity Vulkan app (`com.perfcattle.vulkantest`, `libgputest.so`): swapchain, render pass, triangle pipeline + vertex buffer, ~60 frames then exit |
+| `native/gpu_engine/android/build_android.ps1` | CMake/NDK build + `aapt2`/`zipalign`/`apksigner` packaging (debug keystore cached under `native/build/android/`) |
+| `native/gpu_engine/android/android_control.{h,cpp}` | Pure adb command-plan builders and parsers (device selection, settings/properties, cleanup) |
+| `native/gpu_engine/android/android_deployer.{h,cpp}` | `AndroidAdbController` (injectable runner) for probe/install/cleanup/capture |
+| `native/gpu_engine/cli/gpu_android_main.cpp` | Host CLI: `gpu_android probe|capture|cleanup` |
+| `perfcattle/gpu/android_controller.py` | Python `AndroidGpuController` used by tests/desktop flows |
+
+### Build
+
+The Android build requires the NDK (clang + `native_app_glue` + Vulkan
+headers) and Android SDK build-tools (`aapt2`, `zipalign`, `apksigner`,
+`android.jar`) plus Java/keytool. On this machine Unity's AndroidPlayer
+playback engine provides both and is auto-detected.
+
+```powershell
+# Layer only (as specified):
+cmake -S native/gpu_engine -B native/build-android -G Ninja `
+  -DCMAKE_TOOLCHAIN_FILE="F:/Program Files/Unity/Hub/Editor/2022.3.62f1/Editor/Data/PlaybackEngines/AndroidPlayer/NDK/build/cmake/android.toolchain.cmake" `
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DBUILD_TESTING=OFF `
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build native/build-android
+
+# Layer + test app + signed debug APKs (recommended):
+powershell -ExecutionPolicy Bypass -File native/gpu_engine/android/build_android.ps1
+```
+
+`build_android.ps1` configures/builds the layer in `native/build-android`
+(producing `libVkLayer_perfcattle_capture.so`) and the test app in
+`native/build-android/testapp` (producing `libgputest.so`), then packages and
+signs both APKs with a locally generated debug keystore. Artifacts land in
+`native/build/android/` (gitignored):
+
+- `perfcattle-gpulayer.apk` — layer APK (`lib/arm64-v8a/libVkLayer_perfcattle_capture.so`)
+- `perfcattle-vulkantest.apk` — test app APK (`lib/arm64-v8a/libgputest.so`)
+- `VkLayer_perfcattle_capture.so`, `libVkLayer_perfcattle_capture.so`, `libgputest.so`
+
+Override detection with `-NdkPath`/`-SdkPath` (or `ANDROID_NDK_HOME`/`ANDROID_HOME`).
+`packaging/windows/build.ps1 -BuildAndroidLayer` invokes this script and copies
+the APKs + layer `.so` into `dist/android/`; plain Windows builds never require
+the NDK/SDK.
+
+### Capture protocol (settings / properties)
+
+The layer is inert unless `debug.perfcattle.capture_dir` is non-empty at first
+Vulkan call. It reads two Android system properties once:
+
+| Property | Meaning |
+| --- | --- |
+| `debug.perfcattle.capture_dir` | Writable capture directory (empty/absent = disabled). Android limits property values to 91 chars. |
+| `debug.perfcattle.frames` | Number of presents to capture (default 1, clamped 1..1000). |
+
+Capture runs through the Android GPU debug layer settings (global settings;
+they only apply to the app named by `gpu_debug_app`, which must be debuggable):
+
+```sh
+adb shell settings put global enable_gpu_debug_layers 1
+adb shell settings put global gpu_debug_app <package>
+adb shell settings put global gpu_debug_layers VK_LAYER_perfcattle_capture
+adb shell settings put global gpu_debug_layer_app com.perfcattle.gpulayer
+adb shell setprop debug.perfcattle.capture_dir /data/user/0/<package>/files/perfcattle
+adb shell setprop debug.perfcattle.frames 1
+adb shell am force-stop <package>
+adb shell am start -n <package>/android.app.NativeActivity
+```
+
+The Android loader discovers `VK_LAYER_perfcattle_capture` by scanning the
+`gpu_debug_layer_app` native lib directory and calling the layer's exported
+`vkEnumerateInstanceLayerProperties` / extension enumeration / legacy device
+enumeration entry points. Because Android 11+ filters package visibility,
+verified target apps must either declare
+`<queries><package android:name="com.perfcattle.gpulayer"/></queries>` in their
+manifest (as the test app does) or ship `libVkLayer_perfcattle_capture.so` in
+their own `lib/arm64-v8a` and omit `gpu_debug_layer_app`.
+
+The layer intercepts (observation only, forwarding every call unchanged):
+`vkCreateInstance`, `vkEnumeratePhysicalDevices`, `vkCreateDevice`,
+`vkCreateSwapchainKHR`, `vkGetSwapchainImagesKHR`, `vkCreateBuffer`,
+`vkCreateImage`, `vkCreateRenderPass`, `vkCreateFramebuffer`,
+`vkCreateGraphicsPipelines`, `vkCreateComputePipelines`,
+`vkCmdBindPipeline`, `vkCmdDraw`, `vkCmdDrawIndexed`, `vkCmdDispatch`,
+`vkCmdBeginRenderPass`, `vkCmdEndRenderPass`, `vkBeginCommandBuffer`,
+`vkResetCommandBuffer`, `vkAcquireNextImageKHR`, `vkQueueSubmit`,
+`vkQueuePresentKHR`. Captured records use the shared capture format v1 with
+`api: "vulkan"`: resources (`swapchain`, `image`, `buffer`, `pipeline`,
+`render_pass`, `framebuffer`) and events (`acquire`, `render_pass`, `draw`,
+`dispatch`, `submit`, `present`) plus adapter from
+`VkPhysicalDeviceProperties` and a steady-clock frame span. The writer is
+finalized (`complete=true`) on the Nth successful `vkQueuePresentKHR`; a
+device destroy before that finalizes an incomplete capture with a warning.
+
+### Control from Python / CLI
+
+```python
+from perfcattle.gpu.android_controller import AndroidGpuController
+
+controller = AndroidGpuController()
+info = controller.probe()                       # selects the single online device
+result = controller.capture(
+    info["serial"],
+    "com.perfcattle.vulkantest",
+    "native/build/android/perfcattle-gpulayer.apk",
+    "captures/out",                             # capture.pccap + capture.json written here
+    app_apk="native/build/android/perfcattle-vulkantest.apk",
+    frames=1,
+    timeout=15.0,
+)
+# result.complete, result.api == "vulkan", result.summary, result.cleanup
+```
+
+The same flow is available from the host CLI:
+
+```powershell
+native/build/gpu_android.exe probe --serial R5CX21L23NE
+native/build/gpu_android.exe capture --serial R5CX21L23NE `
+  --package com.perfcattle.vulkantest `
+  --layer-apk native/build/android/perfcattle-gpulayer.apk `
+  --output captures/out --timeout-seconds 15
+native/build/gpu_android.exe cleanup --serial R5CX21L23NE --package com.perfcattle.vulkantest
+```
+
+`capture()` installs the layer (and optional app), creates
+`files/perfcattle` with `run-as` (the target must be debuggable), sets the four
+global settings and two properties, force-stops and launches the target, polls
+`capture.json` via `run-as`, pulls `capture.pccap` + `capture.json`
+binary-safely with `adb exec-out`, validates via `perfcattle.gpu.schema` and
+always cleans up in a `finally`-equivalent path.
+
+### Cleanup
+
+Cleanup is idempotent, runs on success, timeout, cancellation, adb failure and
+invalid captures, and is verified afterwards:
+
+```sh
+adb shell settings delete global enable_gpu_debug_layers
+adb shell settings delete global gpu_debug_app
+adb shell settings delete global gpu_debug_layers
+adb shell settings delete global gpu_debug_layer_app
+adb shell setprop debug.perfcattle.capture_dir ''
+adb shell setprop debug.perfcattle.frames ''
+adb shell am force-stop <package>
+# verify: settings get global <key> -> null; getprop <prop> -> empty
+```
+
+Cleanup failures are reported in `result.cleanup` (`ok`, `errors`,
+`verified.settings`, `verified.props`) and appended as a warning on success or
+to the original error message on failure (never hiding the original error).
+
+### Real-device validation
+
+An opt-in pytest runs the full flow against a connected device and built APKs:
+
+```powershell
+$env:PERFCATTLE_ANDROID_E2E = "1"
+python -m pytest -q tests/test_gpu_android_e2e.py
+```
+
+It asserts schema validity, `api == "vulkan"`, `complete == true`, frame
+duration > 0, draw/present events, swapchain/image/buffer/pipeline resources,
+`gpu_replay.exe` JSON export for Vulkan captures, and cleanup state through raw
+adb. Without `PERFCATTLE_ANDROID_E2E=1` the test is skipped so CI stays green.
+
+### Limitations / notes
+
+- Single capture per process, first-frame (or first N presents) style capture:
+  resources/events are recorded from device creation up to the Nth present;
+  pixel data and command replay are not captured (`gpu_replay` reports
+  `replay.supported: false`, as for D3D11).
+- `arm64-v8a` only (the layer, test app and APKs are built for 64-bit ARM).
+- Target app must be debuggable (`run-as` is used to stage/read capture files
+  and Android only enables GPU debug layers for debuggable apps). `capture_dir`
+  must be writable by the target app (typically
+  `/data/user/0/<package>/files/perfcattle`).
+- Control properties are read once on first Vulkan call; set them before
+  launching the target. The capture directory path is constrained by Android's
+  92-byte property limit.
+- All Vulkan instances in the target process (including system HWUI Vulkan on
+  Android 16) pass through the layer; if the target renders UI with HWUI, HWUI
+  device/command activity can be recorded alongside or before the app's own
+  frame. The capture window ends at the first successful present.
+- Global GPU debug settings are per-user state; cleanup always removes them
+  (it is meant for dedicated test devices and will clear pre-existing values of
+  those four keys).
+- Observation-only: the layer never changes call arguments or return values and
+  swallows capture/writer errors (logging to logcat tag `PerfCattleVkLayer`).
+
 ## Configure, build, and test (used by later tasks)
 
 Add the tool directories to `PATH` for the current shell (or invoke full paths):
