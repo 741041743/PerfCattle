@@ -164,3 +164,17 @@ NUL
 # Windows 快捷方式（含本机绝对路径）
 /PerfCattle.lnk
 
+# Native C++ GPU engine build outputs
+native/build/
+native/out/
+.vs/
+*.user
+native/**/*.dll
+native/**/*.exe
+native/**/*.obj
+native/**/*.pdb
+native/**/*.exp
+native/**/*.lib
+native/**/*.a
+native/**/*.ilk
+
