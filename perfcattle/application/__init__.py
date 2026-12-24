@@ -12,6 +12,7 @@ from perfcattle.application.models import (
 from perfcattle.application.service import (
     PerfCattleService,
     android_process,
+    build_html_summary,
     build_log_compare_handlers,
     build_log_data_handlers,
     clear_collector_sessions,
@@ -35,6 +36,7 @@ __all__ = [
     "SessionInfo",
     "TargetInfo",
     "android_process",
+    "build_html_summary",
     "build_log_compare_handlers",
     "build_log_data_handlers",
     "clear_collector_sessions",

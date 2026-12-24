@@ -1,0 +1,1310 @@
+"""Desktop report, analysis, compare, settings, and capture-detail tests.
+
+All tests run headless with Qt's ``offscreen`` platform plugin so no display
+server or real device is required.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QObject, QThreadPool, Qt, Signal
+from PySide6.QtGui import QImage
+from PySide6.QtTest import QSignalSpy
+from PySide6.QtWidgets import QApplication, QTableWidget
+
+from perfcattle.application import (
+    EventBus,
+    PerfCattleService,
+    ReportData,
+    ReportInfo,
+)
+from perfcattle.application.service import build_html_summary
+from perfcattle.core.selection_cache import ApmSelectionCache
+from perfcattle.core.settings_cache import ApmSettingsCache
+from perfcattle.desktop.pages.analysis_page import AnalysisPage
+from perfcattle.desktop.pages.compare_page import ComparePage
+from perfcattle.desktop.pages.report_detail_page import ReportDetailPage
+from perfcattle.desktop.pages.reports_page import ReportsPage
+from perfcattle.desktop.pages.settings_page import SettingsPage
+from perfcattle.desktop.widgets.capture_detail import CaptureDetail
+from perfcattle.desktop.widgets.charts import LineChartWidget
+from perfcattle.desktop.widgets.report_table import ReportTable
+from perfcattle.desktop.series_data import (
+    extract_metric,
+    log_point_counts,
+    log_tree,
+    series_stats,
+)
+from perfcattle.report.manager import ReportStore
+from tests.snapshot_fixture import build_snapshot, make_snapshot_entries
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _qapp():
+    app = QApplication.instance() or QApplication([])
+    yield app
+
+
+def _wait_until(predicate, timeout=4.0):
+    """Spin the Qt event loop until ``predicate()`` is true (or timeout)."""
+    app = QApplication.instance()
+    deadline = time.monotonic() + timeout
+    while True:
+        app.processEvents()
+        if predicate():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.002)
+
+
+def _process_events(count=20):
+    app = QApplication.instance()
+    for _ in range(count):
+        app.processEvents()
+        time.sleep(0.002)
+
+
+# ------------------------------------------------------------------ fixtures
+
+
+def _detail(**overrides):
+    detail = {
+        "render_target_name": "Backbuffer",
+        "original_shader_name": "Hidden/Internal-Colored",
+        "real_shader_name": "Unlit/Color",
+        "pass_light_mode": "ForwardBase",
+        "pass_name": "Forward",
+        "draw_call_count": 4,
+        "vertex_count": 24,
+        "index_count": 36,
+        "instance_count": 1,
+        "render_target": {
+            "width": 1280,
+            "height": 720,
+            "format": 1,
+            "dimension": 2,
+            "load_action": 1,
+            "store_action": 1,
+        },
+        "render_target_count": 1,
+        "render_target_has_depth_texture": True,
+        "render_target_memoryless": False,
+        "render_target_is_back_buffer": True,
+        "shader_info": {
+            "keywords": [{"name": "LIGHTING_ON"}],
+            "floats": [{"name": "_Time"}],
+            "ints": [{"name": "_Layer"}],
+            "vectors": [{"name": "_Color"}],
+            "matrices": [{"name": "_World"}],
+            "textures": [{"name": "_MainTex", "texture_name": "atlas_albedo"}],
+        },
+        "mesh": {
+            "name": "Cube",
+            "vertex_count": 24,
+            "bounds": {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]},
+            "submesh_count": 1,
+            "submeshes": [{"index_count": 36, "first_index": 0}],
+        },
+    }
+    detail.update(overrides)
+    return detail
+
+
+def _frame_document(preview_file=None):
+    empty_detail = _detail(
+        real_shader_name="",
+        original_shader_name="",
+        pass_name="",
+        pass_light_mode="",
+        draw_call_count=0,
+        vertex_count=0,
+        index_count=0,
+        instance_count=0,
+        mesh={"name": "", "vertex_count": 0},
+        shader_info={"keywords": [], "textures": []},
+    )
+    shadow_detail = _detail(
+        render_target_name="RT_Shadow",
+        real_shader_name="Shadow/Caster",
+        original_shader_name="Shadow/Caster",
+        pass_name="ShadowCaster",
+        draw_call_count=1,
+        vertex_count=12,
+        index_count=18,
+        instance_count=1,
+        render_target={
+            "width": 1024,
+            "height": 1024,
+            "format": 2,
+            "dimension": 2,
+            "load_action": 1,
+            "store_action": 1,
+        },
+        render_target_is_back_buffer=False,
+        shader_info={"keywords": [], "textures": []},
+        mesh={
+            "name": "ShadowMesh",
+            "vertex_count": 12,
+            "bounds": {"min": [0.0, 0.0, 0.0], "max": [2.0, 2.0, 2.0]},
+            "submesh_count": 1,
+            "submeshes": [{"index_count": 18, "first_index": 0}],
+        },
+    )
+    events = [
+        {
+            "index": 0,
+            "name": "Clear (color+Z)",
+            "type": 7,
+            "type_name": "ClearAll",
+            "detail": empty_detail,
+        },
+        {
+            "index": 1,
+            "name": "Render Opaques",
+            "type": 14,
+            "type_name": "Mesh",
+            "detail": _detail(draw_call_count=6),
+        },
+        {
+            "index": 2,
+            "name": "SetRenderTarget",
+            "type": 8,
+            "type_name": "SetRenderTarget",
+            "detail": dict(
+                empty_detail,
+                render_target_name="RT_Shadow",
+                render_target={
+                    "width": 1024,
+                    "height": 1024,
+                    "format": 2,
+                    "dimension": 2,
+                    "load_action": 1,
+                    "store_action": 1,
+                },
+                render_target_is_back_buffer=False,
+            ),
+        },
+        {
+            "index": 3,
+            "name": "Render Shadows",
+            "type": 27,
+            "type_name": "SRPBatch",
+            "detail": shadow_detail,
+        },
+    ]
+    document = {
+        "format": "perfcattle-frame-debugger",
+        "format_version": 1,
+        "product_name": "Demo Game",
+        "unity_version": "2022.3.42f1",
+        "captured_at": "2026-01-01T10:00:00",
+        "details_complete": True,
+        "setpass_calls": 5,
+        "events": events,
+    }
+    if preview_file:
+        document["preview"] = {
+            "file": preview_file,
+            "width": 4,
+            "height": 4,
+            "event_index": 1,
+        }
+    return document
+
+
+def _write_result(scene_dir, scene, app="com.demo.game", platform="Android"):
+    scene_dir.mkdir(parents=True, exist_ok=True)
+    result = {
+        "app": app,
+        "platform": platform,
+        "model": "normal",
+        "devices": "serial-1",
+        "ctime": "2026-01-01-10-00-00",
+        "cores": 2,
+    }
+    (scene_dir / "result.json").write_text(
+        json.dumps(result, ensure_ascii=False), encoding="utf-8"
+    )
+    return result
+
+
+def _write_logs(scene_dir):
+    (scene_dir / "cpu_app.log").write_text(
+        "10:00:01=10\n10:00:02=20\n10:00:03=30\n", encoding="utf-8"
+    )
+    (scene_dir / "cpu_sys.log").write_text(
+        "10:00:01=30\n10:00:02=40\n10:00:03=50\n", encoding="utf-8"
+    )
+    (scene_dir / "mem_total.log").write_text(
+        "10:00:01=100\n10:00:02=120\n", encoding="utf-8"
+    )
+    (scene_dir / "mem_swap.log").write_text("10:00:01=5\n", encoding="utf-8")
+    (scene_dir / "fps.log").write_text(
+        "10:00:01=60\n10:00:02=59\n", encoding="utf-8"
+    )
+    (scene_dir / "jank.log").write_text("10:00:01=0\n10:00:02=1\n", encoding="utf-8")
+    (scene_dir / "gpu.log").write_text(
+        "10:00:01=40.0\n10:00:02=44.5\n", encoding="utf-8"
+    )
+    (scene_dir / "battery_level.log").write_text("10:00:01=90\n", encoding="utf-8")
+    (scene_dir / "battery_tem.log").write_text("10:00:01=31.5\n", encoding="utf-8")
+    (scene_dir / "upflow.log").write_text("10:00:01=5\n", encoding="utf-8")
+    (scene_dir / "downflow.log").write_text("10:00:01=8\n", encoding="utf-8")
+    (scene_dir / "file_read.log").write_text("10:00:01=10\n", encoding="utf-8")
+    (scene_dir / "file_write.log").write_text("10:00:01=20\n", encoding="utf-8")
+    (scene_dir / "disk_used.log").write_text("10:00:01=1000\n", encoding="utf-8")
+    (scene_dir / "disk_free.log").write_text("10:00:01=2000\n", encoding="utf-8")
+    (scene_dir / "thermal_cpu.log").write_text("10:00:01=45\n", encoding="utf-8")
+
+
+def _make_frame_report(tmp_path, scene="scene_a", preview=False):
+    scene_dir = tmp_path / scene
+    _write_result(scene_dir, scene)
+    _write_logs(scene_dir)
+    unity_dir = scene_dir / "unity"
+    unity_dir.mkdir()
+    preview_file = None
+    if preview:
+        preview_file = "preview.png"
+        image = QImage(4, 4, QImage.Format_ARGB32)
+        image.fill(Qt.red)
+        assert image.save(str(unity_dir / preview_file))
+    document = _frame_document(preview_file=preview_file)
+    (unity_dir / "frame.frame-debugger.json").write_text(
+        json.dumps(document), encoding="utf-8"
+    )
+    return scene_dir
+
+
+def _synthetic_logs():
+    return {
+        "cpu": {
+            "cpuAppData": [
+                {"x": 0.0, "y": 10.0},
+                {"x": 1.0, "y": 20.0},
+                {"x": 2.0, "y": 30.0},
+            ],
+            "cpuSysData": [{"x": 0.0, "y": 30.0}, {"x": 1.0, "y": 40.0}],
+        },
+        "mem": {
+            "memTotalData": [{"x": 0.0, "y": 100.0}, {"x": 1.0, "y": 120.0}],
+            "memSwapData": [],
+        },
+        "mem_detail": {
+            "memory_detail": {"java_heap": [{"x": 0.0, "y": 50.0}]}
+        },
+        "thermal": {
+            "thermal": {"CPU": [{"x": 0.0, "y": 45.0}, {"x": 1.0, "y": 46.0}]}
+        },
+        "battery": {
+            "batteryLevel": [{"x": 0.0, "y": 90.0}],
+            "batteryTem": [{"x": 0.0, "y": 31.5}],
+        },
+        "flow": {
+            "upFlow": [{"x": 0.0, "y": 5.0}],
+            "downFlow": [{"x": 0.0, "y": 8.0}],
+        },
+        "file_io": {"read": [{"x": 0.0, "y": 10.0}], "write": [{"x": 0.0, "y": 20.0}]},
+        "fps": {
+            "fps": [{"x": 0.0, "y": 60.0}, {"x": 1.0, "y": 59.0}],
+            "jank": [{"x": 0.0, "y": 0.0}, {"x": 1.0, "y": 1.0}],
+        },
+        "gpu": {"gpu": [{"x": 0.0, "y": 40.0}, {"x": 1.0, "y": 44.5}]},
+        "gpu_stats": {
+            "avg": {"gpu_util": 42.0},
+            "charts": {
+                "gpu_util": [{"x": 0.0, "y": 40.0}, {"x": 1.0, "y": 44.0}],
+                "gpu_temp": [{"x": 0.0, "y": 48.0}],
+            },
+        },
+        "unity_stats": {
+            "avg": {"draw_calls": 105.0},
+            "charts": {
+                "draw_calls": [{"x": 0.0, "y": 100.0}, {"x": 1.0, "y": 110.0}]
+            },
+        },
+        "unity_correlation": {"charts": {}},
+        "disk": {
+            "used": [{"x": 0.0, "y": 1000.0}],
+            "free": [{"x": 0.0, "y": 2000.0}],
+        },
+        "cpu_core": {"cores": 2, "cpu_core": {"cpu0": [{"x": 0.0, "y": 5.0}]}},
+    }
+
+
+def _report_data(scene, scene_dir=None, captures=None, logs=None, metadata=None):
+    if metadata is None:
+        metadata = {
+            "app": "com.demo.game",
+            "platform": "Android",
+            "devices": "serial-1",
+            "ctime": "2026-01-01-10-00-00",
+        }
+    return ReportData(
+        scene=scene,
+        path=str(scene_dir or ""),
+        metadata=metadata,
+        result=dict(metadata),
+        logs=_synthetic_logs() if logs is None else logs,
+        captures=list(captures or []),
+        time_range={"min": 0.0, "max": 2.0},
+    )
+
+
+def _report_table_rows(table):
+    if isinstance(table, QTableWidget):
+        return table.rowCount()
+    return len(table)
+
+
+class FakeReportService(QObject):
+    """Qt-free-ish bridge fake implementing the report methods pages use."""
+
+    eventReceived = Signal(object)
+    errorOccurred = Signal(str)
+
+    def __init__(self, report_dir=None):
+        super().__init__()
+        self.reports = []
+        self.documents = {}
+        self.list_error = None
+        self.load_errors = {}
+        self.export_error = None
+        self.html_error = None
+        self.list_calls = []
+        self.load_calls = []
+        self.export_calls = []
+        self.html_calls = []
+        self.list_threads = []
+        self.load_threads = []
+        self.export_threads = []
+        self.html_threads = []
+        self.closed = 0
+        self.is_closed = False
+        self.worker_pool = QThreadPool()
+        self.worker_pool.setMaxThreadCount(2)
+        self.core = SimpleNamespace(
+            store=SimpleNamespace(report_dir=str(report_dir or "report"))
+        )
+
+    def list_reports(self):
+        if self.is_closed:
+            raise RuntimeError("DesktopService is closed")
+        self.list_threads.append(threading.get_ident())
+        self.list_calls.append(True)
+        if self.list_error is not None:
+            raise self.list_error
+        return list(self.reports)
+
+    def load_report(self, scene):
+        if self.is_closed:
+            raise RuntimeError("DesktopService is closed")
+        self.load_threads.append(threading.get_ident())
+        self.load_calls.append(scene)
+        if scene in self.load_errors:
+            raise self.load_errors[scene]
+        if scene not in self.documents:
+            raise ValueError("scene not found: {}".format(scene))
+        return self.documents[scene]
+
+    def export_report(self, scene, destination):
+        if self.is_closed:
+            raise RuntimeError("DesktopService is closed")
+        self.export_threads.append(threading.get_ident())
+        self.export_calls.append((scene, destination))
+        if self.export_error is not None:
+            raise self.export_error
+        if scene not in self.documents:
+            raise ValueError("scene not found: {}".format(scene))
+        path = Path(destination)
+        if path.is_dir():
+            path = path / (scene + "_export.zip")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"PK fake")
+        return str(path)
+
+    def export_html(self, scene, destination=None):
+        if self.is_closed:
+            raise RuntimeError("DesktopService is closed")
+        self.html_threads.append(threading.get_ident())
+        self.html_calls.append((scene, destination))
+        if self.html_error is not None:
+            raise self.html_error
+        if scene not in self.documents:
+            raise ValueError("scene not found: {}".format(scene))
+        path = Path(destination)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("<html><body>{}</body></html>".format(scene), encoding="utf-8")
+        return str(path)
+
+    def close(self):
+        self.closed += 1
+        self.is_closed = True
+
+
+# ------------------------------------------------------------------ charts
+
+
+def test_line_chart_handles_empty_invalid_single_and_large_series():
+    chart = LineChartWidget()
+    assert not chart.has_data()
+    assert chart.series() == []
+    assert not chart.grab().isNull()
+
+    chart.set_series(
+        [
+            ("valid", [(0.0, 1.0), (1.0, float("nan")), (2.0, None), (3.0, 4.0)]),
+            ("empty", []),
+            ("tuple", [(0, 5), (1, 6)]),
+        ]
+    )
+    assert chart.has_data()
+    series = chart.series()
+    assert [name for name, _ in series] == ["valid", "tuple"]
+    assert series[0][1] == [(0.0, 1.0), (3.0, 4.0)]
+
+    chart.set_series([("single", [(2.0, 7.0)])])
+    assert chart.has_data()
+    assert not chart.grab().isNull()
+
+    chart.set_title("Large")
+    chart.set_x_label("时间 (s)")
+    chart.set_y_label("Value")
+    large = [("big", [(float(i), float(i % 17)) for i in range(6000)])]
+    chart.set_series(large)
+    assert len(chart.series()[0][1]) <= 2001
+    assert chart.series()[0][1][0][0] == 0.0
+    assert chart.series()[0][1][-1][0] == 5999.0
+    assert not chart.grab().isNull()
+
+    chart.set_series(None)
+    assert not chart.has_data()
+    chart.set_series([("bad", "not-points")])
+    assert not chart.has_data()
+    assert not chart.grab().isNull()
+
+
+def test_series_data_extracts_logs_stats_and_tree():
+    logs = _synthetic_logs()
+    cpu = extract_metric(logs, "cpu_app")
+    assert cpu and cpu[0][0] == "CPU 应用"
+    assert cpu[0][1] == [(0.0, 10.0), (1.0, 20.0), (2.0, 30.0)]
+
+    stats = series_stats(cpu[0][1])
+    assert stats["count"] == 3
+    assert stats["min"] == 10.0
+    assert stats["max"] == 30.0
+    assert stats["avg"] == 20.0
+    assert stats["latest"] == 30.0
+
+    thermal = extract_metric(logs, "thermal")
+    assert thermal[0][0] == "CPU"
+    assert extract_metric(logs, "missing") == []
+    assert extract_metric({}, "cpu_app") == []
+
+    counts = dict(log_point_counts(logs))
+    assert counts["CPU"] == 5
+    assert counts["FPS"] == 4
+    assert counts["GPU 状态"] >= 3
+    tree = log_tree(logs)
+    cpu_tree = [(children, total) for title, total, children in tree if title == "CPU"]
+    assert cpu_tree and cpu_tree[0][1] == 5
+
+
+# --------------------------------------------------------------- report table
+
+
+def test_report_table_populates_selection_activation_and_preserves_selection():
+    table = ReportTable()
+    selection_spy = QSignalSpy(table.selectionChanged)
+    activation_spy = QSignalSpy(table.reportActivated)
+
+    reports = [
+        ReportInfo(scene="scene_a", app="com.a", platform="Android",
+                   devices="serial-1", ctime="2026-01-02-00-00-00"),
+        ReportInfo(scene="scene_b", app="com.b", platform="iOS",
+                   devices="udid-1", ctime="2026-01-01-00-00-00"),
+    ]
+    table.set_reports(reports)
+    assert table.rowCount() == 2
+    assert table.columnCount() >= 5
+    assert table.selected_scene() == "scene_a"
+    assert selection_spy.count() == 0  # population must not emit selection spam
+
+    assert table.select_scene("scene_b") is True
+    assert table.selected_scene() == "scene_b"
+    assert selection_spy.count() == 1
+    assert selection_spy.at(0)[0] == "scene_b"
+    assert table.select_scene("missing") is False
+
+    # Replacing the model keeps a still-existing selection.
+    table.set_reports(list(reversed(reports)))
+    assert table.selected_scene() == "scene_b"
+
+    # Reversed order now lists scene_b first.
+    table.table.cellDoubleClicked.emit(0, 0)
+    assert activation_spy.count() == 1
+    assert activation_spy.at(0)[0] == "scene_b"
+
+    table.set_reports([])
+    assert table.rowCount() == 0
+    assert table.selected_scene() is None
+
+
+# -------------------------------------------------------------- reports page
+
+
+def test_reports_page_reload_open_export_in_workers(tmp_path):
+    service = FakeReportService(tmp_path)
+    service.reports = [
+        ReportInfo(scene="scene_a", app="com.demo.game", platform="Android",
+                   devices="serial-1", ctime="2026-01-01-10-00-00"),
+        ReportInfo(scene="scene_b", app="com.demo.game", platform="Android",
+                   devices="serial-1", ctime="2026-01-01-09-00-00"),
+    ]
+    report = _report_data("scene_a", tmp_path / "scene_a", logs={})
+    service.documents["scene_a"] = report
+    service.documents["scene_b"] = _report_data("scene_b", tmp_path / "scene_b", logs={})
+
+    page = ReportsPage(service)
+    opened = QSignalSpy(page.reportOpened)
+    scenes = QSignalSpy(page.sceneOpened)
+    exported = QSignalSpy(page.reportExported)
+    try:
+        assert service.list_calls == []
+        page.reload()
+        assert _wait_until(
+            lambda: page.table.rowCount() == 2
+            and "共 2 个报告" in page.status_label.text()
+        )
+        assert service.list_threads and service.list_threads[0] != threading.get_ident()
+        assert page.table.selected_scene() == "scene_a"
+
+        page.open_report("scene_a")
+        assert _wait_until(lambda: opened.count() == 1)
+        assert opened.at(0)[0].scene == "scene_a"
+        assert scenes.at(0)[0] == "scene_a"
+        assert service.load_threads and service.load_threads[0] != threading.get_ident()
+        assert "scene_a" in page.log_panel.text()
+
+        destination = tmp_path / "out" / "scene_a_export.zip"
+        page.export_report("scene_a", str(destination))
+        assert _wait_until(lambda: exported.count() == 1)
+        assert exported.at(0)[0] == str(destination)
+        assert destination.is_file()
+        assert service.export_calls[0] == ("scene_a", str(destination))
+        assert service.export_threads[0] != threading.get_ident()
+        assert str(destination) in page.log_panel.text()
+    finally:
+        page.close()
+
+
+def test_reports_page_load_and_open_errors_are_logged(tmp_path):
+    service = FakeReportService(tmp_path)
+    service.list_error = RuntimeError("report dir unreadable")
+    service.load_errors["bad"] = ValueError("corrupt scene")
+    service.documents["bad"] = _report_data("bad")
+
+    page = ReportsPage(service)
+    opened = QSignalSpy(page.reportOpened)
+    try:
+        page.reload()
+        assert _wait_until(
+            lambda: "report dir unreadable" in page.log_panel.text()
+            and "失败" in page.status_label.text()
+        )
+        assert page.table.rowCount() == 0
+
+        service.list_error = None
+        service.reports = [
+            ReportInfo(scene="bad", app="com.demo.game", platform="Android")
+        ]
+        page.reload()
+        assert _wait_until(lambda: page.table.rowCount() == 1)
+        page.open_report("bad")
+        assert _wait_until(lambda: "corrupt scene" in page.log_panel.text())
+        assert opened.count() == 0
+        assert "失败" in page.status_label.text()
+    finally:
+        page.close()
+
+
+def test_reports_page_export_error_is_logged(tmp_path):
+    service = FakeReportService(tmp_path)
+    service.documents["scene_a"] = _report_data("scene_a", logs={})
+    service.export_error = RuntimeError("disk full")
+    page = ReportsPage(service)
+    exported = QSignalSpy(page.reportExported)
+    try:
+        page.export_report("scene_a", str(tmp_path / "out.zip"))
+        assert _wait_until(lambda: "disk full" in page.log_panel.text())
+        assert exported.count() == 0
+        assert "失败" in page.status_label.text()
+    finally:
+        page.close()
+
+
+def test_reports_page_guards_closed_service(tmp_path):
+    service = FakeReportService(tmp_path)
+    page = ReportsPage(service)
+    try:
+        service.close()
+        page.reload()
+        page.open_report("scene_a")
+        page.export_report("scene_a", str(tmp_path / "x.zip"))
+        _process_events()
+        assert "服务已关闭" in page.log_panel.text()
+        assert service.list_calls == []
+        assert service.load_calls == []
+        assert service.export_calls == []
+    finally:
+        page.close()
+
+
+# ------------------------------------------------------------ capture detail
+
+
+def test_capture_detail_frame_renders_analysis_tables(tmp_path):
+    scene = "scene_a"
+    scene_dir = _make_frame_report(tmp_path, scene)
+    report = _report_data(
+        scene,
+        scene_dir,
+        captures=[{"name": "frame.frame-debugger.json", "size": 10, "kind": "frame"}],
+    )
+
+    detail = CaptureDetail()
+    try:
+        detail.set_capture(report, "frame.frame-debugger.json")
+        assert detail.kind == "frame"
+        assert detail.error == ""
+        assert detail.document is not None
+        summary = detail.summary
+        assert summary["event_count"] == 4
+        assert summary["draw_calls"] == 7
+        assert summary["vertices"] == 36
+        assert summary["indices"] == 54
+        assert summary["setpass"] == 5
+        assert summary["pass_switches"] == 1
+        assert "Draw Calls" in detail.summary_label.text()
+        assert "Pass" in detail.summary_label.text()
+
+        tables = detail.tables
+        assert tables["passes"].rowCount() == 2
+        assert tables["shaders"].rowCount() == 2
+        assert tables["render_targets"].rowCount() == 2
+        assert tables["textures"].rowCount() == 1
+        assert tables["meshes"].rowCount() == 2
+        assert tables["events"].rowCount() == 4
+        # Shader names flow through to the shader table.
+        shader_text = " ".join(
+            tables["shaders"].item(row, 0).text()
+            for row in range(tables["shaders"].rowCount())
+        )
+        assert "Unlit/Color" in shader_text
+        assert "Shadow/Caster" in shader_text
+        # Event table contains kind/pass/vertices columns.
+        assert tables["events"].columnCount() >= 9
+        assert tables["events"].item(1, 2).text() == "draw"
+        assert tables["events"].item(1, 7).text() == "24"
+        # Missing preview metadata is skipped silently.
+        assert detail.preview_label.isHidden()
+
+        detail.clear()
+        assert detail.kind is None
+        assert detail.document is None
+        assert detail.error == ""
+        assert detail.status_label.text() == "请选择抓取文件"
+    finally:
+        detail.close()
+
+
+def test_capture_detail_frame_loads_screenshot_preview(tmp_path):
+    scene = "scene_preview"
+    scene_dir = _make_frame_report(tmp_path, scene, preview=True)
+    report = _report_data(
+        scene,
+        scene_dir,
+        captures=[{"name": "frame.frame-debugger.json", "size": 10, "kind": "frame"}],
+    )
+    detail = CaptureDetail()
+    try:
+        detail.set_capture(report, "frame.frame-debugger.json")
+        assert detail.kind == "frame"
+        assert not detail.preview_label.isHidden()
+        assert detail.preview_label.pixmap() is not None
+        assert not detail.preview_label.pixmap().isNull()
+        assert "4" in detail.preview_meta_label.text()
+
+        # A preview that points to a missing file is ignored gracefully.
+        document = _frame_document(preview_file="gone.png")
+        detail.set_document(document)
+        assert detail.kind == "frame"
+        assert detail.preview_label.isHidden()
+    finally:
+        detail.close()
+
+
+def test_capture_detail_memory_capture_renders_without_crashing(tmp_path):
+    scene = "scene_mem"
+    scene_dir = tmp_path / scene
+    _write_result(scene_dir, scene)
+    unity_dir = scene_dir / "unity"
+    unity_dir.mkdir()
+    name = "mem_1.snap"
+    build_snapshot(str(unity_dir / name), make_snapshot_entries())
+    report = _report_data(
+        scene,
+        scene_dir,
+        captures=[{"name": name, "size": 100, "kind": "memory"}],
+    )
+    detail = CaptureDetail()
+    try:
+        detail.set_capture(report, name)
+        assert detail.error == ""
+        assert detail.kind == "memory"
+        assert detail.document is not None
+        assert detail.summary_label.text()
+        assert "memory_overview" in detail.tables
+        assert detail.tables["memory_overview"].rowCount() >= 1
+    finally:
+        detail.close()
+
+
+def test_capture_detail_malformed_missing_and_traversal_show_errors(tmp_path):
+    scene = "scene_bad"
+    scene_dir = tmp_path / scene
+    _write_result(scene_dir, scene)
+    unity_dir = scene_dir / "unity"
+    unity_dir.mkdir()
+    (unity_dir / "bad.frame-debugger.json").write_text("not json", encoding="utf-8")
+    report = _report_data(scene, scene_dir)
+    detail = CaptureDetail()
+    try:
+        detail.set_capture(report, "bad.frame-debugger.json")
+        assert detail.kind is None
+        assert detail.error
+        assert detail.error in detail.status_label.text()
+        assert detail.tables == {}
+
+        detail.set_capture(report, "missing.frame-debugger.json")
+        assert detail.error
+        assert detail.kind is None
+
+        detail.set_capture(report, "../result.json")
+        assert detail.error
+        assert detail.kind is None
+
+        # set_document with an analysis-free document still works.
+        detail.set_document(_frame_document())
+        assert detail.kind == "frame"
+        assert detail.tables["events"].rowCount() == 4
+    finally:
+        detail.close()
+
+
+# --------------------------------------------------------- report detail page
+
+
+def test_report_detail_page_renders_metadata_logs_captures_and_capture(tmp_path):
+    scene = "scene_detail"
+    scene_dir = _make_frame_report(tmp_path, scene)
+    report = _report_data(
+        scene,
+        scene_dir,
+        captures=[
+            {"name": "frame.frame-debugger.json", "size": 2048, "kind": "frame"}
+        ],
+    )
+    service = FakeReportService(tmp_path)
+    service.documents[scene] = report
+    page = ReportDetailPage(service)
+    back = QSignalSpy(page.backRequested)
+    exported = QSignalSpy(page.reportExported)
+    try:
+        page.set_report(report)
+        assert page.title_label.text() == scene
+        meta = page.meta_label.text()
+        for value in ("com.demo.game", "Android", "serial-1", "2026-01-01-10-00-00"):
+            assert value in meta
+        assert "时间范围" in meta
+        assert page.log_table.rowCount() == len(log_point_counts(report.logs))
+        logs_text = " ".join(
+            page.log_table.item(row, 0).text()
+            for row in range(page.log_table.rowCount())
+        )
+        assert "CPU" in logs_text
+        assert "FPS" in logs_text
+        assert page.capture_list.count() == 1
+        assert "frame.frame-debugger.json" in page.capture_list.item(0).text()
+        assert page.capture_detail.kind == "frame"
+        assert page.capture_detail.tables["events"].rowCount() == 4
+
+        page.back_button.click()
+        assert back.count() == 1
+
+        destination = tmp_path / "export" / "scene_detail.html"
+        page.export_html(str(destination))
+        assert _wait_until(lambda: exported.count() == 1)
+        assert exported.at(0)[0] == str(destination)
+        assert destination.is_file()
+        assert service.html_calls[0] == (scene, str(destination))
+        assert service.html_threads[0] != threading.get_ident()
+        assert str(destination) in page.log_panel.text()
+
+        service.html_error = RuntimeError("write denied")
+        page.export_html(str(tmp_path / "export" / "second.html"))
+        assert _wait_until(lambda: "write denied" in page.log_panel.text())
+    finally:
+        page.close()
+
+
+def test_report_detail_page_handles_empty_and_partial_reports(tmp_path):
+    service = FakeReportService(tmp_path)
+    page = ReportDetailPage(service)
+    try:
+        page.set_report(
+            ReportData(scene="broken", path="", metadata={}, logs={},
+                       captures=[], time_range={})
+        )
+        assert page.title_label.text() == "broken"
+        assert page.log_table.rowCount() == 0
+        assert page.capture_list.count() == 0
+        assert page.capture_detail.kind is None
+        assert page.capture_detail.status_label.text() == "请选择抓取文件"
+        assert "未加载" not in page.status_label.text()
+    finally:
+        page.close()
+
+
+# -------------------------------------------------------------- analysis page
+
+
+def test_analysis_page_loads_charts_switches_metrics_and_empty_data(tmp_path):
+    service = FakeReportService(tmp_path)
+    service.reports = [
+        ReportInfo(scene="scene_a", app="com.demo.game", platform="Android",
+                   devices="serial-1", ctime="2026-01-01-10-00-00"),
+    ]
+    report = _report_data(
+        "scene_a",
+        tmp_path / "scene_a",
+        captures=[
+            {"name": "frame.frame-debugger.json", "size": 100, "kind": "frame"}
+        ],
+    )
+    service.documents["scene_a"] = report
+
+    page = AnalysisPage(service)
+    loaded = QSignalSpy(page.reportLoaded)
+    try:
+        assert service.list_calls == []
+        page.reload()
+        assert _wait_until(
+            lambda: page.scene_combo.count() == 1 and page.chart.has_data()
+        )
+        assert loaded.count() == 1
+        assert service.list_threads[0] != threading.get_ident()
+        assert service.load_threads[0] != threading.get_ident()
+        assert "scene_a" in page.scene_meta_label.text()
+        assert page.current_metric_key() == "cpu_app"
+        assert page.chart.series()[0][0] == "CPU 应用"
+        assert page.stats["CPU 应用"]["max"] == 30.0
+        assert "30" in page.stats_label.text()
+        assert page.tree.topLevelItemCount() >= 5
+        assert page.timeline_table.rowCount() == 1
+        assert page.timeline_table.item(0, 0).text() == "frame.frame-debugger.json"
+
+        # Switch metric and verify the chart follows the selection.
+        index = page.metric_combo.findData("fps")
+        assert index >= 0
+        page.metric_combo.setCurrentIndex(index)
+        assert _wait_until(lambda: page.chart.series()[0][0] == "FPS")
+        assert page.stats["FPS"]["latest"] == 59.0
+
+        # Composite metric with multiple series.
+        index = page.metric_combo.findData("gpu_stats")
+        assert index >= 0
+        page.metric_combo.setCurrentIndex(index)
+        assert _wait_until(lambda: len(page.chart.series()) == 2)
+
+        # Metric with no data shows a clear no-data state.
+        index = page.metric_combo.findData("unity_correlation")
+        assert index >= 0
+        page.metric_combo.setCurrentIndex(index)
+        assert _wait_until(lambda: not page.chart.has_data())
+        assert "无数据" in page.stats_label.text()
+    finally:
+        page.close()
+
+
+def test_analysis_page_empty_reports_and_load_error(tmp_path):
+    service = FakeReportService(tmp_path)
+    page = AnalysisPage(service)
+    try:
+        page.reload()
+        assert _wait_until(lambda: "暂无报告" in page.status_label.text())
+        assert page.scene_combo.count() == 0
+        assert not page.chart.has_data()
+
+        service.reports = [
+            ReportInfo(scene="bad", app="com.demo.game", platform="Android")
+        ]
+        service.load_errors["bad"] = RuntimeError("report vanished")
+        page.reload()
+        assert _wait_until(lambda: "report vanished" in page.log_panel.text())
+        assert not page.chart.has_data()
+    finally:
+        page.close()
+
+
+# --------------------------------------------------------------- compare page
+
+
+def test_compare_page_compares_two_scenes_into_table_and_chart(tmp_path):
+    service = FakeReportService(tmp_path)
+    service.reports = [
+        ReportInfo(scene="scene_a", app="com.demo.game", platform="Android"),
+        ReportInfo(scene="scene_b", app="com.demo.game", platform="Android"),
+    ]
+    logs_b = _synthetic_logs()
+    logs_b["cpu"]["cpuAppData"] = [{"x": 0.0, "y": 40.0}, {"x": 1.0, "y": 50.0}]
+    logs_b["fps"]["fps"] = [{"x": 0.0, "y": 30.0}, {"x": 1.0, "y": 31.0}]
+    service.documents["scene_a"] = _report_data("scene_a", logs=_synthetic_logs())
+    service.documents["scene_b"] = _report_data("scene_b", logs=logs_b)
+
+    page = ComparePage(service)
+    compared = QSignalSpy(page.compared)
+    try:
+        page.ensure_loaded()
+        assert _wait_until(lambda: page.report_list.count() == 2)
+        assert service.list_calls == [True]
+        page.set_scene_selection(["scene_a", "scene_b"])
+        page.compare(["scene_a", "scene_b"])
+        assert _wait_until(lambda: compared.count() == 1)
+        assert page.table.rowCount() == 2
+        assert page.chart.has_data()
+        names = [name for name, _ in page.chart.series()]
+        assert any("scene_a" in name for name in names)
+        assert any("scene_b" in name for name in names)
+        assert service.load_threads
+        assert all(tid != threading.get_ident() for tid in service.load_threads)
+        assert "CPU 应用" in page.comparable_label.text()
+        # Row for scene_b has the avg of 40 and 50.
+        rows = [
+            [
+                page.table.item(row, col).text()
+                for col in range(page.table.columnCount())
+            ]
+            for row in range(page.table.rowCount())
+        ]
+        scene_b_rows = [row for row in rows if row[0] == "scene_b"]
+        assert scene_b_rows and "45" in scene_b_rows[0]
+
+        # Switching metric recalculates the chart/table without reloading.
+        index = page.metric_combo.findData("fps")
+        assert index >= 0
+        page.metric_combo.setCurrentIndex(index)
+        assert _wait_until(
+            lambda: page.chart.has_data()
+            and page.stats.get("scene_b", {}).get("latest") == 31.0
+        )
+        assert len(service.load_calls) == 2
+    finally:
+        page.close()
+
+
+def test_compare_page_validates_scenes_and_reports_load_errors(tmp_path):
+    service = FakeReportService(tmp_path)
+    service.reports = [
+        ReportInfo(scene="scene_a", app="com.demo.game", platform="Android"),
+        ReportInfo(scene="scene_b", app="com.demo.game", platform="Android"),
+    ]
+    service.documents["scene_a"] = _report_data("scene_a")
+    service.documents["scene_b"] = _report_data("scene_b")
+    service.load_errors["missing"] = ValueError("scene not found: missing")
+
+    page = ComparePage(service)
+    try:
+        page.compare(["scene_a"])
+        assert _wait_until(lambda: "2-8" in page.log_panel.text())
+        assert service.load_calls == []
+
+        page.compare(["scene_a", "scene_b", "c3", "c4", "c5", "c6", "c7", "c8", "c9"])
+        assert _wait_until(lambda: "2-8" in page.status_label.text())
+        assert service.load_calls == []
+
+        page.compare(["scene_a", "missing"])
+        assert _wait_until(
+            lambda: "scene not found: missing" in page.log_panel.text()
+        )
+        assert "missing" in page.log_panel.text()
+        assert page.table.rowCount() == 1
+        assert page.chart.has_data()
+    finally:
+        page.close()
+
+
+# -------------------------------------------------------------- settings page
+
+
+@pytest.fixture
+def temp_caches(tmp_path, monkeypatch):
+    settings_path = tmp_path / "config" / "apm_settings.json"
+    selection_path = tmp_path / "config" / "apm_selection.json"
+    monkeypatch.setattr(ApmSettingsCache, "CACHE_PATH", str(settings_path))
+    monkeypatch.setattr(ApmSelectionCache, "CACHE_PATH", str(selection_path))
+    return settings_path, selection_path
+
+
+def test_settings_page_load_save_round_trip(tmp_path, temp_caches):
+    settings_path, _selection_path = temp_caches
+    service = FakeReportService(tmp_path)
+    page = SettingsPage(service)
+    try:
+        assert str(tmp_path) in page.report_dir_label.text()
+        assert page.language_combo.currentData() == "cn"
+        assert page.platform_combo.currentText() == "Android"
+        assert page.collect_checks["collectCpu"].isChecked()
+        assert "暂无" in page.selection_label.text()
+
+        page.language_combo.setCurrentIndex(page.language_combo.findData("en"))
+        page.platform_combo.setCurrentText("iOS")
+        page.package_edit.setText("com.saved.app")
+        page.process_edit.setText("123:com.saved.app:main")
+        page.duration_spin.setValue(120)
+        page.cpu_warning_spin.setValue(75)
+        page.record_max_size_edit.setText("1080")
+        page.record_no_audio_check.setChecked(False)
+        page.collect_checks["collectCpu"].setChecked(False)
+        page.collect_checks["collectGpuStats"].setChecked(True)
+        assert page.save() is True
+        assert "已保存" in page.status_label.text()
+        assert settings_path.is_file()
+
+        stored = json.loads(settings_path.read_text(encoding="utf-8"))
+        assert stored["language"] == "en"
+        assert stored["platform"] == "iOS"
+        assert stored["defaultPackageName"] == "com.saved.app"
+        assert stored["duration"] == 120
+        assert stored["cpuWarning"] == 75
+        assert stored["recordMaxSize"] == "1080"
+        assert stored["recordNoAudio"] == "0"
+        assert stored["collectCpu"] == "0"
+        assert stored["collectGpuStats"] == "1"
+
+        second = SettingsPage(service)
+        try:
+            assert second.language_combo.currentData() == "en"
+            assert second.platform_combo.currentText() == "iOS"
+            assert second.package_edit.text() == "com.saved.app"
+            assert second.process_edit.text() == "123:com.saved.app:main"
+            assert second.duration_spin.value() == 120
+            assert second.cpu_warning_spin.value() == 75
+            assert second.record_max_size_edit.text() == "1080"
+            assert second.record_no_audio_check.isChecked() is False
+            assert second.collect_checks["collectCpu"].isChecked() is False
+            assert second.collect_checks["collectGpuStats"].isChecked() is True
+        finally:
+            second.close()
+    finally:
+        page.close()
+
+
+def test_settings_page_handles_corrupt_cache_and_selection_clear(tmp_path, temp_caches):
+    settings_path, selection_path = temp_caches
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text("{not json", encoding="utf-8")
+    selection_path.write_text("[]", encoding="utf-8")
+
+    service = FakeReportService(tmp_path)
+    page = SettingsPage(service)
+    try:
+        assert page.language_combo.currentData() == "cn"
+        assert page.platform_combo.currentText() == "Android"
+        assert "暂无" in page.selection_label.text()
+
+        ApmSelectionCache.save_selection(
+            "Android", "serial-1", package_name="com.persisted.app"
+        )
+        page.load()
+        assert "com.persisted.app" in page.selection_label.text()
+        assert "serial-1" in page.selection_label.text()
+
+        assert page.clear_selections() is True
+        assert "暂无" in page.selection_label.text()
+        assert ApmSelectionCache.load_all() == {}
+        assert "已清空" in page.status_label.text()
+    finally:
+        page.close()
+
+
+# ------------------------------------------------------- html export service
+
+
+class _DummyUnity:
+    def stop(self, *args, **kwargs):
+        return {}
+
+    def finalize(self):
+        return None
+
+
+def _real_service(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "report").mkdir(exist_ok=True)
+    store = ReportStore()
+    return PerfCattleService(
+        devices=object(),
+        store=store,
+        unity=_DummyUnity(),
+        selection_cache=ApmSelectionCache,
+        event_bus=EventBus(),
+    )
+
+
+def test_build_html_summary_and_service_export_html(tmp_path, monkeypatch):
+    report_dir = tmp_path / "report"
+    scene_dir = report_dir / "scene_html"
+    _write_result(scene_dir, "scene_html")
+    _write_logs(scene_dir)
+    service = _real_service(tmp_path, monkeypatch)
+
+    summary = build_html_summary(service.store, "Android", "scene_html")
+    assert summary["app"] == "com.demo.game"
+    assert summary["devices"] == "serial-1"
+    assert summary["cpu_charts"]["cpuAppData"]
+    assert summary["fps_charts"]
+    assert summary["jank_charts"]
+    assert summary["unity_correlation_charts"] is not None
+    assert summary["time_range"]["max"] >= 1.0
+    for key in (
+        "cpu_app", "cpu_sys", "mem_total", "mem_peak", "mem_swap", "fps",
+        "frame_stability", "jank", "level", "tem", "net_send", "net_recv",
+        "gpu", "jank_charts", "gpu_charts", "gpu_stats", "unity_stats_charts",
+    ):
+        assert key in summary
+
+    destination = tmp_path / "exports" / "scene_html.html"
+    path = service.export_html("scene_html", str(destination))
+    assert path == str(destination)
+    assert destination.is_file()
+    html = destination.read_text(encoding="utf-8")
+    assert "com.demo.game" in html
+    assert "scene_html" in html
+
+    default_path = service.export_html("scene_html")
+    assert Path(default_path).is_file()
+    assert Path(default_path).parent == scene_dir
+
+    with pytest.raises(ValueError):
+        service.export_html("missing", str(destination))
+
+    ios_dir = report_dir / "scene_ios"
+    _write_result(ios_dir, "scene_ios", platform="iOS")
+    _write_logs(ios_dir)
+    ios_dest = tmp_path / "exports" / "scene_ios.html"
+    service.export_html("scene_ios", str(ios_dest))
+    assert ios_dest.is_file()
+
+
+def test_desktop_pages_import_does_not_import_flask():
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    code = (
+        "import sys; "
+        "import perfcattle.desktop.main_window; "
+        "import perfcattle.desktop.pages.reports_page; "
+        "import perfcattle.desktop.pages.report_detail_page; "
+        "import perfcattle.desktop.pages.analysis_page; "
+        "import perfcattle.desktop.pages.compare_page; "
+        "import perfcattle.desktop.pages.settings_page; "
+        "import perfcattle.desktop.widgets.capture_detail; "
+        "import perfcattle.desktop.widgets.charts; "
+        "import perfcattle.desktop.widgets.report_table; "
+        "assert 'flask' not in sys.modules, 'flask imported'; "
+        "print('ok')"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ok" in result.stdout
+
+
+# ------------------------------------------------------------------ main window
+
+
+def test_main_window_wires_real_pages_navigation_and_back(tmp_path):
+    from perfcattle.desktop.main_window import MainWindow
+
+    service = FakeReportService(tmp_path)
+    service.reports = [
+        ReportInfo(scene="scene_a", app="com.demo.game", platform="Android",
+                   devices="serial-1", ctime="2026-01-01-10-00-00")
+    ]
+    service.documents["scene_a"] = _report_data(
+        "scene_a",
+        captures=[{"name": "frame.frame-debugger.json", "size": 1, "kind": "frame"}],
+    )
+    window = MainWindow(service)
+    try:
+        labels = [
+            window.nav_list.item(index).text()
+            for index in range(window.nav_list.count())
+        ]
+        assert labels == ["实时采集", "报告", "分析", "对比", "设置"]
+        assert window.stack.count() == 5
+        assert window.stack.widget(1) is window.reports_stack
+        assert window.reports_stack.widget(0) is window.reports_page
+        assert window.reports_stack.widget(1) is window.report_detail_page
+        assert isinstance(window.analysis_page, AnalysisPage)
+        assert isinstance(window.compare_page, ComparePage)
+        assert isinstance(window.settings_page, SettingsPage)
+        # Construction must not touch reports/devices.
+        assert service.list_calls == []
+        assert service.load_calls == []
+
+        window.nav_list.setCurrentRow(1)
+        assert _wait_until(lambda: window.reports_page.table.rowCount() == 1)
+        assert window.reports_stack.currentWidget() is window.reports_page
+
+        window.reports_page.open_report("scene_a")
+        assert _wait_until(
+            lambda: window.reports_stack.currentWidget()
+            is window.report_detail_page
+            and window.report_detail_page.title_label.text() == "scene_a"
+        )
+        window.report_detail_page.back_button.click()
+        assert window.reports_stack.currentWidget() is window.reports_page
+
+        window.nav_list.setCurrentRow(2)
+        assert _wait_until(lambda: window.analysis_page.scene_combo.count() == 1)
+        window.nav_list.setCurrentRow(3)
+        assert _wait_until(lambda: window.compare_page.report_list.count() == 1)
+        window.nav_list.setCurrentRow(4)
+        assert window.stack.currentWidget() is window.settings_page
+    finally:
+        window.close()
+    assert service.closed == 1

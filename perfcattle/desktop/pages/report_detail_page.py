@@ -1,0 +1,423 @@
+"""Archived report detail page: metadata, log summary, captures and export."""
+from __future__ import annotations
+
+import os
+
+from logzero import logger
+from PySide6.QtCore import QThreadPool, Qt, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from perfcattle.application.models import ReportData
+from perfcattle.desktop.series_data import log_point_counts
+from perfcattle.desktop.widgets.capture_detail import CaptureDetail
+from perfcattle.desktop.widgets.log_panel import LogPanel
+from perfcattle.desktop.workers import ServiceWorker, format_exception
+
+_CAPTURE_KIND_TITLES = {
+    "frame": "帧调试器",
+    "memory": "内存快照",
+    "other": "其他",
+}
+
+
+def _fmt_size(size):
+    try:
+        number = float(size)
+    except (TypeError, ValueError):
+        return "--"
+    if number >= 1024 * 1024:
+        return "{:.1f} MB".format(number / (1024 ** 2))
+    if number >= 1024:
+        return "{:.1f} KB".format(number / 1024.0)
+    return "{:.0f} B".format(number)
+
+
+def _as_report(report):
+    if isinstance(report, ReportData):
+        return report
+    if isinstance(report, dict):
+        return ReportData(
+            scene=str(report.get("scene") or ""),
+            path=str(report.get("path") or ""),
+            metadata=dict(report.get("metadata") or report.get("result") or {}),
+            result=dict(report.get("result") or {}),
+            logs=dict(report.get("logs") or {}),
+            captures=list(report.get("captures") or []),
+            time_range=dict(report.get("time_range") or {}),
+        )
+    return report
+
+
+def _field(obj, name, default=""):
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        value = obj.get(name, default)
+    else:
+        value = getattr(obj, name, default)
+    return default if value is None else value
+
+
+class ReportDetailPage(QWidget):
+    """Render one :class:`ReportData` with its captures and HTML export."""
+
+    backRequested = Signal()
+    reportExported = Signal(str)
+
+    def __init__(self, service, parent=None, worker_runner=None, log_panel=None):
+        super().__init__(parent)
+        self.setObjectName("reportDetailPage")
+        self._service = service
+        self._worker_runner = worker_runner
+        self._workers = set()
+        self._log_panel = log_panel
+        self._closed = False
+        self._export_seq = 0
+        self._export_token = None
+        self.report = None
+        self.current_capture_name = None
+        self.log_counts = []
+
+        self._build_ui()
+        self._connect_controls()
+        self.status_label.setText("未加载报告")
+
+    # ------------------------------------------------------------------- UI
+
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        self.back_button = QPushButton("← 返回报告列表", self)
+        self.back_button.setObjectName("reportBackButton")
+        self.title_label = QLabel("未加载报告", self)
+        self.title_label.setObjectName("reportTitleLabel")
+        self.title_label.setStyleSheet("font-weight: 600;")
+        self.export_html_button = QPushButton("导出 HTML", self)
+        self.export_html_button.setObjectName("exportHtmlButton")
+        self.status_label = QLabel("", self)
+        self.status_label.setObjectName("reportDetailStatusLabel")
+        top.addWidget(self.back_button)
+        top.addWidget(self.title_label)
+        top.addStretch(1)
+        top.addWidget(self.export_html_button)
+        top.addWidget(self.status_label)
+        root.addLayout(top)
+
+        self.meta_label = QLabel("", self)
+        self.meta_label.setObjectName("reportMetaLabel")
+        self.meta_label.setWordWrap(True)
+        root.addWidget(self.meta_label)
+
+        self.splitter = QSplitter(Qt.Horizontal, self)
+        self.splitter.setObjectName("reportDetailSplitter")
+
+        left = QWidget(self.splitter)
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(4)
+        self.logs_title = QLabel("日志概览", left)
+        left_layout.addWidget(self.logs_title)
+        self.log_table = QTableWidget(0, 2, left)
+        self.log_table.setObjectName("reportLogTable")
+        self.log_table.setHorizontalHeaderLabels(["指标", "数据点"])
+        self.log_table.verticalHeader().setVisible(False)
+        self.log_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.log_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.log_table.horizontalHeader().setStretchLastSection(True)
+        left_layout.addWidget(self.log_table, 1)
+
+        self.captures_label = QLabel("抓取列表", left)
+        left_layout.addWidget(self.captures_label)
+        self.capture_list = QListWidget(left)
+        self.capture_list.setObjectName("reportCaptureList")
+        self.capture_list.setSelectionMode(QAbstractItemView.SingleSelection)
+        left_layout.addWidget(self.capture_list, 1)
+
+        self.capture_detail = CaptureDetail(self.splitter)
+        self.splitter.addWidget(left)
+        self.splitter.addWidget(self.capture_detail)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 3)
+        root.addWidget(self.splitter, 4)
+
+        self.log_panel = self._log_panel if self._log_panel is not None else LogPanel(self)
+        root.addWidget(self.log_panel, 1)
+
+    def _connect_controls(self):
+        self.back_button.clicked.connect(self.backRequested.emit)
+        self.export_html_button.clicked.connect(lambda: self.export_html())
+        self.capture_list.currentRowChanged.connect(self._on_capture_selected)
+
+    # ---------------------------------------------------------------- helpers
+
+    def _set_status(self, text):
+        self.status_label.setText(str(text))
+
+    def _log(self, message):
+        self.log_panel.append(message)
+
+    def _pool(self):
+        pool = getattr(self._service, "worker_pool", None)
+        if pool is None:
+            pool = QThreadPool.globalInstance()
+        return pool
+
+    def _service_closed(self):
+        try:
+            closed = getattr(self._service, "is_closed", False)
+            if callable(closed):
+                closed = closed()
+            return bool(closed)
+        except Exception:
+            return False
+
+    def _run_worker(self, fn, args=(), kwargs=None, *, on_result=None, on_error=None):
+        if self._closed or self._service_closed():
+            return None
+        if self._worker_runner is not None:
+            try:
+                return self._worker_runner(
+                    fn, on_result=on_result, on_error=on_error
+                )
+            except Exception:
+                logger.exception("worker runner failed")
+                return None
+        worker = ServiceWorker(fn, *(args or ()), **(kwargs or {}))
+        try:
+            worker.signals.worker = worker
+        except Exception:
+            pass
+        if on_result is not None:
+            worker.signals.result.connect(on_result)
+        if on_error is not None:
+            worker.signals.error.connect(on_error)
+        worker.signals.finished.connect(self._on_worker_finished)
+        self._workers.add(worker)
+        self._pool().start(worker)
+        return worker
+
+    def _on_worker_finished(self):
+        sender = self.sender()
+        worker = getattr(sender, "worker", None)
+        if worker is None and sender is not None:
+            for item in list(self._workers):
+                if item.signals is sender:
+                    worker = item
+                    break
+        if worker is not None:
+            self._workers.discard(worker)
+
+    # ---------------------------------------------------------------- public
+
+    def set_report(self, report):
+        """Render ``report`` (metadata, log summary and capture list)."""
+        report = _as_report(report)
+        self.report = report
+        self.current_capture_name = None
+        if report is None:
+            self.title_label.setText("未加载报告")
+            self.meta_label.setText("")
+            self._populate_logs({})
+            self._populate_captures([])
+            self.capture_detail.clear()
+            self._set_status("未加载报告")
+            return
+
+        scene = str(_field(report, "scene", "") or "未命名报告")
+        metadata = _field(report, "metadata", {}) or {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        result = _field(report, "result", {}) or {}
+        if isinstance(result, dict):
+            for key, value in result.items():
+                metadata.setdefault(key, value)
+        self.title_label.setText(scene)
+
+        time_range = _field(report, "time_range", {}) or {}
+        if not isinstance(time_range, dict):
+            time_range = {}
+        try:
+            minimum = float(time_range.get("min", 0.0) or 0.0)
+            maximum = float(time_range.get("max", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            minimum = maximum = 0.0
+        if maximum > 0 or minimum != maximum:
+            range_text = "{} – {:.2f} 秒".format(minimum, maximum)
+        else:
+            range_text = "--"
+        fields = [
+            ("应用", metadata.get("app")),
+            ("平台", metadata.get("platform")),
+            ("设备", metadata.get("devices")),
+            ("创建时间", metadata.get("ctime")),
+        ]
+        parts = [
+            "{}: {}".format(label, value if value not in (None, "") else "--")
+            for label, value in fields
+        ]
+        parts.append("时间范围: {}".format(range_text))
+        self.meta_label.setText("  |  ".join(parts))
+
+        self._populate_logs(_field(report, "logs", {}) or {})
+        self._populate_captures(_field(report, "captures", []) or [])
+        self._set_status("已加载报告: {}".format(scene))
+
+    def _populate_logs(self, logs):
+        counts = log_point_counts(logs if isinstance(logs, dict) else {})
+        self.log_counts = counts
+        self.log_table.clearContents()
+        self.log_table.setRowCount(len(counts))
+        for row, (title, count) in enumerate(counts):
+            self.log_table.setItem(row, 0, QTableWidgetItem(str(title)))
+            self.log_table.setItem(row, 1, QTableWidgetItem(str(count)))
+        self.log_table.resizeColumnToContents(0)
+
+    def _populate_captures(self, captures):
+        self.capture_list.blockSignals(True)
+        self.capture_list.clear()
+        try:
+            items = list(captures or [])
+            for entry in items:
+                name = str(_field(entry, "name", "") or "")
+                if not name:
+                    continue
+                kind = str(_field(entry, "kind", "") or "other")
+                size = _field(entry, "size", None)
+                label = "{} · {} · {}".format(
+                    name, _CAPTURE_KIND_TITLES.get(kind, kind), _fmt_size(size)
+                )
+                item = QListWidgetItem(label)
+                item.setData(Qt.UserRole, name)
+                item.setData(Qt.UserRole + 1, kind)
+                self.capture_list.addItem(item)
+            self.captures_label.setText(
+                "抓取列表 ({})".format(self.capture_list.count())
+            )
+            if self.capture_list.count():
+                self.capture_list.setCurrentRow(0)
+        finally:
+            self.capture_list.blockSignals(False)
+        if self.capture_list.count():
+            self._on_capture_selected(0)
+        else:
+            self.capture_detail.clear()
+
+    def _on_capture_selected(self, row):
+        if row < 0 or self.report is None:
+            return
+        item = self.capture_list.item(row)
+        if item is None:
+            return
+        name = item.data(Qt.UserRole)
+        if not name:
+            return
+        self.current_capture_name = str(name)
+        try:
+            self.capture_detail.set_capture(self.report, self.current_capture_name)
+        except Exception:
+            logger.exception("failed to render capture detail")
+
+    def export_html(self, destination=None):
+        """Export the current report as a self-contained HTML file."""
+        if self.report is None:
+            self._set_status("没有可导出的报告")
+            self._log("没有可导出的报告")
+            return
+        scene = str(_field(self.report, "scene", "") or "")
+        if not scene:
+            self._set_status("报告缺少场景名，无法导出")
+            self._log("报告缺少场景名，无法导出")
+            return
+        if destination is None:
+            path, _selected = QFileDialog.getSaveFileName(
+                self,
+                "导出 HTML 报告",
+                "{}.html".format(scene),
+                "HTML (*.html)",
+            )
+            if not path:
+                return
+            destination = path
+        destination = str(destination)
+        if not destination.strip():
+            self._set_status("请选择导出路径")
+            self._log("请选择导出路径")
+            return
+        if self._closed or self._service_closed():
+            self._set_status("服务已关闭")
+            self._log("服务已关闭，无法执行操作")
+            return
+        self._export_seq += 1
+        token = (self._export_seq, scene)
+        self._export_token = token
+        service = self._service
+        self._set_status("正在导出 HTML…")
+        self._log("导出 HTML: {} -> {}".format(scene, destination))
+
+        def task():
+            try:
+                export = getattr(service, "export_html", None)
+                if callable(export):
+                    path = export(scene, destination)
+                else:
+                    core = getattr(service, "core", None)
+                    fallback = getattr(core, "export_html", None)
+                    if not callable(fallback):
+                        raise RuntimeError("HTML 导出不可用")
+                    path = fallback(scene, destination)
+                return token, True, path
+            except Exception as exc:
+                return token, False, format_exception(exc)
+
+        worker = self._run_worker(task, on_result=self._on_export_result)
+        if worker is None:
+            self._set_status("服务已关闭")
+
+    def _on_export_result(self, outcome):
+        if self._closed:
+            return
+        token, ok, payload = outcome
+        if token != self._export_token:
+            return
+        if ok:
+            path = str(payload)
+            self._set_status("HTML 报告已导出")
+            self._log("HTML 报告已导出: {}".format(path))
+            self.reportExported.emit(path)
+        else:
+            self._set_status("导出 HTML 失败")
+            self._log("[错误] 导出 HTML 失败: {}".format(payload))
+
+    # --------------------------------------------------------------- closing
+
+    @property
+    def is_closed(self):
+        return self._closed
+
+    def mark_closed(self):
+        self._closed = True
+
+    def close(self):
+        self.mark_closed()
+        return super().close()
+
+    def closeEvent(self, event):  # noqa: N802 - Qt override
+        self.mark_closed()
+        super().closeEvent(event)

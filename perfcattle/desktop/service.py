@@ -169,6 +169,10 @@ class DesktopService(QObject):
         self._require_open("export_report")
         return self._core.export_report(scene, destination)
 
+    def export_html(self, scene, destination=None, summary=None):
+        self._require_open("export_html")
+        return self._core.export_html(scene, destination, summary=summary)
+
     # -------------------------------------------------------------- shutdown
 
     @staticmethod

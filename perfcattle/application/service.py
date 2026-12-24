@@ -174,6 +174,178 @@ def build_log_compare_handlers(store, platform, scene1, scene2):
     }
 
 
+def _safe_store_call(store, method_name, platform, scene, default):
+    getter = getattr(store, method_name, None)
+    if not callable(getter):
+        return default
+    try:
+        value = getter(platform, scene)
+    except Exception as exc:
+        logger.debug("html summary %s failed: %s", method_name, exc)
+        return default
+    return value if isinstance(value, type(default)) else default
+
+
+def build_html_summary(store, platform, scene, overrides=None, metadata=None):
+    """Build the HTML report summary dict without Flask or request state.
+
+    Shared by the legacy Flask export routes and the desktop report page so
+    both produce identical chart/summary payloads. ``overrides`` supplies the
+    display values that the web page used to post from the browser (CPU/memory
+    averages, etc.) while chart series are always read from the report store.
+    """
+    if not platform:
+        try:
+            result = store.read_result(scene)
+        except Exception:
+            result = {}
+        if isinstance(result, dict):
+            platform = result.get("platform")
+    platform = platform or Platform.Android
+    if metadata is None:
+        try:
+            metadata = report_metadata(store, scene)
+        except Exception:
+            metadata = {}
+    metadata = dict(metadata or {})
+    try:
+        time_range = store.scene_time_range(scene)
+    except Exception:
+        time_range = {"min": 0.0, "max": 0.0}
+    if not isinstance(time_range, dict):
+        time_range = {"min": 0.0, "max": 0.0}
+
+    if platform == Platform.iOS:
+        fps_log = _safe_store_call(
+            store, "getFpsLog", platform, scene, {"fps": [], "jank": []}
+        )
+        summary = {
+            **metadata,
+            "cpu_app": "",
+            "cpu_sys": "",
+            "mem_total": "",
+            "mem_peak": "",
+            "gpu": "",
+            "fps": "",
+            "frame_stability": "",
+            "tem": "",
+            "current": "",
+            "voltage": "",
+            "power": "",
+            "net_send": "",
+            "net_recv": "",
+            "cpu_charts": _safe_store_call(
+                store, "getCpuLog", platform, scene,
+                {"cpuAppData": [], "cpuSysData": []},
+            ),
+            "mem_charts": _safe_store_call(
+                store, "getMemLog", platform, scene,
+                {"memTotalData": []},
+            ),
+            "net_charts": _safe_store_call(
+                store, "getFlowLog", platform, scene,
+                {"upFlow": [], "downFlow": []},
+            ),
+            "battery_charts": _safe_store_call(
+                store, "getBatteryLog", platform, scene,
+                {
+                    "batteryTem": [], "batteryCurrent": [],
+                    "batteryVoltage": [], "batteryPower": [],
+                },
+            ),
+            "fps_charts": fps_log,
+            "gpu_charts": _safe_store_call(
+                store, "getGpuLog", platform, scene, {"gpu": []}
+            ),
+            "time_range": time_range,
+        }
+        if isinstance(overrides, dict):
+            summary.update(overrides)
+        return summary
+
+    fps_log = _safe_store_call(
+        store, "getFpsLog", platform, scene, {"fps": [], "jank": []}
+    )
+    fps = fps_log.get("fps") if isinstance(fps_log.get("fps"), list) else []
+    jank = fps_log.get("jank") if isinstance(fps_log.get("jank"), list) else []
+    gpu_stats = _safe_store_call(
+        store, "getGpuStatsLog", platform, scene, {"avg": {}, "charts": {}}
+    )
+    unity_stats = _safe_store_call(
+        store, "getUnityStatsLog", platform, scene, {"avg": {}, "charts": {}}
+    )
+    unity_correlation = _safe_store_call(
+        store, "getUnityCorrelationLog", platform, scene, {"charts": {}}
+    )
+    summary = {
+        **metadata,
+        "cpu_app": "",
+        "cpu_sys": "",
+        "mem_total": "",
+        "mem_peak": "",
+        "mem_swap": "",
+        "fps": "",
+        "frame_stability": "",
+        "jank": "",
+        "level": "",
+        "tem": "",
+        "net_send": "",
+        "net_recv": "",
+        "file_read": 0,
+        "file_write": 0,
+        "thermal_cpu_avg": 0,
+        "thermal_gpu_avg": 0,
+        "gpu": "",
+        "cpu_charts": _safe_store_call(
+            store, "getCpuLog", platform, scene,
+            {"cpuAppData": [], "cpuSysData": []},
+        ),
+        "mem_charts": _safe_store_call(
+            store, "getMemLog", platform, scene,
+            {"memTotalData": [], "memSwapData": []},
+        ),
+        "mem_detail_charts": _safe_store_call(
+            store, "getMemDetailLog", platform, scene, {"memory_detail": {}}
+        ),
+        "thermal_charts": _safe_store_call(
+            store, "getThermalLog", platform, scene, {"thermal": {}}
+        ),
+        "net_charts": _safe_store_call(
+            store, "getFlowLog", platform, scene,
+            {"upFlow": [], "downFlow": []},
+        ),
+        "file_io_charts": _safe_store_call(
+            store, "getFileIOLog", platform, scene, {"read": [], "write": []}
+        ),
+        "battery_charts": _safe_store_call(
+            store, "getBatteryLog", platform, scene,
+            {"batteryLevel": [], "batteryTem": []},
+        ),
+        "fps_charts": fps,
+        "jank_charts": jank,
+        "gpu_charts": _safe_store_call(
+            store, "getGpuLog", platform, scene, {"gpu": []}
+        ),
+        "gpu_stats": gpu_stats.get("avg", {}) if isinstance(gpu_stats, dict) else {},
+        "gpu_stats_charts": gpu_stats.get("charts", {}) if isinstance(gpu_stats, dict) else {},
+        "unity_stats": unity_stats.get("avg", {}) if isinstance(unity_stats, dict) else {},
+        "unity_stats_charts": unity_stats.get("charts", {}) if isinstance(unity_stats, dict) else {},
+        "unity_correlation_charts": unity_correlation.get("charts", {}) if isinstance(unity_correlation, dict) else {},
+        "time_range": time_range,
+    }
+    if isinstance(unity_stats, dict):
+        for source, target_key in (
+            ("peaks", "unity_stats_peaks"),
+            ("frame_count", "unity_frame_count"),
+            ("unity_complete", "unity_complete"),
+        ):
+            if source in unity_stats:
+                summary[target_key] = unity_stats[source]
+    if isinstance(overrides, dict):
+        summary.update(overrides)
+    return summary
+
+
 def _is_junction(path):
     checker = getattr(os.path, "isjunction", None)
     if checker is None:
@@ -1324,6 +1496,53 @@ class PerfCattleService:
                     pass
                 raise
         return final_path
+
+    def export_html(self, scene, destination=None, summary=None):
+        """Export a self-contained HTML report without any Flask route.
+
+        ``destination=None`` writes the default ``report/<scene>/report.html``
+        like the legacy export routes. A destination file path (or existing
+        directory) writes there and returns the final path.
+        """
+        report_dir = self._report_dir()
+        resolve_scene_dir(report_dir, scene)
+        result = {}
+        try:
+            loaded = self.store.read_result(scene)
+            if isinstance(loaded, dict):
+                result = loaded
+        except Exception:
+            result = {}
+        platform = result.get("platform") or Platform.Android
+        metadata = report_metadata_from_result(result)
+        summary_dict = build_html_summary(
+            self.store, platform, scene, overrides=summary, metadata=metadata
+        )
+        make_html = (
+            getattr(self.store, "make_ios_html", None)
+            if platform == Platform.iOS
+            else getattr(self.store, "make_android_html", None)
+        )
+        if not callable(make_html):
+            raise RuntimeError("HTML exporter is unavailable")
+
+        target_path = None
+        if destination is not None and str(destination).strip():
+            text = str(destination)
+            target = os.path.abspath(os.path.expanduser(text))
+            if os.path.isdir(target) or text.endswith(os.sep) or (
+                os.altsep and text.endswith(os.altsep)
+            ):
+                os.makedirs(target, exist_ok=True)
+                target_path = os.path.join(target, "{}.html".format(scene))
+            else:
+                parent = os.path.dirname(target) or "."
+                os.makedirs(parent, exist_ok=True)
+                target_path = target
+            path = make_html(scene, summary_dict, report_path=target_path)
+        else:
+            path = make_html(scene, summary_dict)
+        return path
 
     # ------------------------------------------------------------ unity
 

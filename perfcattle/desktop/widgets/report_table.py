@@ -1,0 +1,177 @@
+"""Report list table widget with stable scene selection."""
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QHeaderView,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+COLUMNS = ("场景", "应用", "平台", "设备", "创建时间")
+SCENE_ROLE = Qt.UserRole + 1
+
+
+def _field(report, name, default=""):
+    if report is None:
+        return default
+    if isinstance(report, dict):
+        value = report.get(name, default)
+    else:
+        value = getattr(report, name, default)
+    return default if value is None else value
+
+
+class ReportTable(QWidget):
+    """Table of archived report scenes.
+
+    ``selectionChanged`` fires on user/CLI selection changes; ``reportActivated``
+    fires on double-click or Return/Enter.
+    """
+
+    selectionChanged = Signal(str)
+    reportActivated = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("reportTableWidget")
+        self._updating = False
+        self._last_emitted = None
+        self._reports = []
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.table = QTableWidget(0, len(COLUMNS), self)
+        self.table.setObjectName("reportTable")
+        self.table.setHorizontalHeaderLabels(list(COLUMNS))
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        layout.addWidget(self.table)
+
+        self.table.currentCellChanged.connect(self._on_current_cell_changed)
+        self.table.cellDoubleClicked.connect(self._on_double_clicked)
+
+    # --------------------------------------------------------------- public
+
+    def set_reports(self, reports):
+        reports = list(reports or [])
+        previous = self.selected_scene()
+        self._reports = reports
+        self._updating = True
+        self.table.blockSignals(True)
+        try:
+            self.table.clearContents()
+            self.table.setRowCount(len(reports))
+            preview_index = None
+            for row, report in enumerate(reports):
+                scene = str(_field(report, "scene", ""))
+                values = (
+                    scene,
+                    str(_field(report, "app", "")),
+                    str(_field(report, "platform", "")),
+                    str(_field(report, "devices", "")),
+                    str(_field(report, "ctime", "")),
+                )
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    if column == 0:
+                        item.setData(SCENE_ROLE, scene)
+                    self.table.setItem(row, column, item)
+                if previous is not None and scene == previous:
+                    preview_index = row
+            if preview_index is None and reports:
+                preview_index = 0
+            if preview_index is not None:
+                self.table.setCurrentCell(preview_index, 0)
+                self.table.selectRow(preview_index)
+        finally:
+            self.table.blockSignals(False)
+            self._updating = False
+        current = self.selected_scene()
+        self._last_emitted = current
+
+    def clear(self):
+        self.set_reports([])
+        self._last_emitted = None
+
+    def rowCount(self):
+        return self.table.rowCount()
+
+    def columnCount(self):
+        return self.table.columnCount()
+
+    def reports(self):
+        return list(self._reports)
+
+    def selected_scene(self):
+        row = self.table.currentRow()
+        if row < 0:
+            return None
+        item = self.table.item(row, 0)
+        if item is None:
+            return None
+        scene = item.data(SCENE_ROLE)
+        if scene is None:
+            scene = item.text()
+        scene = str(scene or "")
+        return scene or None
+
+    def select_scene(self, scene):
+        scene = str(scene or "")
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item is None:
+                continue
+            value = item.data(SCENE_ROLE) or item.text()
+            if str(value) == scene:
+                self.table.setCurrentCell(row, 0)
+                self.table.selectRow(row)
+                self.table.scrollToItem(item)
+                if self.selected_scene() != self._last_emitted:
+                    self._last_emitted = self.selected_scene()
+                    self.selectionChanged.emit(self.selected_scene())
+                return True
+        return False
+
+    # -------------------------------------------------------------- signals
+
+    def _on_current_cell_changed(self, row, _column, _prev_row, _prev_column):
+        if self._updating:
+            return
+        scene = self.selected_scene() if row >= 0 else None
+        if scene and scene != self._last_emitted:
+            self._last_emitted = scene
+            self.selectionChanged.emit(scene)
+        elif scene is None:
+            self._last_emitted = None
+
+    def _on_double_clicked(self, row, _column):
+        item = self.table.item(row, 0)
+        if item is None:
+            return
+        scene = item.data(SCENE_ROLE) or item.text()
+        if scene:
+            self.reportActivated.emit(str(scene))
+
+    def keyPressEvent(self, event):  # noqa: N802 - Qt override
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            scene = self.selected_scene()
+            if scene:
+                self.reportActivated.emit(scene)
+                event.accept()
+                return
+        super().keyPressEvent(event)

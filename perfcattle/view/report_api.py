@@ -3,6 +3,7 @@ from flask import Blueprint, request, send_file, jsonify
 from logzero import logger
 from perfcattle.application import PerfCattleService
 from perfcattle.application.service import (
+    build_html_summary,
     build_log_compare_handlers,
     build_log_data_handlers,
     remove_report_scenes,
@@ -247,46 +248,30 @@ def exportAndroidHtml():
     thermal_gpu_avg = method._request(request, "thermal_gpu_avg")
     gpu = method._request(request, "gpu")
     try:
-        fps_log = f.getFpsLog(Platform.Android, scene)
-        gpu_stats = f.getGpuStatsLog(Platform.Android, scene)
-        unity_stats = f.getUnityStatsLog(Platform.Android, scene)
-        unity_correlation = f.getUnityCorrelationLog(Platform.Android, scene)
-        summary_dict = {
-            **_report_metadata(scene),
-            "cpu_app": cpu_app,
-            "cpu_sys": cpu_sys,
-            "mem_total": mem_total,
-            "mem_peak": mem_peak,
-            "mem_swap": mem_swap,
-            "fps": fps,
-            "frame_stability": frame_stability,
-            "jank": jank,
-            "level": level,
-            "tem": temperature,
-            "net_send": net_send,
-            "net_recv": net_recv,
-            "file_read": file_read or 0,
-            "file_write": file_write or 0,
-            "thermal_cpu_avg": thermal_cpu_avg or 0,
-            "thermal_gpu_avg": thermal_gpu_avg or 0,
-            "gpu": gpu,
-            "cpu_charts": f.getCpuLog(Platform.Android, scene),
-            "mem_charts": f.getMemLog(Platform.Android, scene),
-            "mem_detail_charts": f.getMemDetailLog(Platform.Android, scene),
-            "thermal_charts": f.getThermalLog(Platform.Android, scene),
-            "net_charts": f.getFlowLog(Platform.Android, scene),
-            "file_io_charts": f.getFileIOLog(Platform.Android, scene),
-            "battery_charts": f.getBatteryLog(Platform.Android, scene),
-            "fps_charts": fps_log["fps"],
-            "jank_charts": fps_log["jank"],
-            "gpu_charts": f.getGpuLog(Platform.Android, scene),
-            "gpu_stats": gpu_stats["avg"],
-            "gpu_stats_charts": gpu_stats["charts"],
-            "unity_stats": unity_stats["avg"],
-            "unity_stats_charts": unity_stats["charts"],
-            "unity_correlation_charts": unity_correlation["charts"],
-            "time_range": f.scene_time_range(scene),
-        }
+        summary_dict = build_html_summary(
+            f,
+            Platform.Android,
+            scene,
+            overrides={
+                "cpu_app": cpu_app,
+                "cpu_sys": cpu_sys,
+                "mem_total": mem_total,
+                "mem_peak": mem_peak,
+                "mem_swap": mem_swap,
+                "fps": fps,
+                "frame_stability": frame_stability,
+                "jank": jank,
+                "level": level,
+                "tem": temperature,
+                "net_send": net_send,
+                "net_recv": net_recv,
+                "file_read": file_read or 0,
+                "file_write": file_write or 0,
+                "thermal_cpu_avg": thermal_cpu_avg or 0,
+                "thermal_gpu_avg": thermal_gpu_avg or 0,
+                "gpu": gpu,
+            },
+        )
         path = f.make_android_html(scene, summary_dict)
         result = {"status": 1, "msg": "success", "path": path}
     except Exception as e:
@@ -312,28 +297,26 @@ def exportiOSHtml():
     net_send = method._request(request, "net_send")
     net_recv = method._request(request, "net_recv")
     try:
-        summary_dict = {
-            **_report_metadata(scene),
-            "cpu_app": cpu_app,
-            "cpu_sys": cpu_sys,
-            "mem_total": mem_total,
-            "mem_peak": mem_peak,
-            "gpu": gpu,
-            "fps": fps,
-            "frame_stability": frame_stability,
-            "tem": temperature,
-            "current": current,
-            "voltage": voltage,
-            "power": power,
-            "net_send": net_send,
-            "net_recv": net_recv,
-            "cpu_charts": f.getCpuLog(Platform.iOS, scene),
-            "mem_charts": f.getMemLog(Platform.iOS, scene),
-            "net_charts": f.getFlowLog(Platform.iOS, scene),
-            "battery_charts": f.getBatteryLog(Platform.iOS, scene),
-            "fps_charts": f.getFpsLog(Platform.iOS, scene),
-            "gpu_charts": f.getGpuLog(Platform.iOS, scene),
-        }
+        summary_dict = build_html_summary(
+            f,
+            Platform.iOS,
+            scene,
+            overrides={
+                "cpu_app": cpu_app,
+                "cpu_sys": cpu_sys,
+                "mem_total": mem_total,
+                "mem_peak": mem_peak,
+                "gpu": gpu,
+                "fps": fps,
+                "frame_stability": frame_stability,
+                "tem": temperature,
+                "current": current,
+                "voltage": voltage,
+                "power": power,
+                "net_send": net_send,
+                "net_recv": net_recv,
+            },
+        )
         path = f.make_ios_html(scene, summary_dict)
         result = {"status": 1, "msg": "success", "path": path}
     except Exception as e:

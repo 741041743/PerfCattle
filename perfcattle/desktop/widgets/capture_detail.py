@@ -1,0 +1,752 @@
+"""Detail widget for one Unity FrameDebugger or memory-profiler capture."""
+from __future__ import annotations
+
+import json
+import os
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QHeaderView,
+    QLabel,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from perfcattle.report.captures import capture_path, capture_data, frame_summary
+from perfcattle.unity.frame_analysis import analyze_frame_debugger
+
+_MISSING = "--"
+
+
+def _fmt_int(value):
+    if value is None or isinstance(value, bool):
+        return _MISSING
+    try:
+        return str(int(value))
+    except (TypeError, ValueError):
+        return _MISSING
+
+
+def _fmt_bytes(value):
+    if value is None or isinstance(value, bool):
+        return _MISSING
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return _MISSING
+    magnitude = abs(number)
+    if magnitude >= 1024 * 1024 * 1024:
+        return "{:.2f} GB".format(number / (1024 ** 3))
+    if magnitude >= 1024 * 1024:
+        return "{:.2f} MB".format(number / (1024 ** 2))
+    if magnitude >= 1024:
+        return "{:.2f} KB".format(number / 1024.0)
+    return "{:.0f} B".format(number)
+
+
+def _fmt_value(value, key=""):
+    if value is None:
+        return _MISSING
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    if isinstance(value, (int, float)):
+        if key.endswith("_bytes"):
+            return _fmt_bytes(value)
+        if key.endswith("_kb"):
+            return "{} KB".format(value)
+        if abs(float(value) - round(float(value))) < 1e-9:
+            return str(int(round(float(value))))
+        return "{:.3f}".format(float(value)).rstrip("0").rstrip(".")
+    if isinstance(value, (dict, list, tuple)):
+        try:
+            text = json.dumps(value, ensure_ascii=False, default=str)
+        except Exception:
+            text = str(value)
+        return text if len(text) <= 180 else text[:177] + "..."
+    return str(value)
+
+
+def _fmt_bounds(bounds):
+    if not isinstance(bounds, dict):
+        return _MISSING
+    minimum = bounds.get("min")
+    maximum = bounds.get("max")
+
+    def vector(values):
+        if not isinstance(values, (list, tuple)):
+            return None
+        return "(" + ", ".join(_fmt_value(item) for item in values) + ")"
+
+    lo, hi = vector(minimum), vector(maximum)
+    if lo and hi:
+        return "min{} max{}".format(lo, hi)
+    return lo or hi or _MISSING
+
+
+def _join_list(values):
+    if not isinstance(values, (list, tuple)):
+        return _MISSING
+    parts = [str(item) for item in values if item not in (None, "")]
+    return ", ".join(parts) if parts else _MISSING
+
+
+def _make_table(parent=None):
+    table = QTableWidget(0, 0, parent)
+    table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+    table.setSelectionBehavior(QAbstractItemView.SelectRows)
+    table.setSelectionMode(QAbstractItemView.SingleSelection)
+    table.setAlternatingRowColors(True)
+    table.verticalHeader().setVisible(False)
+    return table
+
+
+def _fill_table(table, headers, rows):
+    table.clearContents()
+    table.setColumnCount(len(headers))
+    table.setHorizontalHeaderLabels([str(item) for item in headers])
+    table.setRowCount(len(rows))
+    for row_index, row in enumerate(rows):
+        for column, value in enumerate(row[: len(headers)]):
+            text = value if isinstance(value, str) else _fmt_value(value)
+            table.setItem(row_index, column, QTableWidgetItem(text))
+    header = table.horizontalHeader()
+    header.setSectionResizeMode(QHeaderView.Interactive)
+    header.setStretchLastSection(True)
+    table.resizeColumnsToContents()
+
+
+class CaptureDetail(QWidget):
+    """Render one capture's summary, tables, preview and event list.
+
+    Loading resolves the capture safely inside the report scene directory and
+    runs the existing :func:`perfcattle.report.captures.capture_data` loader so
+    frame documents receive the native FrameDebugger analysis. Missing,
+    corrupt, or out-of-root captures are reported as inline error text and
+    never raise.
+    """
+
+    def __init__(self, parent=None, loader=None):
+        super().__init__(parent)
+        self.setObjectName("captureDetail")
+        self._loader = loader
+        self._report = None
+        self._name = None
+        self._root = None
+        self._scene = None
+        self.kind = None
+        self.document = None
+        self.error = ""
+        self.summary = {}
+        self.tables = {}
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(6)
+
+        self.status_label = QLabel("请选择抓取文件", self)
+        self.status_label.setObjectName("captureStatus")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        self.summary_label = QLabel("", self)
+        self.summary_label.setObjectName("captureSummary")
+        self.summary_label.setWordWrap(True)
+        layout.addWidget(self.summary_label)
+
+        self.preview_meta_label = QLabel("", self)
+        self.preview_meta_label.setObjectName("capturePreviewMeta")
+        self.preview_meta_label.setHidden(True)
+        layout.addWidget(self.preview_meta_label)
+
+        self.preview_label = QLabel(self)
+        self.preview_label.setObjectName("capturePreview")
+        self.preview_label.setAlignment(Qt.AlignCenter)
+        self.preview_label.setMaximumHeight(360)
+        self.preview_label.setHidden(True)
+        layout.addWidget(self.preview_label)
+
+        self.notes_label = QLabel("", self)
+        self.notes_label.setObjectName("captureNotes")
+        self.notes_label.setWordWrap(True)
+        self.notes_label.setHidden(True)
+        layout.addWidget(self.notes_label)
+
+        self.tabs = QTabWidget(self)
+        self.tabs.setObjectName("captureTabs")
+        layout.addWidget(self.tabs, 1)
+
+        self.clear()
+
+    # --------------------------------------------------------------- public
+
+    def clear(self):
+        self.kind = None
+        self.document = None
+        self.error = ""
+        self.summary = {}
+        self._report = None
+        self._name = None
+        self._root = None
+        self._scene = None
+        self.status_label.setText("请选择抓取文件")
+        self.summary_label.setText("")
+        self.preview_label.clear()
+        self.preview_label.setHidden(True)
+        self.preview_meta_label.setText("")
+        self.preview_meta_label.setHidden(True)
+        self.notes_label.setText("")
+        self.notes_label.setHidden(True)
+        self._clear_tabs()
+
+    def has_error(self):
+        return bool(self.error)
+
+    @staticmethod
+    def _report_value(report, name, default=""):
+        if report is None:
+            return default
+        if isinstance(report, dict):
+            value = report.get(name, default)
+        else:
+            value = getattr(report, name, default)
+        return default if value is None else value
+
+    def _resolve_root(self, report):
+        scene = str(self._report_value(report, "scene", "") or "")
+        path = str(self._report_value(report, "path", "") or "")
+        if not scene or not path:
+            return None, scene
+        absolute = os.path.abspath(path)
+        if os.path.basename(absolute) == scene:
+            return os.path.dirname(absolute), scene
+        candidate = os.path.join(absolute, scene)
+        if os.path.isdir(candidate):
+            return absolute, scene
+        return os.path.dirname(absolute), scene
+
+    def _resolve_path(self, report, name):
+        root, scene = self._resolve_root(report)
+        if not root or not scene:
+            return None
+        return capture_path(root, scene, name)
+
+    def set_capture(self, report, name):
+        """Load and render capture ``name`` belonging to ``report``."""
+        self.clear()
+        self._report = report
+        self._name = str(name or "")
+        try:
+            root, scene = self._resolve_root(report)
+            self._root = root
+            self._scene = scene
+            path = capture_path(root, scene, self._name) if root else None
+            if path is None:
+                self._show_error("无法访问抓取文件: {}".format(self._name))
+                return
+            if self._loader is not None:
+                loaded = self._loader(report, self._name)
+                if isinstance(loaded, tuple) and len(loaded) == 2:
+                    kind, data = loaded
+                else:
+                    kind, data = None, loaded
+                if isinstance(data, dict) and not kind:
+                    kind = self._infer_kind(data)
+                self._set_loaded(kind, data, path=path)
+            else:
+                kind, data = capture_data(path)
+                self._set_loaded(kind, data, path=path)
+        except Exception as exc:
+            self._show_error(
+                "无法加载抓取 {}: {}: {}".format(
+                    self._name, type(exc).__name__, exc
+                )
+            )
+
+    @staticmethod
+    def _infer_kind(data):
+        if data.get("format") == "perfcattle-frame-debugger" or isinstance(
+            data.get("events"), list
+        ):
+            return "frame"
+        if any(
+            key in data
+            for key in (
+                "memory_stats",
+                "native_allocations",
+                "native_objects",
+                "memory_labels",
+                "system_memory",
+            )
+        ) or isinstance(data.get("capture"), dict):
+            return "memory"
+        return "frame"
+
+    def set_document(self, data, kind=None):
+        """Render an already loaded capture document (no path needed)."""
+        self.clear()
+        try:
+            if not isinstance(data, dict):
+                self._show_error("无效的抓取数据")
+                return
+            if not kind:
+                kind = self._infer_kind(data)
+            self._set_loaded(kind, data, path=None)
+        except Exception as exc:
+            self._show_error(
+                "无法渲染抓取: {}: {}".format(type(exc).__name__, exc)
+            )
+
+    # -------------------------------------------------------------- rendering
+
+    def _show_error(self, message):
+        self._clear_tabs()
+        self.kind = None
+        self.document = None
+        self.summary = {}
+        self.error = str(message)
+        self.status_label.setText(self.error)
+        self.summary_label.setText("")
+        self.preview_label.clear()
+        self.preview_label.setHidden(True)
+        self.preview_meta_label.setText("")
+        self.preview_meta_label.setHidden(True)
+        self.notes_label.setText("")
+        self.notes_label.setHidden(True)
+
+    def _clear_tabs(self):
+        while self.tabs.count():
+            widget = self.tabs.widget(0)
+            self.tabs.removeTab(0)
+            widget.deleteLater()
+        self.tables = {}
+
+    def _add_tab(self, key, title, headers, rows):
+        table = _make_table(self.tabs)
+        table.setObjectName("captureTable_{}".format(key))
+        _fill_table(table, headers, rows)
+        self.tables[key] = table
+        self.tabs.addTab(table, title)
+        return table
+
+    def _set_loaded(self, kind, data, path=None):
+        if not isinstance(data, dict):
+            raise ValueError("capture document must be a JSON object")
+        self.error = ""
+        self.document = data
+        self.kind = kind
+        self._clear_tabs()
+        if kind == "frame":
+            self._render_frame(data)
+        elif kind == "memory":
+            self._render_memory(data)
+        else:
+            self._show_error("未知抓取类型: {}".format(kind))
+            return
+        self.status_label.setText(
+            "{} · {}".format(
+                "帧调试器" if kind == "frame" else "内存快照",
+                self._name or "当前文档",
+            )
+        )
+
+    # ------------------------------------------------------------------ frame
+
+    def _render_frame(self, data):
+        analyze_frame_debugger(data)
+        analysis = data.get("analysis")
+        analysis = analysis if isinstance(analysis, dict) else {}
+        astats = analysis.get("stats")
+        astats = astats if isinstance(astats, dict) else {}
+        raw_summary = data.get("summary")
+        if not isinstance(raw_summary, dict) or not raw_summary:
+            try:
+                raw_summary = frame_summary(data)
+            except Exception:
+                raw_summary = {}
+        stats = dict(raw_summary)
+        for key in (
+            "render_passes",
+            "shaders",
+            "textures",
+            "meshes",
+            "render_targets",
+            "dispatches",
+            "clears",
+            "draw_events",
+        ):
+            if stats.get(key) is None and astats.get(key) is not None:
+                stats[key] = astats[key]
+        for key in ("event_count", "draw_calls", "vertices", "indices", "instances"):
+            if stats.get(key) is None:
+                stats[key] = astats.get(key)
+        self.summary = stats
+
+        items = [
+            ("事件", stats.get("event_count")),
+            ("Draw Calls", stats.get("draw_calls")),
+            ("顶点", stats.get("vertices")),
+            ("索引", stats.get("indices")),
+            ("实例", stats.get("instances")),
+            ("SetPass", stats.get("setpass")),
+            ("Pass 切换", stats.get("pass_switches")),
+            ("Pass 分组", stats.get("render_passes")),
+            ("Shader", stats.get("shaders")),
+            ("纹理", stats.get("textures")),
+            ("网格", stats.get("meshes")),
+        ]
+        self.summary_label.setText(
+            " | ".join(
+                "{}: {}".format(label, _fmt_int(value)) for label, value in items
+            )
+        )
+
+        self._render_preview(data)
+        warnings = analysis.get("warnings")
+        limitations = analysis.get("limitations")
+        notes = []
+        if isinstance(warnings, (list, tuple)):
+            notes.extend(str(item) for item in warnings if item)
+        if isinstance(limitations, (list, tuple)):
+            notes.extend(str(item) for item in limitations if item)
+        if notes:
+            self.notes_label.setText("\n".join(notes))
+            self.notes_label.setHidden(False)
+
+        passes = analysis.get("passes") or []
+        self._add_tab(
+            "passes",
+            "Pass 分组",
+            ["Pass", "渲染目标", "尺寸", "深度", "事件", "Draws", "顶点", "清屏", "序号范围"],
+            [
+                [
+                    item.get("name") or _MISSING,
+                    item.get("render_target") or _MISSING,
+                    "{}×{}".format(item.get("width"), item.get("height"))
+                    if item.get("width") and item.get("height")
+                    else _MISSING,
+                    "有" if item.get("has_depth_texture") else _MISSING,
+                    _fmt_int(item.get("events")),
+                    _fmt_int(item.get("draws")),
+                    _fmt_int(item.get("vertices")),
+                    _fmt_int(item.get("clears")),
+                    "{} – {}".format(
+                        _fmt_int(item.get("first_index")),
+                        _fmt_int(item.get("last_index")),
+                    ),
+                ]
+                for item in passes
+                if isinstance(item, dict)
+            ],
+        )
+
+        shaders = analysis.get("shaders") or []
+        self._add_tab(
+            "shaders",
+            "Shader",
+            ["名称", "事件", "Draws", "顶点", "Passes", "关键字", "属性", "纹理"],
+            [
+                [
+                    item.get("name") or _MISSING,
+                    _fmt_int(item.get("events")),
+                    _fmt_int(item.get("draws")),
+                    _fmt_int(item.get("vertices")),
+                    _join_list(item.get("passes")),
+                    _join_list(item.get("keywords")),
+                    self._format_properties(item.get("properties")),
+                    _join_list(item.get("textures")),
+                ]
+                for item in shaders
+                if isinstance(item, dict)
+            ],
+        )
+
+        targets = analysis.get("render_targets") or []
+        self._add_tab(
+            "render_targets",
+            "渲染目标",
+            ["名称", "尺寸", "格式", "深度", "回缓冲", "事件", "Draws"],
+            [
+                [
+                    item.get("name") or _MISSING,
+                    "{}×{}".format(item.get("width"), item.get("height"))
+                    if item.get("width") and item.get("height")
+                    else _MISSING,
+                    _fmt_int(item.get("format")),
+                    "有" if item.get("has_depth_texture") else _MISSING,
+                    "是" if item.get("is_back_buffer") else _MISSING,
+                    _fmt_int(item.get("events")),
+                    _fmt_int(item.get("draws")),
+                ]
+                for item in targets
+                if isinstance(item, dict)
+            ],
+        )
+
+        textures = analysis.get("textures") or []
+        self._add_tab(
+            "textures",
+            "纹理",
+            ["名称", "Shader 属性", "事件", "Draws"],
+            [
+                [
+                    item.get("name") or _MISSING,
+                    _join_list(item.get("property_names")),
+                    _fmt_int(item.get("events")),
+                    _fmt_int(item.get("draws")),
+                ]
+                for item in textures
+                if isinstance(item, dict)
+            ],
+        )
+
+        meshes = analysis.get("meshes") or []
+        self._add_tab(
+            "meshes",
+            "网格",
+            ["名称", "顶点", "索引", "子网格", "事件", "Draws", "包围盒"],
+            [
+                [
+                    item.get("name") or _MISSING,
+                    _fmt_int(item.get("vertex_count")),
+                    _fmt_int(item.get("index_count")),
+                    _fmt_int(item.get("submesh_count")),
+                    _fmt_int(item.get("events")),
+                    _fmt_int(item.get("draws")),
+                    _fmt_bounds(item.get("bounds")),
+                ]
+                for item in meshes
+                if isinstance(item, dict)
+            ],
+        )
+
+        events = data.get("events")
+        events = events if isinstance(events, list) else []
+        event_rows = []
+        for position, event in enumerate(events):
+            if not isinstance(event, dict):
+                continue
+            detail = event.get("detail")
+            detail = detail if isinstance(detail, dict) else {}
+            kind = event.get("kind")
+            if not kind:
+                kind = event.get("type_name") or ""
+            draw_count = event.get("draws")
+            if draw_count is None:
+                draw_count = detail.get("draw_call_count")
+            vertices = event.get("vertices")
+            if vertices is None:
+                vertices = detail.get("vertex_count")
+            indices = event.get("indices")
+            if indices is None:
+                indices = detail.get("index_count")
+            instances = event.get("instances")
+            if instances is None:
+                instances = detail.get("instance_count")
+            shader = event.get("shader")
+            if not shader:
+                real = detail.get("real_shader_name") or detail.get("original_shader_name")
+                pass_name = detail.get("pass_name") or detail.get("pass_light_mode")
+                if real and pass_name:
+                    shader = "{} / {}".format(real, pass_name)
+                else:
+                    shader = real or ""
+            mesh_name = event.get("mesh_name")
+            if not mesh_name:
+                mesh = detail.get("mesh")
+                mesh_name = mesh.get("name") if isinstance(mesh, dict) else ""
+            event_rows.append(
+                [
+                    _fmt_int(event.get("index", position)),
+                    str(event.get("type_name") or event.get("type") or ""),
+                    str(kind or ""),
+                    _fmt_int(event.get("pass")),
+                    str(shader or _MISSING),
+                    str(mesh_name or _MISSING),
+                    _fmt_int(draw_count),
+                    _fmt_int(vertices),
+                    _fmt_int(indices),
+                    _fmt_int(instances),
+                ]
+            )
+        self._add_tab(
+            "events",
+            "事件",
+            ["#", "类型", "Kind", "Pass", "Shader / Pass", "Mesh", "Draws", "顶点", "索引", "实例"],
+            event_rows,
+        )
+        self.event_count = len(event_rows)
+
+    @staticmethod
+    def _format_properties(properties):
+        if not isinstance(properties, dict):
+            return _MISSING
+        parts = []
+        for key in ("floats", "ints", "vectors", "matrices"):
+            values = properties.get(key)
+            if isinstance(values, (list, tuple)) and values:
+                parts.append("{}: {}".format(key, ", ".join(str(v) for v in values)))
+        return " | ".join(parts) if parts else _MISSING
+
+    def _render_preview(self, data):
+        self.preview_label.clear()
+        self.preview_label.setHidden(True)
+        self.preview_meta_label.setText("")
+        self.preview_meta_label.setHidden(True)
+        preview = data.get("preview")
+        if not isinstance(preview, dict) or not self._root or not self._scene:
+            return
+        file_name = preview.get("file")
+        if not file_name:
+            return
+        try:
+            path = capture_path(self._root, self._scene, file_name)
+        except Exception:
+            path = None
+        if path is None or not os.path.isfile(path):
+            return
+        pixmap = QPixmap(str(path))
+        if pixmap.isNull():
+            return
+        max_width = 720
+        if pixmap.width() > max_width:
+            pixmap = pixmap.scaledToWidth(max_width, Qt.SmoothTransformation)
+        self.preview_label.setPixmap(pixmap)
+        self.preview_label.setHidden(False)
+        meta = []
+        if preview.get("width") and preview.get("height"):
+            meta.append("{} × {}".format(preview.get("width"), preview.get("height")))
+        if preview.get("event_index") is not None:
+            meta.append("事件 #{}".format(preview.get("event_index")))
+        self.preview_meta_label.setText(" · ".join(meta))
+        self.preview_meta_label.setHidden(not bool(meta))
+
+    # ----------------------------------------------------------------- memory
+
+    def _render_memory(self, data):
+        memory_stats = data.get("memory_stats")
+        memory_stats = memory_stats if isinstance(memory_stats, dict) else {}
+        pss = data.get("pss")
+        pss = pss if isinstance(pss, dict) else None
+        allocations = data.get("native_allocations")
+        allocations = allocations if isinstance(allocations, dict) else {}
+        native_objects = data.get("native_objects")
+        native_objects = native_objects if isinstance(native_objects, dict) else {}
+        system_memory = data.get("system_memory")
+        system_memory = system_memory if isinstance(system_memory, dict) else {}
+        capture = data.get("capture")
+        capture = capture if isinstance(capture, dict) else {}
+
+        top_allocations = allocations.get("top_allocations")
+        top_allocations = top_allocations if isinstance(top_allocations, list) else []
+        top_sites = allocations.get("top_allocation_sites")
+        top_sites = top_sites if isinstance(top_sites, list) else []
+        allocators = data.get("allocators")
+        allocators = allocators if isinstance(allocators, list) else []
+        object_top = native_objects.get("top")
+        object_top = object_top if isinstance(object_top, list) else []
+        object_types = data.get("native_object_types")
+        object_types = object_types if isinstance(object_types, list) else []
+        system_regions = system_memory.get("top_names")
+        system_regions = system_regions if isinstance(system_regions, list) else []
+        labels = data.get("memory_labels")
+        labels = labels if isinstance(labels, list) else []
+
+        stats = {
+            "pss_total_kb": pss.get("total_kb") if pss else None,
+            "unity_used_bytes": memory_stats.get("total_used_bytes"),
+            "unity_reserved_bytes": memory_stats.get("total_reserved_bytes"),
+            "graphics_used_bytes": memory_stats.get("graphics_used_bytes"),
+            "allocation_count": allocations.get("allocation_count")
+            if allocations.get("allocation_count") is not None
+            else len(top_allocations),
+            "native_object_count": native_objects.get("count")
+            if native_objects.get("count") is not None
+            else len(object_top),
+            "memory_label_count": len(labels),
+        }
+        self.summary = stats
+        items = [
+            ("App PSS", "{} KB".format(stats["pss_total_kb"])
+             if stats["pss_total_kb"] is not None else _MISSING),
+            ("Unity 已用", _fmt_bytes(stats["unity_used_bytes"])),
+            ("Unity 预留", _fmt_bytes(stats["unity_reserved_bytes"])),
+            ("图形", _fmt_bytes(stats["graphics_used_bytes"])),
+            ("原生对象", _fmt_int(stats["native_object_count"])),
+            ("分配条目", _fmt_int(stats["allocation_count"])),
+        ]
+        self.summary_label.setText(
+            " | ".join("{}: {}".format(label, value) for label, value in items)
+        )
+
+        overview_rows = []
+        for key, value in memory_stats.items():
+            if isinstance(value, (dict, list, tuple)):
+                continue
+            overview_rows.append([str(key), _fmt_value(value, key)])
+        if pss is not None:
+            overview_rows.append(["pss.total_kb", _fmt_value(pss.get("total_kb"), "pss_kb")])
+            for key, value in pss.items():
+                if key in ("total_kb", "parts_kb"):
+                    continue
+                if isinstance(value, (dict, list, tuple)):
+                    continue
+                overview_rows.append(["pss.{}".format(key), _fmt_value(value, key)])
+        for key in ("platform", "unity_version", "captured_at", "scripting_backend"):
+            if capture.get(key) is not None:
+                overview_rows.append(["capture.{}".format(key), _fmt_value(capture.get(key))])
+        if not overview_rows and data.get("warnings"):
+            overview_rows.append(["warnings", _fmt_value(data.get("warnings"))])
+        self._add_tab("memory_overview", "内存概览", ["项目", "值"], overview_rows)
+
+        if top_allocations:
+            self._add_dict_tab("top_allocations", "大型分配", top_allocations)
+        if top_sites:
+            self._add_dict_tab("top_allocation_sites", "分配站点", top_sites)
+        if object_top:
+            self._add_dict_tab("native_objects", "原生对象", object_top)
+        if object_types:
+            self._add_dict_tab("native_object_types", "原生对象类型", object_types)
+        if allocators:
+            self._add_dict_tab("allocators", "分配器", allocators)
+        if system_regions:
+            self._add_dict_tab("system_regions", "系统区域", system_regions)
+
+        warnings = data.get("warnings")
+        limitations = data.get("limitations")
+        notes = []
+        if isinstance(warnings, (list, tuple)):
+            notes.extend(str(item) for item in warnings if item)
+        if isinstance(limitations, (list, tuple)):
+            notes.extend(str(item) for item in limitations if item)
+        if notes:
+            self.notes_label.setText("\n".join(notes))
+            self.notes_label.setHidden(False)
+
+    def _add_dict_tab(self, key, title, rows):
+        if not isinstance(rows, list):
+            return
+        headers = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for column in row:
+                if column not in headers and len(headers) < 10:
+                    headers.append(str(column))
+        if not headers:
+            return
+        table_rows = []
+        for row in rows[:200]:
+            if not isinstance(row, dict):
+                continue
+            table_rows.append(
+                [
+                    _fmt_value(row.get(header), header)
+                    for header in headers
+                ]
+            )
+        self._add_tab(key, title, headers, table_rows)

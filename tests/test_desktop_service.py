@@ -160,6 +160,8 @@ class FakeDesktopService(QObject):
         self.list_packages_calls = []
         self.list_devices_threads = []
         self.select_target_calls = []
+        self.reports = []
+        self.documents = {}
         self.closed = 0
         self.is_closed = False
         self.worker_pool = QThreadPool()
@@ -168,6 +170,28 @@ class FakeDesktopService(QObject):
     @property
     def is_active(self):
         return bool(self.core.is_running) or bool(self.core.is_stopping)
+
+    def list_reports(self):
+        if self.is_closed:
+            raise RuntimeError("DesktopService is closed")
+        return list(self.reports)
+
+    def load_report(self, scene):
+        if self.is_closed:
+            raise RuntimeError("DesktopService is closed")
+        if scene not in self.documents:
+            raise ValueError("scene not found: {}".format(scene))
+        return self.documents[scene]
+
+    def export_report(self, scene, destination):
+        if self.is_closed:
+            raise RuntimeError("DesktopService is closed")
+        return destination
+
+    def export_html(self, scene, destination=None):
+        if self.is_closed:
+            raise RuntimeError("DesktopService is closed")
+        return destination
 
     def list_devices(self, platform):
         if self.is_closed:
@@ -1670,14 +1694,17 @@ def test_main_window_constructs_without_device_io_and_navigates():
 
         window.nav_list.setCurrentRow(1)
         assert window.stack.currentIndex() == 1
-        placeholder = window.stack.widget(1)
-        assert isinstance(placeholder, QLabel)
-        assert "报告" in placeholder.text()
-        assert "即将迁移" in placeholder.text()
+        assert window.stack.widget(1) is window.reports_stack
+        assert window.reports_page is window.reports_stack.widget(0)
+        assert window.report_detail_page is window.reports_stack.widget(1)
+        assert _wait_until(
+            lambda: "暂无报告" in window.reports_page.status_label.text()
+        )
+        assert window.reports_stack.currentWidget() is window.reports_page
 
         window.nav_list.setCurrentRow(4)
         assert window.stack.currentIndex() == 4
-        assert "设置" in window.stack.widget(4).text()
+        assert window.stack.currentWidget() is window.settings_page
     finally:
         window.close()
 

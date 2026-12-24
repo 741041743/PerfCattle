@@ -1,0 +1,381 @@
+"""Settings page backed by the existing APM settings and selection caches."""
+from __future__ import annotations
+
+import os
+
+from logzero import logger
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFormLayout,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from perfcattle.core.selection_cache import ApmSelectionCache
+from perfcattle.core.settings_cache import ApmSettingsCache
+
+LANGUAGES = (("中文", "cn"), ("English", "en"))
+PLATFORMS = ("Android", "iOS")
+
+COLLECT_LABELS = {
+    "collectCpu": "CPU",
+    "collectMemory": "内存",
+    "collectNetwork": "网络",
+    "collectNetworkWifi": "仅 WiFi 网络",
+    "collectFileIO": "文件 IO",
+    "collectFps": "FPS",
+    "collectFpsSurfaceView": "SurfaceView FPS",
+    "collectRecordScreen": "录屏",
+    "collectGpu": "GPU",
+    "collectGpuStats": "GPU 扩展指标",
+    "collectBattery": "电池",
+    "collectMemoryDetail": "内存明细",
+    "collectThermal": "温度",
+    "collectCpuCore": "CPU 核心",
+    "collectDisk": "磁盘",
+    "collectEnergy": "能耗 (iOS)",
+    "collectUnity": "Unity 统计",
+}
+
+
+def _as_bool(value):
+    if isinstance(value, bool):
+        return value
+    text = str(value if value is not None else "").strip().lower()
+    return text in ("1", "true", "yes", "on")
+
+
+def _as_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+class SettingsPage(QWidget):
+    """Edit desktop-relevant APM settings and inspect persisted selections."""
+
+    settingsSaved = Signal(object)
+
+    def __init__(
+        self,
+        service=None,
+        parent=None,
+        settings_cache=None,
+        selection_cache=None,
+    ):
+        super().__init__(parent)
+        self.setObjectName("settingsPage")
+        self._service = service
+        self._settings_cache = (
+            settings_cache if settings_cache is not None else ApmSettingsCache
+        )
+        self._selection_cache = (
+            selection_cache if selection_cache is not None else ApmSelectionCache
+        )
+        self.settings_cache = self._settings_cache
+        self.selection_cache = self._selection_cache
+        self.selections = {}
+        self._build_ui()
+        self._connect_controls()
+        self.load()
+
+    # ------------------------------------------------------------------- UI
+
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(6)
+
+        self.report_dir_label = QLabel("", self)
+        self.report_dir_label.setObjectName("settingsReportDirLabel")
+        self.report_dir_label.setTextInteractionFlags(
+            self.report_dir_label.textInteractionFlags()
+        )
+        root.addWidget(self.report_dir_label)
+
+        self.tabs = QTabWidget(self)
+        self.tabs.setObjectName("settingsTabs")
+        root.addWidget(self.tabs, 1)
+
+        # --- basic tab
+        basic = QWidget(self)
+        form = QFormLayout(basic)
+        self.language_combo = QComboBox(basic)
+        self.language_combo.setObjectName("languageCombo")
+        for label, value in LANGUAGES:
+            self.language_combo.addItem(label, value)
+        self.platform_combo = QComboBox(basic)
+        self.platform_combo.setObjectName("defaultPlatformCombo")
+        self.platform_combo.addItems(list(PLATFORMS))
+        self.package_edit = QLineEdit(basic)
+        self.package_edit.setObjectName("defaultPackageEdit")
+        self.package_edit.setPlaceholderText("默认包名 / Bundle ID")
+        self.process_edit = QLineEdit(basic)
+        self.process_edit.setObjectName("defaultProcessEdit")
+        self.process_edit.setPlaceholderText("可选: pid:进程名")
+        self.record_max_size_edit = QLineEdit(basic)
+        self.record_max_size_edit.setObjectName("recordMaxSizeEdit")
+        self.record_max_fps_edit = QLineEdit(basic)
+        self.record_max_fps_edit.setObjectName("recordMaxFpsEdit")
+        self.record_video_bitrate_edit = QLineEdit(basic)
+        self.record_video_bitrate_edit.setObjectName("recordVideoBitRateEdit")
+        self.record_no_audio_check = QCheckBox("录制时静音", basic)
+        self.record_no_audio_check.setObjectName("recordNoAudioCheck")
+        form.addRow("语言", self.language_combo)
+        form.addRow("默认平台", self.platform_combo)
+        form.addRow("默认包名", self.package_edit)
+        form.addRow("默认进程", self.process_edit)
+        form.addRow("录制最大尺寸", self.record_max_size_edit)
+        form.addRow("录制最大帧率", self.record_max_fps_edit)
+        form.addRow("录制码率", self.record_video_bitrate_edit)
+        form.addRow("音频", self.record_no_audio_check)
+        self.tabs.addTab(basic, "基础")
+
+        # --- collection metrics tab
+        collect_tab = QWidget(self)
+        collect_layout = QVBoxLayout(collect_tab)
+        scroll = QScrollArea(collect_tab)
+        scroll.setWidgetResizable(True)
+        holder = QWidget(scroll)
+        grid = QGridLayout(holder)
+        grid.setContentsMargins(8, 8, 8, 8)
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(6)
+        self.collect_checks = {}
+        for index, (key, title) in enumerate(COLLECT_LABELS.items()):
+            check = QCheckBox(title, holder)
+            check.setObjectName("collect_{}".format(key))
+            grid.addWidget(check, index // 3, index % 3)
+            self.collect_checks[key] = check
+        scroll.setWidget(holder)
+        collect_layout.addWidget(scroll)
+        self.tabs.addTab(collect_tab, "采集指标")
+
+        # --- warnings / duration tab
+        thresholds = QWidget(self)
+        threshold_form = QFormLayout(thresholds)
+        self.cpu_warning_spin = self._spin(thresholds, "cpuWarningSpin")
+        self.mem_warning_spin = self._spin(thresholds, "memWarningSpin")
+        self.fps_warning_spin = self._spin(thresholds, "fpsWarningSpin")
+        self.gpu_warning_spin = self._spin(thresholds, "gpuWarningSpin")
+        self.duration_spin = self._spin(thresholds, "durationSpin", maximum=864000)
+        threshold_form.addRow("CPU 告警阈值", self.cpu_warning_spin)
+        threshold_form.addRow("内存告警阈值", self.mem_warning_spin)
+        threshold_form.addRow("FPS 告警阈值", self.fps_warning_spin)
+        threshold_form.addRow("GPU 告警阈值", self.gpu_warning_spin)
+        threshold_form.addRow("采集时长 (秒)", self.duration_spin)
+        self.tabs.addTab(thresholds, "告警与时长")
+
+        # --- persisted selections tab
+        selections = QWidget(self)
+        selection_layout = QVBoxLayout(selections)
+        self.selection_label = QLabel("", selections)
+        self.selection_label.setObjectName("settingsSelectionLabel")
+        self.selection_label.setWordWrap(True)
+        self.clear_selection_button = QPushButton("清空选择记录", selections)
+        self.clear_selection_button.setObjectName("clearSelectionsButton")
+        selection_layout.addWidget(self.selection_label, 1)
+        selection_layout.addWidget(self.clear_selection_button, 0)
+        self.tabs.addTab(selections, "已保存选择")
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 0, 0, 0)
+        self.reload_button = QPushButton("重新加载", self)
+        self.reload_button.setObjectName("settingsReloadButton")
+        self.save_button = QPushButton("保存设置", self)
+        self.save_button.setObjectName("settingsSaveButton")
+        self.status_label = QLabel("", self)
+        self.status_label.setObjectName("settingsStatusLabel")
+        footer.addWidget(self.reload_button)
+        footer.addWidget(self.save_button)
+        footer.addWidget(self.status_label, 1)
+        root.addLayout(footer)
+
+        self._update_report_dir_label()
+
+    def _spin(self, parent, name, maximum=100000):
+        spin = QSpinBox(parent)
+        spin.setObjectName(name)
+        spin.setRange(0, maximum)
+        spin.setValue(0)
+        return spin
+
+    def _connect_controls(self):
+        self.save_button.clicked.connect(self.save)
+        self.reload_button.clicked.connect(self.load)
+        self.clear_selection_button.clicked.connect(self.clear_selections)
+
+    # ---------------------------------------------------------------- helpers
+
+    def _set_status(self, text):
+        self.status_label.setText(str(text))
+
+    def _update_report_dir_label(self):
+        report_dir = None
+        if self._service is not None:
+            core = getattr(self._service, "core", self._service)
+            store = getattr(core, "store", None)
+            if store is not None:
+                report_dir = getattr(store, "report_dir", None)
+        if not report_dir:
+            report_dir = os.path.join(os.getcwd(), "report")
+        self.report_dir_label.setText("报告目录: {}".format(report_dir))
+
+    def _defaults(self):
+        defaults = dict(ApmSettingsCache.DEFAULTS)
+        cache_defaults = getattr(self._settings_cache, "DEFAULTS", None)
+        if isinstance(cache_defaults, dict):
+            defaults.update(cache_defaults)
+        return defaults
+
+    def _load_settings_values(self):
+        defaults = self._defaults()
+        loaded = {}
+        try:
+            loaded = self._settings_cache.load()
+        except Exception as exc:
+            logger.warning("load desktop settings failed: %s", exc)
+        settings = dict(defaults)
+        if isinstance(loaded, dict):
+            for key in list(settings):
+                value = loaded.get(key)
+                if value not in (None, "NaN"):
+                    settings[key] = value
+        return settings
+
+    @staticmethod
+    def _set_combo_data(combo, value, default_index=0):
+        index = combo.findData(value)
+        if index < 0:
+            index = combo.findText(str(value if value is not None else ""))
+        combo.setCurrentIndex(index if index >= 0 else default_index)
+
+    def _apply_settings(self, settings):
+        self._set_combo_data(self.language_combo, settings.get("language", "cn"))
+        self._set_combo_data(self.platform_combo, settings.get("platform", "Android"))
+        self.package_edit.setText(str(settings.get("defaultPackageName") or ""))
+        self.process_edit.setText(str(settings.get("defaultProcessName") or ""))
+        self.record_max_size_edit.setText(str(settings.get("recordMaxSize") or ""))
+        self.record_max_fps_edit.setText(str(settings.get("recordMaxFps") or ""))
+        self.record_video_bitrate_edit.setText(
+            str(settings.get("recordVideoBitRate") or "")
+        )
+        self.record_no_audio_check.setChecked(
+            _as_bool(settings.get("recordNoAudio", "1"))
+        )
+        for key, check in self.collect_checks.items():
+            check.setChecked(_as_bool(settings.get(key, "0")))
+        self.cpu_warning_spin.setValue(_as_int(settings.get("cpuWarning"), 0))
+        self.mem_warning_spin.setValue(_as_int(settings.get("memWarning"), 0))
+        self.fps_warning_spin.setValue(_as_int(settings.get("fpsWarning"), 0))
+        self.gpu_warning_spin.setValue(_as_int(settings.get("gpuWarning"), 0))
+        self.duration_spin.setValue(_as_int(settings.get("duration"), 0))
+
+    def _load_selections(self):
+        data = {}
+        try:
+            loaded = self._selection_cache.load_all()
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception as exc:
+            logger.warning("load desktop selection cache failed: %s", exc)
+        self.selections = data
+        if not data:
+            self.selection_label.setText("暂无已保存选择")
+            return
+        lines = []
+        for platform in sorted(data.keys()):
+            entry = data.get(platform)
+            if not isinstance(entry, dict):
+                continue
+            last_device = entry.get("lastDevice") or "--"
+            devices = entry.get("devices")
+            devices = devices if isinstance(devices, dict) else {}
+            packages = []
+            for device, selection in devices.items():
+                if not isinstance(selection, dict):
+                    continue
+                package = selection.get("packageName")
+                if package:
+                    packages.append("{}: {}".format(device, package))
+            line = "{}: 最近设备 {}".format(platform, last_device)
+            if packages:
+                line += " · " + "; ".join(packages)
+            lines.append(line)
+        self.selection_label.setText("\n".join(lines) or "暂无已保存选择")
+
+    # ---------------------------------------------------------------- public
+
+    def load(self):
+        self._apply_settings(self._load_settings_values())
+        self._load_selections()
+        self._set_status("已加载设置")
+        return self.values()
+
+    def values(self):
+        values = {
+            "language": self.language_combo.currentData() or "cn",
+            "platform": self.platform_combo.currentText().strip() or "Android",
+            "defaultPackageName": self.package_edit.text().strip(),
+            "defaultProcessName": self.process_edit.text().strip(),
+            "recordMaxSize": self.record_max_size_edit.text().strip(),
+            "recordMaxFps": self.record_max_fps_edit.text().strip(),
+            "recordVideoBitRate": self.record_video_bitrate_edit.text().strip(),
+            "recordNoAudio": "1" if self.record_no_audio_check.isChecked() else "0",
+            "cpuWarning": int(self.cpu_warning_spin.value()),
+            "memWarning": int(self.mem_warning_spin.value()),
+            "fpsWarning": int(self.fps_warning_spin.value()),
+            "gpuWarning": int(self.gpu_warning_spin.value()),
+            "duration": int(self.duration_spin.value()),
+        }
+        for key, check in self.collect_checks.items():
+            values[key] = "1" if check.isChecked() else "0"
+        return values
+
+    def save(self):
+        values = self.values()
+        cache = self._settings_cache
+        try:
+            save = getattr(cache, "save", None)
+            if callable(save):
+                saved = save(dict(values))
+            else:
+                save_all = getattr(cache, "save_all", None)
+                if not callable(save_all):
+                    raise RuntimeError("设置缓存不支持保存")
+                saved = save_all(dict(values))
+        except Exception as exc:
+            logger.exception("save desktop settings failed")
+            self._set_status("保存失败: {}".format(exc))
+            return False
+        if isinstance(saved, dict):
+            self._apply_settings(saved)
+        self._set_status("设置已保存")
+        self.settingsSaved.emit(values)
+        return True
+
+    def clear_selections(self):
+        cache = self._selection_cache
+        try:
+            save_all = getattr(cache, "save_all", None)
+            if not callable(save_all):
+                raise RuntimeError("选择缓存不支持清空")
+            save_all({})
+        except Exception as exc:
+            logger.exception("clear selection cache failed")
+            self._set_status("清空失败: {}".format(exc))
+            return False
+        self._load_selections()
+        self._set_status("选择记录已清空")
+        return True

@@ -1,0 +1,540 @@
+"""Analysis page: archived report metric charts, tree and capture timeline."""
+from __future__ import annotations
+
+import json
+import os
+
+from logzero import logger
+from PySide6.QtCore import QThreadPool, Qt, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QComboBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QPushButton,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from perfcattle.desktop.series_data import (
+    METRIC_SPECS,
+    extract_metric,
+    format_number,
+    log_tree,
+    metric_spec,
+    series_stats,
+)
+from perfcattle.desktop.widgets.charts import LineChartWidget
+from perfcattle.desktop.widgets.log_panel import LogPanel
+from perfcattle.desktop.workers import ServiceWorker, format_exception
+from perfcattle.report.captures import capture_path, frame_summary
+
+_KIND_TITLES = {"frame": "帧调试器", "memory": "内存快照", "other": "其他"}
+
+
+def _fmt_size(size):
+    try:
+        number = float(size or 0)
+    except (TypeError, ValueError):
+        return "--"
+    if number >= 1024 * 1024:
+        return "{:.1f} MB".format(number / (1024 ** 2))
+    if number >= 1024:
+        return "{:.1f} KB".format(number / 1024.0)
+    return "{:.0f} B".format(number)
+
+
+def _field(obj, name, default=""):
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        value = obj.get(name, default)
+    else:
+        value = getattr(obj, name, default)
+    return default if value is None else value
+
+
+def _capture_overview(report):
+    """Collect capture rows and frame event counts for the timeline table."""
+    captures = _field(report, "captures", []) or []
+    scene = str(_field(report, "scene", "") or "")
+    path = str(_field(report, "path", "") or "")
+    root = None
+    if scene and path:
+        absolute = os.path.abspath(path)
+        if os.path.basename(absolute) == scene:
+            root = os.path.dirname(absolute)
+        elif os.path.isdir(os.path.join(absolute, scene)):
+            root = absolute
+        else:
+            root = os.path.dirname(absolute)
+    rows = []
+    for entry in captures:
+        name = str(_field(entry, "name", "") or "")
+        if not name:
+            continue
+        kind = str(_field(entry, "kind", "") or "other")
+        size = _field(entry, "size", None)
+        events = None
+        if kind == "frame" and root:
+            try:
+                capture_file = capture_path(root, scene, name)
+                if capture_file is not None:
+                    with open(capture_file, encoding="utf-8-sig") as handle:
+                        document = json.load(
+                            handle, parse_constant=lambda _value: None
+                        )
+                    if isinstance(document, dict):
+                        events = frame_summary(document).get("event_count")
+            except Exception:
+                events = None
+        rows.append(
+            {"name": name, "kind": kind, "size": size, "events": events}
+        )
+    return rows
+
+
+class AnalysisPage(QWidget):
+    """Browse archived report logs as charts, hierarchy and captures."""
+
+    reportLoaded = Signal(str)
+
+    def __init__(self, service, parent=None, worker_runner=None, log_panel=None):
+        super().__init__(parent)
+        self.setObjectName("analysisPage")
+        self._service = service
+        self._worker_runner = worker_runner
+        self._workers = set()
+        self._log_panel = log_panel
+        self._closed = False
+        self._loaded = False
+        self._syncing = False
+        self._list_seq = 0
+        self._load_seq = 0
+        self._list_token = None
+        self._load_token = None
+        self.reports = []
+        self.current_report = None
+        self.current_overview = []
+        self.stats = {}
+
+        self._build_ui()
+        self._connect_controls()
+        self._set_status("就绪")
+
+    # ------------------------------------------------------------------- UI
+
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(6)
+
+        toolbar = QHBoxLayout()
+        toolbar.setContentsMargins(0, 0, 0, 0)
+        toolbar.addWidget(QLabel("报告", self))
+        self.scene_combo = QComboBox(self)
+        self.scene_combo.setObjectName("analysisSceneCombo")
+        self.scene_combo.setMinimumWidth(240)
+        self.reload_button = QPushButton("刷新", self)
+        self.reload_button.setObjectName("analysisReloadButton")
+        toolbar.addWidget(self.scene_combo)
+        toolbar.addWidget(self.reload_button)
+        toolbar.addSpacing(12)
+        toolbar.addWidget(QLabel("指标", self))
+        self.metric_combo = QComboBox(self)
+        self.metric_combo.setObjectName("analysisMetricCombo")
+        self.metric_combo.setMinimumWidth(180)
+        for key, title, unit in METRIC_SPECS:
+            label = "{} ({})".format(title, unit) if unit else title
+            self.metric_combo.addItem(label, key)
+        toolbar.addWidget(self.metric_combo)
+        self.status_label = QLabel("就绪", self)
+        self.status_label.setObjectName("analysisStatusLabel")
+        toolbar.addWidget(self.status_label, 1)
+        root.addLayout(toolbar)
+
+        self.scene_meta_label = QLabel("", self)
+        self.scene_meta_label.setObjectName("analysisMetaLabel")
+        self.scene_meta_label.setWordWrap(True)
+        root.addWidget(self.scene_meta_label)
+
+        self.chart = LineChartWidget(self)
+        self.chart.setObjectName("analysisChart")
+        self.chart.set_x_label("时间 (s)")
+        root.addWidget(self.chart, 3)
+
+        self.stats_label = QLabel("暂无数据", self)
+        self.stats_label.setObjectName("analysisStatsLabel")
+        self.stats_label.setWordWrap(True)
+        root.addWidget(self.stats_label)
+
+        splitter = QSplitter(Qt.Horizontal, self)
+        self.tree = QTreeWidget(splitter)
+        self.tree.setObjectName("analysisTree")
+        self.tree.setColumnCount(2)
+        self.tree.setHeaderLabels(["指标 / 组件", "数据点"])
+        self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.timeline_table = QTableWidget(0, 4, splitter)
+        self.timeline_table.setObjectName("analysisTimelineTable")
+        self.timeline_table.setHorizontalHeaderLabels(["抓取", "类型", "大小", "事件数"])
+        self.timeline_table.verticalHeader().setVisible(False)
+        self.timeline_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.timeline_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.timeline_table.horizontalHeader().setStretchLastSection(True)
+        splitter.addWidget(self.tree)
+        splitter.addWidget(self.timeline_table)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 1)
+        root.addWidget(splitter, 2)
+
+        self.log_panel = self._log_panel if self._log_panel is not None else LogPanel(self)
+        root.addWidget(self.log_panel, 1)
+
+    def _connect_controls(self):
+        self.reload_button.clicked.connect(self.reload)
+        self.metric_combo.currentIndexChanged.connect(self._on_metric_changed)
+        self.scene_combo.currentIndexChanged.connect(self._on_scene_changed)
+
+    # ---------------------------------------------------------------- helpers
+
+    def _set_status(self, text):
+        self.status_label.setText(str(text))
+
+    def _log(self, message):
+        self.log_panel.append(message)
+
+    def _pool(self):
+        pool = getattr(self._service, "worker_pool", None)
+        if pool is None:
+            pool = QThreadPool.globalInstance()
+        return pool
+
+    def _service_closed(self):
+        try:
+            closed = getattr(self._service, "is_closed", False)
+            if callable(closed):
+                closed = closed()
+            return bool(closed)
+        except Exception:
+            return False
+
+    def _reject_if_closed(self):
+        if self._closed or self._service_closed():
+            self._set_status("服务已关闭")
+            self._log("服务已关闭，无法执行操作")
+            return True
+        return False
+
+    def _run_worker(self, fn, args=(), kwargs=None, *, on_result=None, on_error=None):
+        if self._closed or self._service_closed():
+            return None
+        if self._worker_runner is not None:
+            try:
+                return self._worker_runner(
+                    fn, on_result=on_result, on_error=on_error
+                )
+            except Exception:
+                logger.exception("worker runner failed")
+                return None
+        worker = ServiceWorker(fn, *(args or ()), **(kwargs or {}))
+        try:
+            worker.signals.worker = worker
+        except Exception:
+            pass
+        if on_result is not None:
+            worker.signals.result.connect(on_result)
+        if on_error is not None:
+            worker.signals.error.connect(on_error)
+        worker.signals.finished.connect(self._on_worker_finished)
+        self._workers.add(worker)
+        self._pool().start(worker)
+        return worker
+
+    def _on_worker_finished(self):
+        sender = self.sender()
+        worker = getattr(sender, "worker", None)
+        if worker is None and sender is not None:
+            for item in list(self._workers):
+                if item.signals is sender:
+                    worker = item
+                    break
+        if worker is not None:
+            self._workers.discard(worker)
+
+    # ---------------------------------------------------------------- public
+
+    def ensure_loaded(self):
+        if not self._loaded:
+            self._loaded = True
+            self.reload()
+
+    def selected_scene(self):
+        data = self.scene_combo.currentData()
+        if data:
+            return str(data)
+        text = self.scene_combo.currentText().strip()
+        return text or None
+
+    def select_scene(self, scene):
+        index = self.scene_combo.findData(str(scene))
+        if index >= 0:
+            self.scene_combo.setCurrentIndex(index)
+            return True
+        return False
+
+    def current_metric_key(self):
+        key = self.metric_combo.currentData()
+        if key:
+            return str(key)
+        return str(self.metric_combo.currentText() or "")
+
+    def reload(self):
+        """Load the report list and load the first/selected report."""
+        if self._reject_if_closed():
+            return
+        self._list_seq += 1
+        token = (self._list_seq,)
+        self._list_token = token
+        service = self._service
+        self._set_status("正在加载报告列表…")
+        self._log("加载报告列表…")
+
+        def task():
+            try:
+                return token, True, service.list_reports()
+            except Exception as exc:
+                return token, False, format_exception(exc)
+
+        worker = self._run_worker(task, on_result=self._on_reports_result)
+        if worker is None:
+            self._set_status("服务已关闭")
+
+    def _on_reports_result(self, outcome):
+        if self._closed:
+            return
+        token, ok, payload = outcome
+        if token != self._list_token:
+            return
+        if not ok:
+            self._set_status("加载报告列表失败")
+            self._log("[错误] 加载报告列表失败: {}".format(payload))
+            return
+        reports = list(payload or [])
+        self.reports = reports
+        previous = self.selected_scene()
+        self._syncing = True
+        self.scene_combo.blockSignals(True)
+        try:
+            self.scene_combo.clear()
+            for info in reports:
+                scene = str(_field(info, "scene", "") or "")
+                if not scene:
+                    continue
+                app = str(_field(info, "app", "") or "")
+                ctime = str(_field(info, "ctime", "") or "")
+                label = " · ".join(item for item in (scene, app, ctime) if item)
+                self.scene_combo.addItem(label, scene)
+            if self.scene_combo.count():
+                index = self.scene_combo.findData(previous) if previous else -1
+                self.scene_combo.setCurrentIndex(index if index >= 0 else 0)
+        finally:
+            self.scene_combo.blockSignals(False)
+            self._syncing = False
+
+        if self.scene_combo.count():
+            self._set_status("共 {} 个报告".format(self.scene_combo.count()))
+            self._log("已加载 {} 个报告".format(self.scene_combo.count()))
+            scene = self.selected_scene()
+            if scene:
+                self.load_scene(scene)
+        else:
+            self._set_status("暂无报告")
+            self._log("暂无报告")
+            self._clear_report_view()
+
+    def _clear_report_view(self):
+        self.current_report = None
+        self.current_overview = []
+        self.stats = {}
+        self.scene_meta_label.setText("")
+        self.chart.set_series([])
+        self.stats_label.setText("暂无数据")
+        self.tree.clear()
+        self.timeline_table.setRowCount(0)
+
+    def load_scene(self, scene):
+        """Load one report scene off the GUI thread and render it."""
+        if self._reject_if_closed():
+            return
+        scene = str(scene or "").strip()
+        if not scene:
+            return
+        self._load_seq += 1
+        token = (self._load_seq, scene)
+        self._load_token = token
+        service = self._service
+        self._set_status("正在加载报告 {}…".format(scene))
+        self._log("加载报告: {}".format(scene))
+
+        def task():
+            try:
+                report = service.load_report(scene)
+                overview = _capture_overview(report)
+                return token, True, (report, overview)
+            except Exception as exc:
+                return token, False, format_exception(exc)
+
+        worker = self._run_worker(task, on_result=self._on_load_result)
+        if worker is None:
+            self._set_status("服务已关闭")
+
+    def _on_load_result(self, outcome):
+        if self._closed:
+            return
+        token, ok, payload = outcome
+        if token != self._load_token:
+            return
+        if not ok:
+            self._set_status("加载报告失败")
+            self._log("[错误] 加载报告失败: {}".format(payload))
+            self._clear_report_view()
+            return
+        report, overview = payload
+        self._apply_report(report, overview)
+
+    def _apply_report(self, report, overview):
+        self.current_report = report
+        self.current_overview = list(overview or [])
+        scene = str(_field(report, "scene", "") or "")
+        metadata = _field(report, "metadata", {}) or {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        time_range = _field(report, "time_range", {}) or {}
+        if not isinstance(time_range, dict):
+            time_range = {}
+        parts = [scene]
+        for key in ("app", "platform", "devices", "ctime"):
+            value = metadata.get(key)
+            if value:
+                parts.append(str(value))
+        try:
+            maximum = float(time_range.get("max", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            maximum = 0.0
+        if maximum > 0:
+            parts.append("{:.2f} 秒".format(maximum))
+        self.scene_meta_label.setText(" · ".join(item for item in parts if item))
+        self._populate_tree(_field(report, "logs", {}) or {})
+        self._populate_timeline(self.current_overview)
+        self._set_status("已加载报告: {}".format(scene))
+        self.reportLoaded.emit(scene)
+        self.render_metric()
+
+    def _populate_tree(self, logs):
+        self.tree.clear()
+        for title, total, children in log_tree(logs if isinstance(logs, dict) else {}):
+            top = QTreeWidgetItem([str(title), str(total)])
+            for label, count in children:
+                top.addChild(QTreeWidgetItem([str(label), str(count)]))
+            self.tree.addTopLevelItem(top)
+        self.tree.expandToDepth(0)
+
+    def _populate_timeline(self, overview):
+        self.timeline_table.setRowCount(len(overview))
+        for row, item in enumerate(overview):
+            kind = item.get("kind", "other")
+            events = item.get("events")
+            values = [
+                str(item.get("name", "")),
+                _KIND_TITLES.get(kind, str(kind)),
+                _fmt_size(item.get("size")),
+                str(events) if events is not None else "--",
+            ]
+            for column, value in enumerate(values):
+                self.timeline_table.setItem(row, column, QTableWidgetItem(value))
+        self.timeline_table.resizeColumnsToContents()
+
+    # -------------------------------------------------------------- rendering
+
+    def _on_scene_changed(self, _index):
+        if self._syncing or self._closed:
+            return
+        scene = self.selected_scene()
+        if scene:
+            self.load_scene(scene)
+
+    def _on_metric_changed(self, _index):
+        if self._closed:
+            return
+        self.render_metric()
+
+    @staticmethod
+    def _stats_text(label, stats, unit):
+        suffix = " {}".format(unit) if unit and unit != "%" else ("%" if unit == "%" else "")
+        return (
+            "{label}: 点数 {count} · 最小 {minimum}{suffix} · 最大 {maximum}{suffix}"
+            " · 平均 {average}{suffix} · 最新 {latest}{suffix}"
+        ).format(
+            label=label,
+            count=stats.get("count", 0),
+            minimum=format_number(stats.get("min")),
+            maximum=format_number(stats.get("max")),
+            average=format_number(stats.get("avg")),
+            latest=format_number(stats.get("latest")),
+            suffix=suffix,
+        )
+
+    def render_metric(self):
+        key = self.current_metric_key()
+        _key, title, unit = metric_spec(key)
+        report = self.current_report
+        if report is None:
+            self.chart.set_series([])
+            self.stats = {}
+            self.stats_label.setText("暂无数据")
+            return
+        logs = _field(report, "logs", {}) or {}
+        series = extract_metric(logs, key)
+        scene = str(_field(report, "scene", "") or "")
+        self.chart.set_title("{} · {}".format(scene, title) if scene else title)
+        self.chart.set_x_label("时间 (s)")
+        self.chart.set_y_label(unit or title)
+        self.chart.set_series(series)
+        stats_map = {}
+        for label, points in series:
+            stats_map[label] = series_stats(points)
+        self.stats = stats_map
+        if not stats_map:
+            self.stats_label.setText("无数据")
+            return
+        self.stats_label.setText(
+            "\n".join(
+                self._stats_text(label, stats, unit)
+                for label, stats in stats_map.items()
+            )
+        )
+
+    # --------------------------------------------------------------- closing
+
+    @property
+    def is_closed(self):
+        return self._closed
+
+    def mark_closed(self):
+        self._closed = True
+
+    def close(self):
+        self.mark_closed()
+        return super().close()
+
+    def closeEvent(self, event):  # noqa: N802 - Qt override
+        self.mark_closed()
+        super().closeEvent(event)
