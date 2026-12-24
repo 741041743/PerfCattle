@@ -7,7 +7,6 @@ from perfcattle.application.service import (
     build_log_compare_handlers,
     build_log_data_handlers,
     remove_report_scenes,
-    report_metadata,
 )
 from perfcattle.core.platform import Platform
 from perfcattle.device.manager import Devices
@@ -49,10 +48,6 @@ def _log_data_handlers(platform, scene):
 
 def _log_compare_handlers(platform, scene1, scene2):
     return build_log_compare_handlers(f, platform, scene1, scene2)
-
-
-def _report_metadata(scene):
-    return report_metadata(f, scene)
 
 
 def _request_scenes():

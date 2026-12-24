@@ -120,6 +120,78 @@ def _fill_table(table, headers, rows):
     table.resizeColumnsToContents()
 
 
+class CaptureAccessError(ValueError):
+    """Raised when a capture is missing or outside the report scene."""
+
+
+def _report_value(report, name, default=""):
+    if report is None:
+        return default
+    if isinstance(report, dict):
+        value = report.get(name, default)
+    else:
+        value = getattr(report, name, default)
+    return default if value is None else value
+
+
+def _resolve_root(report):
+    scene = str(_report_value(report, "scene", "") or "")
+    path = str(_report_value(report, "path", "") or "")
+    if not scene or not path:
+        return None, scene
+    absolute = os.path.abspath(path)
+    if os.path.basename(absolute) == scene:
+        return os.path.dirname(absolute), scene
+    candidate = os.path.join(absolute, scene)
+    if os.path.isdir(candidate):
+        return absolute, scene
+    return os.path.dirname(absolute), scene
+
+
+def _infer_kind(data):
+    if data.get("format") == "perfcattle-frame-debugger" or isinstance(
+        data.get("events"), list
+    ):
+        return "frame"
+    if any(
+        key in data
+        for key in (
+            "memory_stats",
+            "native_allocations",
+            "native_objects",
+            "memory_labels",
+            "system_memory",
+        )
+    ) or isinstance(data.get("capture"), dict):
+        return "memory"
+    return "frame"
+
+
+def load_capture(report, name, loader=None):
+    """Resolve and load one capture without touching Qt widgets.
+
+    Safe to run on a worker thread: it only reads files and returns
+    ``(kind, data, path)``. Missing or out-of-root captures raise
+    :class:`CaptureAccessError`; parse/loader errors propagate unchanged.
+    """
+    name = str(name or "")
+    root, scene = _resolve_root(report)
+    path = capture_path(root, scene, name) if root and scene else None
+    if path is None:
+        raise CaptureAccessError("无法访问抓取文件: {}".format(name))
+    if loader is not None:
+        loaded = loader(report, name)
+        if isinstance(loaded, tuple) and len(loaded) == 2:
+            kind, data = loaded
+        else:
+            kind, data = None, loaded
+        if isinstance(data, dict) and not kind:
+            kind = _infer_kind(data)
+    else:
+        kind, data = capture_data(path)
+    return kind, data, path
+
+
 class CaptureDetail(QWidget):
     """Render one capture's summary, tables, preview and event list.
 
@@ -143,6 +215,7 @@ class CaptureDetail(QWidget):
         self.error = ""
         self.summary = {}
         self.tables = {}
+        self.event_count = 0
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -189,6 +262,7 @@ class CaptureDetail(QWidget):
         self.document = None
         self.error = ""
         self.summary = {}
+        self.event_count = 0
         self._report = None
         self._name = None
         self._root = None
@@ -203,31 +277,29 @@ class CaptureDetail(QWidget):
         self.notes_label.setHidden(True)
         self._clear_tabs()
 
+    @property
+    def loader(self):
+        return self._loader
+
     def has_error(self):
         return bool(self.error)
 
+    def show_loading(self, name):
+        """Show a pending state while the capture loads on a worker thread."""
+        self.clear()
+        self._name = str(name or "")
+        self.status_label.setText("正在加载抓取: {}".format(self._name or "…"))
+
+    def show_error(self, message):
+        """Public error display for asynchronous load failures."""
+        self._show_error(message)
+
     @staticmethod
     def _report_value(report, name, default=""):
-        if report is None:
-            return default
-        if isinstance(report, dict):
-            value = report.get(name, default)
-        else:
-            value = getattr(report, name, default)
-        return default if value is None else value
+        return _report_value(report, name, default)
 
     def _resolve_root(self, report):
-        scene = str(self._report_value(report, "scene", "") or "")
-        path = str(self._report_value(report, "path", "") or "")
-        if not scene or not path:
-            return None, scene
-        absolute = os.path.abspath(path)
-        if os.path.basename(absolute) == scene:
-            return os.path.dirname(absolute), scene
-        candidate = os.path.join(absolute, scene)
-        if os.path.isdir(candidate):
-            return absolute, scene
-        return os.path.dirname(absolute), scene
+        return _resolve_root(report)
 
     def _resolve_path(self, report, name):
         root, scene = self._resolve_root(report)
@@ -236,30 +308,18 @@ class CaptureDetail(QWidget):
         return capture_path(root, scene, name)
 
     def set_capture(self, report, name):
-        """Load and render capture ``name`` belonging to ``report``."""
+        """Synchronously load and render capture ``name`` of ``report``."""
         self.clear()
         self._report = report
         self._name = str(name or "")
         try:
-            root, scene = self._resolve_root(report)
-            self._root = root
-            self._scene = scene
-            path = capture_path(root, scene, self._name) if root else None
-            if path is None:
-                self._show_error("无法访问抓取文件: {}".format(self._name))
-                return
-            if self._loader is not None:
-                loaded = self._loader(report, self._name)
-                if isinstance(loaded, tuple) and len(loaded) == 2:
-                    kind, data = loaded
-                else:
-                    kind, data = None, loaded
-                if isinstance(data, dict) and not kind:
-                    kind = self._infer_kind(data)
-                self._set_loaded(kind, data, path=path)
-            else:
-                kind, data = capture_data(path)
-                self._set_loaded(kind, data, path=path)
+            self._root, self._scene = self._resolve_root(report)
+            kind, data, path = load_capture(
+                report, self._name, loader=self._loader
+            )
+            self._set_loaded(kind, data, path=path)
+        except CaptureAccessError as exc:
+            self._show_error(str(exc))
         except Exception as exc:
             self._show_error(
                 "无法加载抓取 {}: {}: {}".format(
@@ -269,32 +329,21 @@ class CaptureDetail(QWidget):
 
     @staticmethod
     def _infer_kind(data):
-        if data.get("format") == "perfcattle-frame-debugger" or isinstance(
-            data.get("events"), list
-        ):
-            return "frame"
-        if any(
-            key in data
-            for key in (
-                "memory_stats",
-                "native_allocations",
-                "native_objects",
-                "memory_labels",
-                "system_memory",
-            )
-        ) or isinstance(data.get("capture"), dict):
-            return "memory"
-        return "frame"
+        return _infer_kind(data)
 
-    def set_document(self, data, kind=None):
+    def set_document(self, data, kind=None, report=None, name=None):
         """Render an already loaded capture document (no path needed)."""
         self.clear()
         try:
+            if report is not None:
+                self._report = report
+                self._name = str(name or "")
+                self._root, self._scene = self._resolve_root(report)
             if not isinstance(data, dict):
                 self._show_error("无效的抓取数据")
                 return
             if not kind:
-                kind = self._infer_kind(data)
+                kind = _infer_kind(data)
             self._set_loaded(kind, data, path=None)
         except Exception as exc:
             self._show_error(
@@ -308,6 +357,7 @@ class CaptureDetail(QWidget):
         self.kind = None
         self.document = None
         self.summary = {}
+        self.event_count = 0
         self.error = str(message)
         self.status_label.setText(self.error)
         self.summary_label.setText("")

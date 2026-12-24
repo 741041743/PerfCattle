@@ -1,6 +1,8 @@
 """Reports page: archived report list with reload, open and ZIP export."""
 from __future__ import annotations
 
+import os
+
 from logzero import logger
 from PySide6.QtCore import QThreadPool, Signal
 from PySide6.QtWidgets import (
@@ -12,6 +14,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from perfcattle.desktop.file_actions import open_in_file_manager
 from perfcattle.desktop.widgets.log_panel import LogPanel
 from perfcattle.desktop.widgets.report_table import ReportTable
 from perfcattle.desktop.workers import ServiceWorker, format_exception
@@ -24,13 +27,21 @@ class ReportsPage(QWidget):
     sceneOpened = Signal(str)
     reportExported = Signal(str)
 
-    def __init__(self, service, parent=None, worker_runner=None, log_panel=None):
+    def __init__(
+        self,
+        service,
+        parent=None,
+        worker_runner=None,
+        log_panel=None,
+        folder_opener=None,
+    ):
         super().__init__(parent)
         self.setObjectName("reportsPage")
         self._service = service
         self._worker_runner = worker_runner
         self._workers = set()
         self._log_panel = log_panel
+        self._folder_opener = folder_opener
         self._closed = False
         self._loaded = False
         self._list_seq = 0
@@ -61,11 +72,14 @@ class ReportsPage(QWidget):
         self.open_button.setObjectName("reportsOpenButton")
         self.export_button = QPushButton("导出", self)
         self.export_button.setObjectName("reportsExportButton")
+        self.open_folder_button = QPushButton("打开目录", self)
+        self.open_folder_button.setObjectName("reportsOpenFolderButton")
         self.status_label = QLabel("就绪", self)
         self.status_label.setObjectName("reportsStatusLabel")
         toolbar.addWidget(self.reload_button)
         toolbar.addWidget(self.open_button)
         toolbar.addWidget(self.export_button)
+        toolbar.addWidget(self.open_folder_button)
         toolbar.addWidget(self.status_label, 1)
         root.addLayout(toolbar)
 
@@ -79,6 +93,7 @@ class ReportsPage(QWidget):
         self.reload_button.clicked.connect(self.reload)
         self.open_button.clicked.connect(self._open_selected)
         self.export_button.clicked.connect(self._export_selected)
+        self.open_folder_button.clicked.connect(self._open_selected_folder)
         self.table.reportActivated.connect(self.open_report)
 
     # ---------------------------------------------------------------- helpers
@@ -321,6 +336,45 @@ class ReportsPage(QWidget):
             self._log("请先选择报告")
             return
         self.export_report(scene, None)
+
+    def _report_dir(self):
+        service = self._service
+        core = getattr(service, "core", service)
+        store = getattr(core, "store", None)
+        if store is None:
+            store = getattr(service, "store", None)
+        report_dir = getattr(store, "report_dir", None) if store is not None else None
+        return str(report_dir) if report_dir else ""
+
+    def _folder_target(self, scene=None):
+        scene = str(scene or self.table.selected_scene() or "").strip()
+        report_dir = self._report_dir()
+        if report_dir and scene:
+            candidate = os.path.join(report_dir, scene)
+            if os.path.isdir(candidate):
+                return os.path.abspath(candidate)
+        if report_dir and os.path.isdir(report_dir):
+            return os.path.abspath(report_dir)
+        return None
+
+    def open_folder(self, scene=None):
+        """Reveal the selected (or root) report folder in the file manager."""
+        folder = self._folder_target(scene)
+        if not folder:
+            self._set_status("找不到报告目录")
+            self._log("找不到报告目录")
+            return False
+        opened = open_in_file_manager(folder, opener=self._folder_opener)
+        if opened:
+            self._set_status("已打开报告目录")
+            self._log("打开目录: {}".format(folder))
+        else:
+            self._set_status("无法打开报告目录")
+            self._log("[错误] 无法打开目录: {}".format(folder))
+        return opened
+
+    def _open_selected_folder(self):
+        self.open_folder(self.table.selected_scene())
 
     # --------------------------------------------------------------- closing
 

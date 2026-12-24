@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 
 from logzero import logger
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -100,7 +100,7 @@ class SettingsPage(QWidget):
         self.report_dir_label = QLabel("", self)
         self.report_dir_label.setObjectName("settingsReportDirLabel")
         self.report_dir_label.setTextInteractionFlags(
-            self.report_dir_label.textInteractionFlags()
+            Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard
         )
         root.addWidget(self.report_dir_label)
 

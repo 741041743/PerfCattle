@@ -263,10 +263,10 @@ def _write_logs(scene_dir):
     )
     (scene_dir / "battery_level.log").write_text("10:00:01=90\n", encoding="utf-8")
     (scene_dir / "battery_tem.log").write_text("10:00:01=31.5\n", encoding="utf-8")
-    (scene_dir / "upflow.log").write_text("10:00:01=5\n", encoding="utf-8")
-    (scene_dir / "downflow.log").write_text("10:00:01=8\n", encoding="utf-8")
-    (scene_dir / "file_read.log").write_text("10:00:01=10\n", encoding="utf-8")
-    (scene_dir / "file_write.log").write_text("10:00:01=20\n", encoding="utf-8")
+    (scene_dir / "upflow.log").write_text("10:00:01=1024\n", encoding="utf-8")
+    (scene_dir / "downflow.log").write_text("10:00:01=2048\n", encoding="utf-8")
+    (scene_dir / "file_read.log").write_text("10:00:01=1024\n", encoding="utf-8")
+    (scene_dir / "file_write.log").write_text("10:00:01=2048\n", encoding="utf-8")
     (scene_dir / "disk_used.log").write_text("10:00:01=1000\n", encoding="utf-8")
     (scene_dir / "disk_free.log").write_text("10:00:01=2000\n", encoding="utf-8")
     (scene_dir / "thermal_cpu.log").write_text("10:00:01=45\n", encoding="utf-8")
@@ -335,7 +335,8 @@ def _synthetic_logs():
         "unity_stats": {
             "avg": {"draw_calls": 105.0},
             "charts": {
-                "draw_calls": [{"x": 0.0, "y": 100.0}, {"x": 1.0, "y": 110.0}]
+                "draw_calls": [{"x": 0.0, "y": 100.0}, {"x": 1.0, "y": 110.0}],
+                "frame": [{"x": 0.0, "y": 1.0}, {"x": 1.0, "y": 2.0}],
             },
         },
         "unity_correlation": {"charts": {}},
@@ -517,6 +518,9 @@ def test_series_data_extracts_logs_stats_and_tree():
     assert extract_metric(logs, "missing") == []
     assert extract_metric({}, "cpu_app") == []
 
+    unity = extract_metric(logs, "unity_stats")
+    assert [name for name, _ in unity] == ["draw_calls"]
+
     counts = dict(log_point_counts(logs))
     assert counts["CPU"] == 5
     assert counts["FPS"] == 4
@@ -659,6 +663,21 @@ def test_reports_page_export_error_is_logged(tmp_path):
         page.close()
 
 
+def test_reports_page_open_folder_is_injectable(tmp_path):
+    scene_dir = _make_frame_report(tmp_path, "scene_a")
+    service = FakeReportService(tmp_path)
+    opened = []
+    page = ReportsPage(
+        service, folder_opener=lambda folder: opened.append(folder) or True
+    )
+    try:
+        assert page.open_folder("scene_a") is True
+        assert opened == [os.path.abspath(str(scene_dir))]
+        assert str(scene_dir) in page.log_panel.text()
+    finally:
+        page.close()
+
+
 def test_reports_page_guards_closed_service(tmp_path):
     service = FakeReportService(tmp_path)
     page = ReportsPage(service)
@@ -725,10 +744,12 @@ def test_capture_detail_frame_renders_analysis_tables(tmp_path):
         # Missing preview metadata is skipped silently.
         assert detail.preview_label.isHidden()
 
+        assert detail.event_count == 4
         detail.clear()
         assert detail.kind is None
         assert detail.document is None
         assert detail.error == ""
+        assert detail.event_count == 0
         assert detail.status_label.text() == "请选择抓取文件"
     finally:
         detail.close()
@@ -805,6 +826,7 @@ def test_capture_detail_malformed_missing_and_traversal_show_errors(tmp_path):
         detail.set_capture(report, "missing.frame-debugger.json")
         assert detail.error
         assert detail.kind is None
+        assert detail.event_count == 0
 
         detail.set_capture(report, "../result.json")
         assert detail.error
@@ -843,6 +865,7 @@ def test_report_detail_page_renders_metadata_logs_captures_and_capture(tmp_path)
         for value in ("com.demo.game", "Android", "serial-1", "2026-01-01-10-00-00"):
             assert value in meta
         assert "时间范围" in meta
+        assert "0.00 – 2.00 秒" in meta
         assert page.log_table.rowCount() == len(log_point_counts(report.logs))
         logs_text = " ".join(
             page.log_table.item(row, 0).text()
@@ -852,7 +875,7 @@ def test_report_detail_page_renders_metadata_logs_captures_and_capture(tmp_path)
         assert "FPS" in logs_text
         assert page.capture_list.count() == 1
         assert "frame.frame-debugger.json" in page.capture_list.item(0).text()
-        assert page.capture_detail.kind == "frame"
+        assert _wait_until(lambda: page.capture_detail.kind == "frame")
         assert page.capture_detail.tables["events"].rowCount() == 4
 
         page.back_button.click()
@@ -888,6 +911,108 @@ def test_report_detail_page_handles_empty_and_partial_reports(tmp_path):
         assert page.capture_detail.kind is None
         assert page.capture_detail.status_label.text() == "请选择抓取文件"
         assert "未加载" not in page.status_label.text()
+    finally:
+        page.close()
+
+
+def test_report_detail_page_does_not_mutate_report_metadata(tmp_path):
+    service = FakeReportService(tmp_path)
+    page = ReportDetailPage(service)
+    try:
+        report = ReportData(
+            scene="scene_meta",
+            path="",
+            metadata={"app": "com.a"},
+            result={"app": "ignored", "platform": "Android"},
+            logs={},
+            captures=[],
+            time_range={},
+        )
+        page.set_report(report)
+        assert report.metadata == {"app": "com.a"}
+        assert "Android" in page.meta_label.text()
+    finally:
+        page.close()
+
+
+def test_report_detail_page_loads_captures_off_thread_and_discards_stale(tmp_path):
+    scene = "scene_async"
+    scene_dir = _make_frame_report(tmp_path, scene)
+    unity_dir = scene_dir / "unity"
+    first_doc = _frame_document()
+    first_doc["product_name"] = "First"
+    second_doc = _frame_document()
+    second_doc["product_name"] = "Second"
+    (unity_dir / "first.frame-debugger.json").write_text(
+        json.dumps(first_doc), encoding="utf-8"
+    )
+    (unity_dir / "second.frame-debugger.json").write_text(
+        json.dumps(second_doc), encoding="utf-8"
+    )
+    report = _report_data(
+        scene,
+        scene_dir,
+        captures=[
+            {"name": "first.frame-debugger.json", "size": 10, "kind": "frame"},
+            {"name": "second.frame-debugger.json", "size": 10, "kind": "frame"},
+        ],
+    )
+    service = FakeReportService(tmp_path)
+    service.documents[scene] = report
+    started = threading.Event()
+    release = threading.Event()
+    loader_threads = []
+
+    def blocking_loader(loaded_report, name):
+        loader_threads.append(threading.get_ident())
+        if name.startswith("first"):
+            started.set()
+            release.wait(2.0)
+            return "frame", first_doc
+        return "frame", second_doc
+
+    page = ReportDetailPage(service, capture_loader=blocking_loader)
+    try:
+        before = time.monotonic()
+        page.set_report(report)
+        assert time.monotonic() - before < 0.5
+        assert started.wait(1.0)
+        _process_events(5)
+        assert page.capture_detail.kind is None
+        assert "正在加载" in page.capture_detail.status_label.text()
+        assert loader_threads and loader_threads[0] != threading.get_ident()
+
+        # Selecting a second capture while the first is still loading must not
+        # block the GUI thread either, and its result applies immediately.
+        page.capture_list.setCurrentRow(1)
+        assert _wait_until(
+            lambda: page.capture_detail.kind == "frame"
+            and page.capture_detail.document is not None
+            and page.capture_detail.document.get("product_name") == "Second"
+        )
+        release.set()
+        _process_events(20)
+        assert page.capture_detail.document.get("product_name") == "Second"
+        assert all(tid != threading.get_ident() for tid in loader_threads)
+    finally:
+        release.set()
+        page.close()
+
+
+def test_report_detail_page_open_folder_is_injectable(tmp_path):
+    scene = "scene_folder"
+    scene_dir = _make_frame_report(tmp_path, scene)
+    report = _report_data(scene, scene_dir)
+    service = FakeReportService(tmp_path)
+    opened = []
+    page = ReportDetailPage(
+        service, folder_opener=lambda folder: opened.append(folder) or True
+    )
+    try:
+        page.set_report(report)
+        assert page.open_folder() is True
+        assert opened == [os.path.abspath(str(scene_dir))]
+        assert str(scene_dir) in page.log_panel.text()
     finally:
         page.close()
 
@@ -1078,6 +1203,7 @@ def test_settings_page_load_save_round_trip(tmp_path, temp_caches):
     page = SettingsPage(service)
     try:
         assert str(tmp_path) in page.report_dir_label.text()
+        assert page.report_dir_label.textInteractionFlags() & Qt.TextSelectableByMouse
         assert page.language_combo.currentData() == "cn"
         assert page.platform_combo.currentText() == "Android"
         assert page.collect_checks["collectCpu"].isChecked()
@@ -1199,6 +1325,33 @@ def test_build_html_summary_and_service_export_html(tmp_path, monkeypatch):
         "gpu", "jank_charts", "gpu_charts", "gpu_stats", "unity_stats_charts",
     ):
         assert key in summary
+    assert summary["cpu_app"] == "20.0%"
+    assert summary["cpu_sys"] == "40.0%"
+    assert summary["mem_total"] == "110.0MB"
+    assert summary["mem_peak"] == "120.0MB"
+    assert summary["mem_swap"] == "5.0MB"
+    assert summary["fps"] == "59FPS"
+    assert summary["frame_stability"] not in ("", None, 0)
+    assert summary["jank"] == "60/min"
+    assert summary["level"] == "90%"
+    assert summary["tem"] == "31.5°C"
+    assert summary["net_send"] == "1.0MB"
+    assert summary["net_recv"] == "2.0MB"
+    assert summary["file_read"] == "1.0MB"
+    assert summary["file_write"] == "2.0MB"
+    assert summary["gpu"] == 42.25
+    assert summary["thermal_cpu_avg"] == "45°C"
+    assert summary["thermal_gpu_avg"] == 0
+
+    override_summary = build_html_summary(
+        service.store,
+        "Android",
+        "scene_html",
+        overrides={"cpu_app": "99%", "cpu_sys": "", "gpu": "88.5"},
+    )
+    assert override_summary["cpu_app"] == "99%"
+    assert override_summary["cpu_sys"] == "40.0%"
+    assert override_summary["gpu"] == "88.5"
 
     destination = tmp_path / "exports" / "scene_html.html"
     path = service.export_html("scene_html", str(destination))
@@ -1207,6 +1360,15 @@ def test_build_html_summary_and_service_export_html(tmp_path, monkeypatch):
     html = destination.read_text(encoding="utf-8")
     assert "com.demo.game" in html
     assert "scene_html" in html
+    assert "Avg: </div>" not in html
+    assert "Max: </div>" not in html
+    assert "Final: </div>" not in html
+    assert "Avg: 20.0%" in html
+    assert "Avg: 42.25%" in html
+    assert "Avg: 45°C" in html
+    assert "60/min" in html
+    assert "1.0MB" in html
+    assert "2.0MB" in html
 
     default_path = service.export_html("scene_html")
     assert Path(default_path).is_file()
@@ -1218,9 +1380,61 @@ def test_build_html_summary_and_service_export_html(tmp_path, monkeypatch):
     ios_dir = report_dir / "scene_ios"
     _write_result(ios_dir, "scene_ios", platform="iOS")
     _write_logs(ios_dir)
+    (ios_dir / "battery_current.log").write_text(
+        "10:00:01=100\n10:00:02=200\n", encoding="utf-8"
+    )
+    (ios_dir / "battery_voltage.log").write_text(
+        "10:00:01=4000\n", encoding="utf-8"
+    )
+    (ios_dir / "battery_power.log").write_text(
+        "10:00:01=3900\n", encoding="utf-8"
+    )
+    ios_summary = build_html_summary(service.store, "iOS", "scene_ios")
+    assert ios_summary["cpu_app"] == "20.0%"
+    assert ios_summary["cpu_sys"] == "40.0%"
+    assert ios_summary["mem_total"] == "110.0MB"
+    assert ios_summary["mem_peak"] == "120.0MB"
+    assert ios_summary["gpu"] == 42.25
+    assert ios_summary["fps"] == "59FPS"
+    assert ios_summary["frame_stability"] not in ("", None, 0)
+    assert ios_summary["tem"] == 31
+    assert ios_summary["current"] == 150
+    assert ios_summary["voltage"] == 4000
+    assert ios_summary["power"] == 3900
+    assert ios_summary["net_send"] == "1.0MB"
+    assert ios_summary["net_recv"] == "2.0MB"
+
     ios_dest = tmp_path / "exports" / "scene_ios.html"
     service.export_html("scene_ios", str(ios_dest))
     assert ios_dest.is_file()
+    ios_html = ios_dest.read_text(encoding="utf-8")
+    assert "Avg: </div>" not in ios_html
+    assert "Final: </div>" not in ios_html
+    assert "Avg: 20.0%" in ios_html
+    assert "Avg: 42.25%" in ios_html
+    assert "Avg: 150mA" in ios_html
+    assert "Avg: 4000mW" in ios_html
+    assert "Avg: 3900mV" in ios_html
+    assert "Final: 31" in ios_html
+    assert "1.0MB" in ios_html
+    assert "2.0MB" in ios_html
+
+
+def test_build_html_summary_propagates_store_errors(tmp_path, monkeypatch):
+    report_dir = tmp_path / "report"
+    scene_dir = report_dir / "scene_err"
+    _write_result(scene_dir, "scene_err")
+    _write_logs(scene_dir)
+    service = _real_service(tmp_path, monkeypatch)
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("fps log unreadable")
+
+    monkeypatch.setattr(service.store, "getFpsLog", fail)
+    with pytest.raises(RuntimeError, match="fps log unreadable"):
+        build_html_summary(service.store, "Android", "scene_err")
+    with pytest.raises(RuntimeError, match="fps log unreadable"):
+        service.export_html("scene_err", str(tmp_path / "out.html"))
 
 
 def test_desktop_pages_import_does_not_import_flask():

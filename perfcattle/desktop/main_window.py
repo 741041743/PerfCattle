@@ -75,14 +75,6 @@ class MainWindow(QMainWindow):
         self.settings_page = SettingsPage(self.service, parent=self.stack)
         self.stack.addWidget(self.settings_page)
 
-        self.placeholders = []
-        self.page_widgets = {
-            1: self.reports_stack,
-            2: self.analysis_page,
-            3: self.compare_page,
-            4: self.settings_page,
-        }
-
         self._connect_pages()
 
         root.addWidget(self.nav_list)

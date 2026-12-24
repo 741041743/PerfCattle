@@ -174,16 +174,156 @@ def build_log_compare_handlers(store, platform, scene1, scene2):
     }
 
 
-def _safe_store_call(store, method_name, platform, scene, default):
+def _store_call(store, method_name, platform, scene, default):
+    """Call a store chart getter, surfacing failures like the legacy routes.
+
+    The Flask export routes let store errors abort the export and report
+    ``status: 0``; swallowing them here would silently emit reports with blank
+    cards. Only a missing method or an unexpected return shape falls back to
+    ``default``.
+    """
     getter = getattr(store, method_name, None)
     if not callable(getter):
         return default
-    try:
-        value = getter(platform, scene)
-    except Exception as exc:
-        logger.debug("html summary %s failed: %s", method_name, exc)
-        return default
+    value = getter(platform, scene)
     return value if isinstance(value, type(default)) else default
+
+
+def _series_xy(points):
+    """Normalise a chart series to finite ``[(x, y), ...]`` float pairs."""
+    result = []
+    if not isinstance(points, (list, tuple)):
+        return result
+    for index, point in enumerate(points):
+        if isinstance(point, dict):
+            x, y = point.get("x"), point.get("y")
+        elif isinstance(point, (list, tuple)) and len(point) >= 2:
+            x, y = point[0], point[1]
+        else:
+            x, y = index, point
+        if isinstance(y, bool) or not isinstance(y, (int, float)):
+            continue
+        if not math.isfinite(float(y)):
+            continue
+        if isinstance(x, bool) or not isinstance(x, (int, float)):
+            x = float(index)
+        result.append((float(x), y))
+    return result
+
+
+def _series_values(points):
+    return [y for _x, y in _series_xy(points)]
+
+
+def _format_summary_rate(value):
+    value = round(float(value), 2)
+    if value == int(value):
+        return str(int(value))
+    return "{:.2f}".format(value).rstrip("0").rstrip(".")
+
+
+def _summary_average_text(values, suffix):
+    if not values:
+        return 0
+    average = sum(values) / float(len(values))
+    return "{}{}".format(round(average, 2), suffix)
+
+
+def _summary_peak_text(values, suffix):
+    if not values:
+        return 0
+    return "{}{}".format(round(float(max(values)), 2), suffix)
+
+
+def _summary_last_text(values, suffix):
+    if not values:
+        return 0
+    return "{}{}".format(_format_summary_rate(values[-1]), suffix)
+
+
+def _summary_fps_text(values):
+    if not values:
+        return 0
+    return "{}FPS".format(int(sum(values) / float(len(values))))
+
+
+def _summary_frame_stability(values):
+    if not values:
+        return 0
+    average = sum(values) / float(len(values))
+    if average <= 0:
+        return 0
+    variance = sum(
+        (value - average) ** 2 for value in values
+    ) / float(len(values))
+    score = max(0.0, 100.0 - (math.sqrt(variance) / average * 100.0))
+    return _format_summary_rate(score)
+
+
+def _summary_jank_text(points):
+    xy = _series_xy(points)
+    if not xy:
+        return 0
+    values = [y for _x, y in xy]
+    duration = xy[-1][0] - xy[0][0]
+    if duration <= 0:
+        duration = float(len(xy))
+    if duration <= 0:
+        return "0/min"
+    rate = sum(values) * 60.0 / duration
+    return "{}/min".format(_format_summary_rate(rate))
+
+
+def _summary_total_mb_text(values):
+    if not values:
+        return 0
+    return "{}MB".format(round(float(sum(values)) / 1024.0, 2))
+
+
+def _summary_gpu_value(points):
+    values = _series_values(points)
+    if not values:
+        return 0
+    return round(sum(values) / float(len(values)), 2)
+
+
+def _summary_int_average(values):
+    if not values:
+        return 0
+    return int(sum(values) / float(len(values)))
+
+
+def _summary_int_last(values):
+    if not values:
+        return 0
+    return int(values[-1])
+
+
+def _summary_thermal_average(thermal_charts, group):
+    if not isinstance(thermal_charts, dict):
+        return 0
+    thermal = thermal_charts.get("thermal", thermal_charts)
+    if not isinstance(thermal, dict):
+        return 0
+    values = _series_values(thermal.get(group))
+    if not values:
+        return 0
+    return "{}°C".format(
+        _format_summary_rate(sum(values) / float(len(values)))
+    )
+
+
+def _apply_summary_overrides(summary, overrides):
+    """Apply explicit overrides while keeping computed values for blanks."""
+    if not isinstance(overrides, dict):
+        return summary
+    for key, value in overrides.items():
+        if value is None or (isinstance(value, str) and not value.strip()):
+            computed = summary.get(key)
+            if computed not in (None, ""):
+                continue
+        summary[key] = value
+    return summary
 
 
 def build_html_summary(store, platform, scene, overrides=None, metadata=None):
@@ -193,6 +333,8 @@ def build_html_summary(store, platform, scene, overrides=None, metadata=None):
     both produce identical chart/summary payloads. ``overrides`` supplies the
     display values that the web page used to post from the browser (CPU/memory
     averages, etc.) while chart series are always read from the report store.
+    When an override is missing or blank the scalar value is derived from the
+    already-fetched chart series so desktop exports never render empty cards.
     """
     if not platform:
         try:
@@ -216,116 +358,165 @@ def build_html_summary(store, platform, scene, overrides=None, metadata=None):
         time_range = {"min": 0.0, "max": 0.0}
 
     if platform == Platform.iOS:
-        fps_log = _safe_store_call(
+        fps_log = _store_call(
             store, "getFpsLog", platform, scene, {"fps": [], "jank": []}
         )
+        cpu_charts = _store_call(
+            store, "getCpuLog", platform, scene,
+            {"cpuAppData": [], "cpuSysData": []},
+        )
+        mem_charts = _store_call(
+            store, "getMemLog", platform, scene,
+            {"memTotalData": []},
+        )
+        net_charts = _store_call(
+            store, "getFlowLog", platform, scene,
+            {"upFlow": [], "downFlow": []},
+        )
+        battery_charts = _store_call(
+            store, "getBatteryLog", platform, scene,
+            {
+                "batteryTem": [], "batteryCurrent": [],
+                "batteryVoltage": [], "batteryPower": [],
+            },
+        )
+        gpu_charts = _store_call(
+            store, "getGpuLog", platform, scene, {"gpu": []}
+        )
+        fps_points = fps_log.get("fps") if isinstance(fps_log, dict) else []
+        fps_values = _series_values(fps_points)
+        mem_values = _series_values(mem_charts.get("memTotalData"))
+        battery_tem = _series_values(battery_charts.get("batteryTem"))
         summary = {
             **metadata,
-            "cpu_app": "",
-            "cpu_sys": "",
-            "mem_total": "",
-            "mem_peak": "",
-            "gpu": "",
-            "fps": "",
-            "frame_stability": "",
-            "tem": "",
-            "current": "",
-            "voltage": "",
-            "power": "",
-            "net_send": "",
-            "net_recv": "",
-            "cpu_charts": _safe_store_call(
-                store, "getCpuLog", platform, scene,
-                {"cpuAppData": [], "cpuSysData": []},
+            "cpu_app": _summary_average_text(
+                _series_values(cpu_charts.get("cpuAppData")), "%"
             ),
-            "mem_charts": _safe_store_call(
-                store, "getMemLog", platform, scene,
-                {"memTotalData": []},
+            "cpu_sys": _summary_average_text(
+                _series_values(cpu_charts.get("cpuSysData")), "%"
             ),
-            "net_charts": _safe_store_call(
-                store, "getFlowLog", platform, scene,
-                {"upFlow": [], "downFlow": []},
+            "mem_total": _summary_average_text(mem_values, "MB"),
+            "mem_peak": _summary_peak_text(mem_values, "MB"),
+            "gpu": _summary_gpu_value(gpu_charts.get("gpu")),
+            "fps": _summary_fps_text(fps_values),
+            "frame_stability": _summary_frame_stability(fps_values),
+            "tem": _summary_int_last(battery_tem),
+            "current": _summary_int_average(
+                _series_values(battery_charts.get("batteryCurrent"))
             ),
-            "battery_charts": _safe_store_call(
-                store, "getBatteryLog", platform, scene,
-                {
-                    "batteryTem": [], "batteryCurrent": [],
-                    "batteryVoltage": [], "batteryPower": [],
-                },
+            "voltage": _summary_int_average(
+                _series_values(battery_charts.get("batteryVoltage"))
             ),
+            "power": _summary_int_average(
+                _series_values(battery_charts.get("batteryPower"))
+            ),
+            "net_send": _summary_total_mb_text(
+                _series_values(net_charts.get("upFlow"))
+            ),
+            "net_recv": _summary_total_mb_text(
+                _series_values(net_charts.get("downFlow"))
+            ),
+            "cpu_charts": cpu_charts,
+            "mem_charts": mem_charts,
+            "net_charts": net_charts,
+            "battery_charts": battery_charts,
             "fps_charts": fps_log,
-            "gpu_charts": _safe_store_call(
-                store, "getGpuLog", platform, scene, {"gpu": []}
-            ),
+            "gpu_charts": gpu_charts,
             "time_range": time_range,
         }
-        if isinstance(overrides, dict):
-            summary.update(overrides)
-        return summary
+        return _apply_summary_overrides(summary, overrides)
 
-    fps_log = _safe_store_call(
+    fps_log = _store_call(
         store, "getFpsLog", platform, scene, {"fps": [], "jank": []}
     )
     fps = fps_log.get("fps") if isinstance(fps_log.get("fps"), list) else []
     jank = fps_log.get("jank") if isinstance(fps_log.get("jank"), list) else []
-    gpu_stats = _safe_store_call(
+    gpu_stats = _store_call(
         store, "getGpuStatsLog", platform, scene, {"avg": {}, "charts": {}}
     )
-    unity_stats = _safe_store_call(
+    unity_stats = _store_call(
         store, "getUnityStatsLog", platform, scene, {"avg": {}, "charts": {}}
     )
-    unity_correlation = _safe_store_call(
+    unity_correlation = _store_call(
         store, "getUnityCorrelationLog", platform, scene, {"charts": {}}
     )
+    cpu_charts = _store_call(
+        store, "getCpuLog", platform, scene,
+        {"cpuAppData": [], "cpuSysData": []},
+    )
+    mem_charts = _store_call(
+        store, "getMemLog", platform, scene,
+        {"memTotalData": [], "memSwapData": []},
+    )
+    mem_detail_charts = _store_call(
+        store, "getMemDetailLog", platform, scene, {"memory_detail": {}}
+    )
+    thermal_charts = _store_call(
+        store, "getThermalLog", platform, scene, {"thermal": {}}
+    )
+    net_charts = _store_call(
+        store, "getFlowLog", platform, scene,
+        {"upFlow": [], "downFlow": []},
+    )
+    file_io_charts = _store_call(
+        store, "getFileIOLog", platform, scene, {"read": [], "write": []}
+    )
+    battery_charts = _store_call(
+        store, "getBatteryLog", platform, scene,
+        {"batteryLevel": [], "batteryTem": []},
+    )
+    gpu_charts = _store_call(
+        store, "getGpuLog", platform, scene, {"gpu": []}
+    )
+    fps_values = _series_values(fps)
+    mem_values = _series_values(mem_charts.get("memTotalData"))
     summary = {
         **metadata,
-        "cpu_app": "",
-        "cpu_sys": "",
-        "mem_total": "",
-        "mem_peak": "",
-        "mem_swap": "",
-        "fps": "",
-        "frame_stability": "",
-        "jank": "",
-        "level": "",
-        "tem": "",
-        "net_send": "",
-        "net_recv": "",
-        "file_read": 0,
-        "file_write": 0,
-        "thermal_cpu_avg": 0,
-        "thermal_gpu_avg": 0,
-        "gpu": "",
-        "cpu_charts": _safe_store_call(
-            store, "getCpuLog", platform, scene,
-            {"cpuAppData": [], "cpuSysData": []},
+        "cpu_app": _summary_average_text(
+            _series_values(cpu_charts.get("cpuAppData")), "%"
         ),
-        "mem_charts": _safe_store_call(
-            store, "getMemLog", platform, scene,
-            {"memTotalData": [], "memSwapData": []},
+        "cpu_sys": _summary_average_text(
+            _series_values(cpu_charts.get("cpuSysData")), "%"
         ),
-        "mem_detail_charts": _safe_store_call(
-            store, "getMemDetailLog", platform, scene, {"memory_detail": {}}
+        "mem_total": _summary_average_text(mem_values, "MB"),
+        "mem_peak": _summary_peak_text(mem_values, "MB"),
+        "mem_swap": _summary_average_text(
+            _series_values(mem_charts.get("memSwapData")), "MB"
         ),
-        "thermal_charts": _safe_store_call(
-            store, "getThermalLog", platform, scene, {"thermal": {}}
+        "fps": _summary_fps_text(fps_values),
+        "frame_stability": _summary_frame_stability(fps_values),
+        "jank": _summary_jank_text(jank),
+        "level": _summary_last_text(
+            _series_values(battery_charts.get("batteryLevel")), "%"
         ),
-        "net_charts": _safe_store_call(
-            store, "getFlowLog", platform, scene,
-            {"upFlow": [], "downFlow": []},
+        "tem": _summary_last_text(
+            _series_values(battery_charts.get("batteryTem")), "°C"
         ),
-        "file_io_charts": _safe_store_call(
-            store, "getFileIOLog", platform, scene, {"read": [], "write": []}
+        "net_send": _summary_total_mb_text(
+            _series_values(net_charts.get("upFlow"))
         ),
-        "battery_charts": _safe_store_call(
-            store, "getBatteryLog", platform, scene,
-            {"batteryLevel": [], "batteryTem": []},
+        "net_recv": _summary_total_mb_text(
+            _series_values(net_charts.get("downFlow"))
         ),
+        "file_read": _summary_total_mb_text(
+            _series_values(file_io_charts.get("read"))
+        ),
+        "file_write": _summary_total_mb_text(
+            _series_values(file_io_charts.get("write"))
+        ),
+        "thermal_cpu_avg": _summary_thermal_average(thermal_charts, "CPU"),
+        "thermal_gpu_avg": _summary_thermal_average(thermal_charts, "GPU"),
+        "gpu": _summary_gpu_value(gpu_charts.get("gpu")),
+        "cpu_charts": cpu_charts,
+        "mem_charts": mem_charts,
+        "mem_detail_charts": mem_detail_charts,
+        "thermal_charts": thermal_charts,
+        "net_charts": net_charts,
+        "file_io_charts": file_io_charts,
+        "battery_charts": battery_charts,
         "fps_charts": fps,
         "jank_charts": jank,
-        "gpu_charts": _safe_store_call(
-            store, "getGpuLog", platform, scene, {"gpu": []}
-        ),
+        "gpu_charts": gpu_charts,
         "gpu_stats": gpu_stats.get("avg", {}) if isinstance(gpu_stats, dict) else {},
         "gpu_stats_charts": gpu_stats.get("charts", {}) if isinstance(gpu_stats, dict) else {},
         "unity_stats": unity_stats.get("avg", {}) if isinstance(unity_stats, dict) else {},
@@ -341,9 +532,7 @@ def build_html_summary(store, platform, scene, overrides=None, metadata=None):
         ):
             if source in unity_stats:
                 summary[target_key] = unity_stats[source]
-    if isinstance(overrides, dict):
-        summary.update(overrides)
-    return summary
+    return _apply_summary_overrides(summary, overrides)
 
 
 def _is_junction(path):

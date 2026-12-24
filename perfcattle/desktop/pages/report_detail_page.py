@@ -21,8 +21,13 @@ from PySide6.QtWidgets import (
 )
 
 from perfcattle.application.models import ReportData
+from perfcattle.desktop.file_actions import open_in_file_manager
 from perfcattle.desktop.series_data import log_point_counts
-from perfcattle.desktop.widgets.capture_detail import CaptureDetail
+from perfcattle.desktop.widgets.capture_detail import (
+    CaptureAccessError,
+    CaptureDetail,
+    load_capture,
+)
 from perfcattle.desktop.widgets.log_panel import LogPanel
 from perfcattle.desktop.workers import ServiceWorker, format_exception
 
@@ -77,16 +82,28 @@ class ReportDetailPage(QWidget):
     backRequested = Signal()
     reportExported = Signal(str)
 
-    def __init__(self, service, parent=None, worker_runner=None, log_panel=None):
+    def __init__(
+        self,
+        service,
+        parent=None,
+        worker_runner=None,
+        log_panel=None,
+        capture_loader=None,
+        folder_opener=None,
+    ):
         super().__init__(parent)
         self.setObjectName("reportDetailPage")
         self._service = service
         self._worker_runner = worker_runner
         self._workers = set()
         self._log_panel = log_panel
+        self._capture_loader = capture_loader
+        self._folder_opener = folder_opener
         self._closed = False
         self._export_seq = 0
         self._export_token = None
+        self._capture_seq = 0
+        self._capture_token = None
         self.report = None
         self.current_capture_name = None
         self.log_counts = []
@@ -111,12 +128,15 @@ class ReportDetailPage(QWidget):
         self.title_label.setStyleSheet("font-weight: 600;")
         self.export_html_button = QPushButton("导出 HTML", self)
         self.export_html_button.setObjectName("exportHtmlButton")
+        self.open_folder_button = QPushButton("打开目录", self)
+        self.open_folder_button.setObjectName("reportOpenFolderButton")
         self.status_label = QLabel("", self)
         self.status_label.setObjectName("reportDetailStatusLabel")
         top.addWidget(self.back_button)
         top.addWidget(self.title_label)
         top.addStretch(1)
         top.addWidget(self.export_html_button)
+        top.addWidget(self.open_folder_button)
         top.addWidget(self.status_label)
         root.addLayout(top)
 
@@ -150,7 +170,9 @@ class ReportDetailPage(QWidget):
         self.capture_list.setSelectionMode(QAbstractItemView.SingleSelection)
         left_layout.addWidget(self.capture_list, 1)
 
-        self.capture_detail = CaptureDetail(self.splitter)
+        self.capture_detail = CaptureDetail(
+            self.splitter, loader=self._capture_loader
+        )
         self.splitter.addWidget(left)
         self.splitter.addWidget(self.capture_detail)
         self.splitter.setStretchFactor(0, 1)
@@ -163,6 +185,7 @@ class ReportDetailPage(QWidget):
     def _connect_controls(self):
         self.back_button.clicked.connect(self.backRequested.emit)
         self.export_html_button.clicked.connect(lambda: self.export_html())
+        self.open_folder_button.clicked.connect(lambda: self.open_folder())
         self.capture_list.currentRowChanged.connect(self._on_capture_selected)
 
     # ---------------------------------------------------------------- helpers
@@ -231,6 +254,8 @@ class ReportDetailPage(QWidget):
         report = _as_report(report)
         self.report = report
         self.current_capture_name = None
+        self._capture_seq += 1
+        self._capture_token = None
         if report is None:
             self.title_label.setText("未加载报告")
             self.meta_label.setText("")
@@ -244,6 +269,8 @@ class ReportDetailPage(QWidget):
         metadata = _field(report, "metadata", {}) or {}
         if not isinstance(metadata, dict):
             metadata = {}
+        else:
+            metadata = dict(metadata)
         result = _field(report, "result", {}) or {}
         if isinstance(result, dict):
             for key, value in result.items():
@@ -259,7 +286,7 @@ class ReportDetailPage(QWidget):
         except (TypeError, ValueError):
             minimum = maximum = 0.0
         if maximum > 0 or minimum != maximum:
-            range_text = "{} – {:.2f} 秒".format(minimum, maximum)
+            range_text = "{:.2f} – {:.2f} 秒".format(minimum, maximum)
         else:
             range_text = "--"
         fields = [
@@ -290,6 +317,8 @@ class ReportDetailPage(QWidget):
         self.log_table.resizeColumnToContents(0)
 
     def _populate_captures(self, captures):
+        self._capture_seq += 1
+        self._capture_token = None
         self.capture_list.blockSignals(True)
         self.capture_list.clear()
         try:
@@ -328,11 +357,99 @@ class ReportDetailPage(QWidget):
         name = item.data(Qt.UserRole)
         if not name:
             return
-        self.current_capture_name = str(name)
+        name = str(name)
+        self.current_capture_name = name
+        if self._closed or self._service_closed():
+            self._capture_token = None
+            self.capture_detail.show_error("服务已关闭")
+            return
+        self._capture_seq += 1
+        token = (self._capture_seq, name)
+        self._capture_token = token
+        report = self.report
+        loader = self.capture_detail.loader
+        self.capture_detail.show_loading(name)
+        self._log("加载抓取: {}".format(name))
+
+        def task():
+            try:
+                kind, data, path = load_capture(report, name, loader=loader)
+                return token, True, (kind, data, path)
+            except CaptureAccessError as exc:
+                return token, False, str(exc)
+            except Exception as exc:
+                return token, False, "无法加载抓取 {}: {}: {}".format(
+                    name, type(exc).__name__, exc
+                )
+
+        worker = self._run_worker(task, on_result=self._on_capture_result)
+        if worker is None:
+            self._capture_token = None
+            self.capture_detail.show_error("服务已关闭")
+
+    def _on_capture_result(self, outcome):
+        if self._closed:
+            return
+        token, ok, payload = outcome
+        if token != self._capture_token:
+            return
+        name = token[1]
+        if not ok:
+            self.capture_detail.show_error(str(payload))
+            self._log("[错误] {}".format(payload))
+            return
+        kind, data, _path = payload
         try:
-            self.capture_detail.set_capture(self.report, self.current_capture_name)
+            self.capture_detail.set_document(
+                data, kind=kind, report=self.report, name=name
+            )
         except Exception:
             logger.exception("failed to render capture detail")
+
+    def _report_dir(self):
+        service = self._service
+        core = getattr(service, "core", service)
+        store = getattr(core, "store", None)
+        if store is None:
+            store = getattr(service, "store", None)
+        report_dir = getattr(store, "report_dir", None) if store is not None else None
+        return str(report_dir) if report_dir else ""
+
+    def _report_folder(self):
+        if self.report is None:
+            return None
+        path = str(_field(self.report, "path", "") or "")
+        if path and os.path.isdir(path):
+            return os.path.abspath(path)
+        scene = str(_field(self.report, "scene", "") or "")
+        report_dir = self._report_dir()
+        if report_dir and scene:
+            candidate = os.path.join(report_dir, scene)
+            if os.path.isdir(candidate):
+                return os.path.abspath(candidate)
+        if report_dir and os.path.isdir(report_dir):
+            return os.path.abspath(report_dir)
+        if path:
+            folder = os.path.dirname(os.path.abspath(path))
+            if os.path.isdir(folder):
+                return folder
+        return None
+
+    def open_folder(self):
+        """Reveal the current report scene folder in the OS file manager."""
+        folder = self._report_folder()
+        if not folder:
+            self._set_status("找不到报告目录")
+            self._log("找不到报告目录")
+            return False
+        opened = open_in_file_manager(folder, opener=self._folder_opener)
+        if opened:
+            self._set_status("已打开报告目录")
+            self._log("打开目录: {}".format(folder))
+        else:
+            self._set_status("无法打开报告目录")
+            self._log("[错误] 无法打开目录: {}".format(folder))
+        return opened
 
     def export_html(self, destination=None):
         """Export the current report as a self-contained HTML file."""

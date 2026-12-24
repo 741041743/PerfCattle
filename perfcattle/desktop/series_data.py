@@ -197,7 +197,8 @@ def extract_metric(logs, key):
         return _series_from_mapping(thermal.get("thermal"))
     if key == "unity_stats":
         stats = _as_dict(logs.get("unity_stats"))
-        return _series_from_mapping(stats.get("charts"))
+        # "frame" is an internal frame-number reference, not a metric.
+        return _series_from_mapping(stats.get("charts"), skip=("frame",))
     if key == "unity_correlation":
         correlation = _as_dict(logs.get("unity_correlation"))
         return _series_from_mapping(correlation.get("charts"))
