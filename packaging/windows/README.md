@@ -80,7 +80,7 @@ Optional switches:
 | --- | --- |
 | `-SkipNativeBuild` | reuse existing `native/build/*.dll` / `*.exe` |
 | `-SkipSmoke` | do not launch the packaged `--self-test` |
-| `-BuildAndroidLayer` | also build Android Vulkan layer/test APKs + `libVkLayer_perfcattle_capture.so` (requires NDK + SDK) and copy them to `dist/android/` |
+| `-BuildAndroidLayer` | also build Android Vulkan + GLES/EGL layer/test APKs + layer `.so`s (requires NDK + SDK) and copy them to `dist/android/` |
 | `-Configuration <type>` | CMake build type (default `Release`) |
 
 Environment overrides used by the script: `PC_PYTHON`, `PC_CMAKE`, `PC_NINJA`.
@@ -101,11 +101,13 @@ The script:
 
 With `-BuildAndroidLayer`, the script additionally runs
 `native/gpu_engine/android/build_android.ps1` and copies
-`perfcattle-gpulayer.apk`, `perfcattle-vulkantest.apk` and
-`VkLayer_perfcattle_capture.so` into `dist/android/`. Android artifacts are not
-bundled inside the Windows zip; they are debug-signed, adb-deployed artifacts
-for the Android Vulkan capture backend (see `native/README.md`). A normal
-Windows build never requires the Android NDK/SDK.
+`perfcattle-gpulayer.apk`, `perfcattle-vulkantest.apk`,
+`VkLayer_perfcattle_capture.so`, `perfcattle-gleslayer.apk`,
+`perfcattle-gltest.apk` and `libGLESLayer_perfcattle_capture.so` into
+`dist/android/`. Android artifacts are not bundled inside the Windows zip; they
+are debug-signed, adb-deployed artifacts for the Android Vulkan and GLES/EGL
+capture backends (see `native/README.md`). A normal Windows build never
+requires the Android NDK/SDK.
 
 The script exits non-zero on any failure and prints the final artifact paths.
 

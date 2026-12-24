@@ -13,8 +13,8 @@
 # Parameters:
 #   -SkipNativeBuild   Reuse existing native/build binaries
 #   -SkipSmoke         Skip launching the packaged --self-test
-#   -BuildAndroidLayer Build Android Vulkan layer/test APKs via the NDK/SDK
-#                      and copy them into dist/android (requires NDK + SDK)
+#   -BuildAndroidLayer Build Android Vulkan + GLES/EGL layer/test APKs via the
+#                      NDK/SDK and copy them into dist/android (requires NDK + SDK)
 #   -Configuration     CMake build type (default: Release)
 #
 # This script never signs the executable. Signing with signtool is a release
@@ -212,7 +212,7 @@ try {
         if (-not (Test-Path -LiteralPath $androidScript -PathType Leaf)) {
             Fail "Android build script missing: $androidScript"
         }
-        Write-Host "`n-- Building Android Vulkan layer artifacts"
+        Write-Host "`n-- Building Android Vulkan + GLES layer artifacts"
         $previous = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
@@ -226,7 +226,14 @@ try {
         $androidOut = Join-Path $NativeBuildDir 'android'
         $androidDist = Join-Path $DistDir 'android'
         New-Item -ItemType Directory -Force -Path $androidDist | Out-Null
-        foreach ($artifact in @('perfcattle-gpulayer.apk', 'perfcattle-vulkantest.apk', 'VkLayer_perfcattle_capture.so')) {
+        foreach ($artifact in @(
+            'perfcattle-gpulayer.apk',
+            'perfcattle-vulkantest.apk',
+            'VkLayer_perfcattle_capture.so',
+            'perfcattle-gleslayer.apk',
+            'perfcattle-gltest.apk',
+            'libGLESLayer_perfcattle_capture.so'
+        )) {
             $source = Join-Path $androidOut $artifact
             if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
                 Fail "Android artifact missing: $source"

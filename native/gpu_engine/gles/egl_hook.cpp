@@ -1,0 +1,918 @@
+/* PerfCattle Android GLES/EGL capture layer (observation only).
+ *
+ * Layer library: libGLESLayer_perfcattle_capture.so
+ *
+ * Loaded by the platform libEGL through the Android GLES layer ABI
+ * (frameworks/native/opengl/libs/EGL/egl_layers.h):
+ *
+ *   typedef void* (*PFNEGLGETNEXTLAYERPROCADDRESSPROC)(void* layer_id,
+ *                                                      const char* name);
+ *   typedef EGLFuncPointer (*layer_init_func)(
+ *       const void* layer_id,
+ *       PFNEGLGETNEXTLAYERPROCADDRESSPROC get_next_layer_proc_address);
+ *   typedef EGLFuncPointer (*layer_setup_func)(const char* name,
+ *                                              EGLFuncPointer next);
+ *
+ * The loader discovers the library via the global settings
+ * `enable_gpu_debug_layers=1`, `gpu_debug_app=<target package>`,
+ * `gpu_debug_layer_app=<layer APK package>` and the colon-separated library
+ * file list `gpu_debug_layers_gles=libGLESLayer_perfcattle_capture.so` (or the
+ * fallback system property `debug.gles.layers`). It then calls
+ * AndroidGLESLayer_Initialize once per connection and
+ * AndroidGLESLayer_GetProcAddress(name, next) for every entry point in the
+ * platform/EGL/GLES dispatch tables; `next` is the next layer or driver entry
+ * point and is returned unchanged for functions we do not intercept.
+ *
+ * Control properties (read once, lazily, on first EGL call):
+ *   debug.perfcattle.capture_dir  capture output directory (empty = disabled)
+ *   debug.perfcattle.frames       number of presents to capture (default 1)
+ *
+ * When capture_dir is empty/absent every AndroidGLESLayer_GetProcAddress call
+ * returns `next` directly, so the layer adds no per-call overhead and does
+ * not alter the target in any way.
+ *
+ * Failure policy: capture is strictly best-effort. Every wrapper forwards the
+ * call unchanged and swallows capture/writer errors (logging to logcat tag
+ * PerfCattleGlesLayer) so the target application keeps running.
+ */
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
+#include <GLES3/gl3.h>
+
+#include <android/log.h>
+#include <sys/system_properties.h>
+
+#include <atomic>
+#include <cctype>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+
+#include "capture_schema.h"
+#include "gles_capture_state.h"
+
+namespace {
+
+constexpr const char* kLogTag = "PerfCattleGlesLayer";
+
+void log_info(const std::string& message) {
+  __android_log_print(ANDROID_LOG_INFO, kLogTag, "%s", message.c_str());
+}
+
+void log_error(const std::string& message) {
+  __android_log_print(ANDROID_LOG_ERROR, kLogTag, "%s", message.c_str());
+}
+
+/* ---------------------------------------------------------- function types */
+
+typedef const GLubyte* (*PFN_glGetString)(GLenum);
+typedef void (*PFN_glClear)(GLbitfield);
+typedef void (*PFN_glClearColor)(GLfloat, GLfloat, GLfloat, GLfloat);
+typedef void (*PFN_glClearDepthf)(GLfloat);
+typedef void (*PFN_glClearStencil)(GLint);
+typedef void (*PFN_glViewport)(GLint, GLint, GLsizei, GLsizei);
+typedef void (*PFN_glUseProgram)(GLuint);
+typedef void (*PFN_glBindBuffer)(GLenum, GLuint);
+typedef void (*PFN_glBindFramebuffer)(GLenum, GLuint);
+typedef void (*PFN_glDrawArrays)(GLenum, GLint, GLsizei);
+typedef void (*PFN_glDrawElements)(GLenum, GLsizei, GLenum, const void*);
+typedef void (*PFN_glDrawArraysInstanced)(GLenum, GLint, GLsizei, GLsizei);
+typedef void (*PFN_glDrawElementsInstanced)(GLenum, GLsizei, GLenum,
+                                            const void*, GLsizei);
+typedef EGLBoolean (*PFN_eglQuerySurface)(EGLDisplay, EGLSurface, EGLint,
+                                          EGLint*);
+typedef EGLSurface (*PFN_eglCreateWindowSurface)(EGLDisplay, EGLConfig,
+                                                 EGLNativeWindowType,
+                                                 const EGLint*);
+typedef EGLContext (*PFN_eglCreateContext)(EGLDisplay, EGLConfig, EGLContext,
+                                           const EGLint*);
+typedef EGLBoolean (*PFN_eglMakeCurrent)(EGLDisplay, EGLSurface, EGLSurface,
+                                         EGLContext);
+typedef EGLBoolean (*PFN_eglSwapBuffers)(EGLDisplay, EGLSurface);
+typedef EGLBoolean (*PFN_eglSwapBuffersWithDamageKHR)(EGLDisplay, EGLSurface,
+                                                      const EGLint*, EGLint);
+
+/* ---------------------------------------------------------- global state */
+
+std::mutex g_mutex;
+bool g_configured = false;
+bool g_enabled = false;
+std::string g_capture_dir;
+uint32_t g_requested_frames = 1;
+bool g_capture_started = false;
+bool g_capture_start_failed = false;
+bool g_adapter_queried = false;
+bool g_finished_logged = false;
+
+const void* g_layer_id = nullptr;
+void* (*g_next_layer_proc)(void*, const char*) = nullptr;
+
+std::atomic<PFN_glGetString> g_next_glGetString{nullptr};
+std::atomic<PFN_eglQuerySurface> g_next_eglQuerySurface{nullptr};
+std::atomic<PFN_glClear> g_next_glClear{nullptr};
+std::atomic<PFN_glClearColor> g_next_glClearColor{nullptr};
+std::atomic<PFN_glClearDepthf> g_next_glClearDepthf{nullptr};
+std::atomic<PFN_glClearStencil> g_next_glClearStencil{nullptr};
+std::atomic<PFN_glViewport> g_next_glViewport{nullptr};
+std::atomic<PFN_glUseProgram> g_next_glUseProgram{nullptr};
+std::atomic<PFN_glBindBuffer> g_next_glBindBuffer{nullptr};
+std::atomic<PFN_glBindFramebuffer> g_next_glBindFramebuffer{nullptr};
+std::atomic<PFN_glDrawArrays> g_next_glDrawArrays{nullptr};
+std::atomic<PFN_glDrawElements> g_next_glDrawElements{nullptr};
+std::atomic<PFN_glDrawArraysInstanced> g_next_glDrawArraysInstanced{nullptr};
+std::atomic<PFN_glDrawElementsInstanced> g_next_glDrawElementsInstanced{nullptr};
+std::atomic<PFN_eglCreateWindowSurface> g_next_eglCreateWindowSurface{nullptr};
+std::atomic<PFN_eglCreateContext> g_next_eglCreateContext{nullptr};
+std::atomic<PFN_eglMakeCurrent> g_next_eglMakeCurrent{nullptr};
+std::atomic<PFN_eglSwapBuffers> g_next_eglSwapBuffers{nullptr};
+std::atomic<PFN_eglSwapBuffersWithDamageKHR>
+    g_next_eglSwapBuffersWithDamageKHR{nullptr};
+
+/* Heap-allocated and intentionally leaked so teardown/destructors can never
+ * observe an already-destroyed static state object. */
+perfcattle::GlesCaptureState& state() {
+  static perfcattle::GlesCaptureState* instance =
+      new perfcattle::GlesCaptureState();
+  return *instance;
+}
+
+std::string read_android_property(const char* name) {
+  char buffer[PROP_VALUE_MAX] = {};
+  const int length = __system_property_get(name, buffer);
+  if (length <= 0) {
+    return std::string();
+  }
+  if (length > PROP_VALUE_MAX) {
+    return std::string(buffer, PROP_VALUE_MAX);
+  }
+  return std::string(buffer, static_cast<size_t>(length));
+}
+
+uint32_t parse_frames(const std::string& value) {
+  if (value.empty()) {
+    return 1u;
+  }
+  const char* text = value.c_str();
+  while (*text != '\0' && std::isspace(static_cast<unsigned char>(*text))) {
+    ++text;
+  }
+  if (*text == '\0' || *text == '-') {
+    return 1u;
+  }
+  char* end = nullptr;
+  const unsigned long parsed = std::strtoul(text, &end, 10);
+  if (end == text || parsed == 0ul) {
+    return 1u;
+  }
+  if (parsed > 1000ul) {
+    return 1000u;
+  }
+  return static_cast<uint32_t>(parsed);
+}
+
+/* Reads the capture control properties once. Never throws. */
+void ensure_configured() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_configured) {
+    return;
+  }
+  g_configured = true;
+  try {
+    g_capture_dir = read_android_property("debug.perfcattle.capture_dir");
+    g_requested_frames =
+        parse_frames(read_android_property("debug.perfcattle.frames"));
+    g_enabled = !g_capture_dir.empty();
+    if (g_enabled) {
+      state().set_capture_directory(g_capture_dir);
+      log_info(std::string("PerfCattle GLES layer enabled: dir=") +
+               g_capture_dir + " frames=" +
+               std::to_string(g_requested_frames));
+    }
+  } catch (...) {
+    g_enabled = false;
+    g_capture_dir.clear();
+  }
+}
+
+bool layer_enabled() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_enabled;
+}
+
+/* True while resources/commands should be recorded: enabled, capture not
+ * failed to start, and either armed or not yet finished. Lock order is always
+ * g_mutex -> gles state mutex. */
+bool tracking_enabled() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!g_enabled || g_capture_start_failed) {
+    return false;
+  }
+  return state().capture_active() || !state().capture_finished();
+}
+
+void* resolve_next_proc(const char* name) {
+  void* result = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_next_layer_proc != nullptr && g_layer_id != nullptr) {
+      result = g_next_layer_proc(const_cast<void*>(g_layer_id), name);
+    }
+  }
+  return result;
+}
+
+std::string gl_string(PFN_glGetString fn, GLenum name) {
+  if (fn == nullptr) {
+    return std::string();
+  }
+  const GLubyte* value = fn(name);
+  if (value == nullptr) {
+    return std::string();
+  }
+  return std::string(reinterpret_cast<const char*>(value));
+}
+
+/* Queries GL_VENDOR / GL_RENDERER / GL_VERSION. Only safe while a GL context is
+ * current. Never throws. */
+void query_adapter() {
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_adapter_queried) {
+      return;
+    }
+    g_adapter_queried = true;
+  }
+  try {
+    PFN_glGetString fn = g_next_glGetString.load(std::memory_order_acquire);
+    if (fn == nullptr) {
+      const void* resolved = resolve_next_proc("glGetString");
+      fn = reinterpret_cast<PFN_glGetString>(const_cast<void*>(resolved));
+      if (fn != nullptr) {
+        g_next_glGetString.store(fn, std::memory_order_release);
+      }
+    }
+    const std::string vendor = gl_string(fn, GL_VENDOR);
+    const std::string renderer = gl_string(fn, GL_RENDERER);
+    const std::string version = gl_string(fn, GL_VERSION);
+    std::string description;
+    for (const std::string* part : {&vendor, &renderer, &version}) {
+      if (part->empty()) {
+        continue;
+      }
+      if (!description.empty()) {
+        description += " | ";
+      }
+      description += *part;
+    }
+    if (!description.empty()) {
+      perfcattle::AdapterInfo adapter;
+      adapter.vendor_id = 0u;
+      adapter.device_id = 0u;
+      adapter.description = description;
+      state().set_adapter(adapter);
+    }
+  } catch (...) {
+    log_error("failed to query GL adapter description");
+  }
+}
+
+/* Starts the capture on the first intercepted call. When `query_adapter` is
+ * true a GL context is expected to be current so GL_* strings can be read. */
+void ensure_capture_started(bool query_adapter_requested) {
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_enabled || g_capture_start_failed) {
+      return;
+    }
+    if (g_capture_started) {
+      if (!query_adapter_requested || g_adapter_queried) {
+        return;
+      }
+    } else {
+      g_capture_started = true;
+    }
+  }
+  try {
+    bool need_begin = false;
+    uint32_t frames = 1u;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      need_begin = !state().capture_active() && !state().capture_finished();
+      frames = g_requested_frames;
+    }
+    if (!need_begin) {
+      if (query_adapter_requested) {
+        query_adapter();
+      }
+      return;
+    }
+    if (query_adapter_requested) {
+      query_adapter();
+    }
+    if (!state().begin_capture(frames)) {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      g_capture_start_failed = true;
+      log_error("PerfCattle GLES layer failed to open capture: " +
+                state().last_error());
+    } else {
+      log_info("PerfCattle GLES layer capture started");
+    }
+  } catch (...) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_capture_start_failed = true;
+    log_error("PerfCattle GLES layer failed to start capture (exception)");
+  }
+}
+
+/* ---------------------------------------------------------- resource keys */
+
+constexpr uint64_t kTagDisplay = 0x1000000000000000ull;
+constexpr uint64_t kTagContext = 0x2000000000000000ull;
+constexpr uint64_t kTagSurface = 0x3000000000000000ull;
+constexpr uint64_t kTagProgram = 0x4000000000000000ull;
+constexpr uint64_t kTagBuffer = 0x5000000000000000ull;
+constexpr uint64_t kTagFramebuffer = 0x6000000000000000ull;
+
+uint64_t handle_key(const void* handle) {
+  // Strip TBI/PAC top-byte bits from Android pointers before applying our
+  // resource-namespace tag bits, so keys from different handle types can never
+  // collide.
+  return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle)) &
+         0x0000FFFFFFFFFFFFull;
+}
+
+uint32_t register_display(EGLDisplay display) {
+  if (display == EGL_NO_DISPLAY) {
+    return 0u;
+  }
+  const uint64_t key = kTagDisplay | handle_key(display);
+  const uint32_t existing = state().find_resource(key);
+  if (existing != 0u) {
+    return existing;
+  }
+  perfcattle::ResourceRecord record;
+  record.kind = "egl_display";
+  record.name = "egl_display";
+  record.details = {{"handle", handle_key(display)}};
+  return state().register_resource(key, record);
+}
+
+uint32_t register_surface(EGLDisplay display, EGLSurface surface) {
+  if (surface == EGL_NO_SURFACE) {
+    return 0u;
+  }
+  const uint64_t key = kTagSurface | handle_key(surface);
+  const uint32_t existing = state().find_resource(key);
+  if (existing != 0u) {
+    return existing;
+  }
+  perfcattle::ResourceRecord record;
+  record.kind = "egl_surface";
+  record.name = "egl_surface";
+  record.details = {{"handle", handle_key(surface)}};
+  try {
+    if (display != EGL_NO_DISPLAY) {
+      PFN_eglQuerySurface query =
+          g_next_eglQuerySurface.load(std::memory_order_acquire);
+      if (query == nullptr) {
+        query = reinterpret_cast<PFN_eglQuerySurface>(
+            const_cast<void*>(resolve_next_proc("eglQuerySurface")));
+        if (query != nullptr) {
+          g_next_eglQuerySurface.store(query, std::memory_order_release);
+        }
+      }
+      if (query != nullptr) {
+        EGLint width = 0;
+        EGLint height = 0;
+        if (query(display, surface, EGL_WIDTH, &width) == EGL_TRUE &&
+            query(display, surface, EGL_HEIGHT, &height) == EGL_TRUE &&
+            width > 0 && height > 0) {
+          record.width = static_cast<uint32_t>(width);
+          record.height = static_cast<uint32_t>(height);
+        }
+      }
+    }
+  } catch (...) {
+    // Dimensions are optional metadata.
+  }
+  return state().register_resource(key, record);
+}
+
+uint32_t register_context(EGLContext context) {
+  if (context == EGL_NO_CONTEXT) {
+    return 0u;
+  }
+  const uint64_t key = kTagContext | handle_key(context);
+  const uint32_t existing = state().find_resource(key);
+  if (existing != 0u) {
+    return existing;
+  }
+  perfcattle::ResourceRecord record;
+  record.kind = "egl_context";
+  record.name = "egl_context";
+  record.details = {{"handle", handle_key(context)}};
+  return state().register_resource(key, record);
+}
+
+uint32_t register_program(GLuint program) {
+  if (program == 0u) {
+    return 0u;
+  }
+  const uint64_t key = kTagProgram | static_cast<uint64_t>(program);
+  const uint32_t existing = state().find_resource(key);
+  if (existing != 0u) {
+    return existing;
+  }
+  perfcattle::ResourceRecord record;
+  record.kind = "program";
+  record.name = "program_" + std::to_string(program);
+  record.details = {{"gl_name", program}};
+  return state().register_resource(key, record);
+}
+
+uint32_t register_buffer(GLuint buffer) {
+  if (buffer == 0u) {
+    return 0u;
+  }
+  const uint64_t key = kTagBuffer | static_cast<uint64_t>(buffer);
+  const uint32_t existing = state().find_resource(key);
+  if (existing != 0u) {
+    return existing;
+  }
+  perfcattle::ResourceRecord record;
+  record.kind = "buffer";
+  record.name = "buffer_" + std::to_string(buffer);
+  record.details = {{"gl_name", buffer}};
+  return state().register_resource(key, record);
+}
+
+uint32_t register_framebuffer(GLuint framebuffer) {
+  if (framebuffer == 0u) {
+    return 0u;
+  }
+  const uint64_t key = kTagFramebuffer | static_cast<uint64_t>(framebuffer);
+  const uint32_t existing = state().find_resource(key);
+  if (existing != 0u) {
+    return existing;
+  }
+  perfcattle::ResourceRecord record;
+  record.kind = "framebuffer";
+  record.name = "framebuffer_" + std::to_string(framebuffer);
+  record.details = {{"gl_name", framebuffer}};
+  return state().register_resource(key, record);
+}
+
+void log_if_finished() {
+  bool finished = false;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_finished_logged && state().capture_complete()) {
+      g_finished_logged = true;
+      finished = true;
+    }
+  }
+  if (finished) {
+    log_info("PerfCattle GLES layer capture finished complete=true");
+  }
+}
+
+/* --------------------------------------------------------------- wrappers */
+
+void Wrapper_glClear(GLbitfield mask) {
+  PFN_glClear next = g_next_glClear.load(std::memory_order_acquire);
+  if (next != nullptr) {
+    next(mask);
+  }
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().record_clear(static_cast<uint32_t>(mask));
+    }
+  } catch (...) {
+    log_error("glClear recording failed");
+  }
+}
+
+void Wrapper_glClearColor(GLfloat red, GLfloat green, GLfloat blue,
+                          GLfloat alpha) {
+  PFN_glClearColor next = g_next_glClearColor.load(std::memory_order_acquire);
+  if (next != nullptr) {
+    next(red, green, blue, alpha);
+  }
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().set_clear_color(red, green, blue, alpha);
+    }
+  } catch (...) {
+    log_error("glClearColor recording failed");
+  }
+}
+
+void Wrapper_glClearDepthf(GLfloat depth) {
+  PFN_glClearDepthf next = g_next_glClearDepthf.load(std::memory_order_acquire);
+  if (next != nullptr) {
+    next(depth);
+  }
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().set_clear_depth(depth);
+    }
+  } catch (...) {
+    log_error("glClearDepthf recording failed");
+  }
+}
+
+void Wrapper_glClearStencil(GLint stencil) {
+  PFN_glClearStencil next =
+      g_next_glClearStencil.load(std::memory_order_acquire);
+  if (next != nullptr) {
+    next(stencil);
+  }
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().set_clear_stencil(static_cast<int32_t>(stencil));
+    }
+  } catch (...) {
+    log_error("glClearStencil recording failed");
+  }
+}
+
+void Wrapper_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+  PFN_glViewport next = g_next_glViewport.load(std::memory_order_acquire);
+  if (next != nullptr) {
+    next(x, y, width, height);
+  }
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().set_viewport(static_cast<int32_t>(x), static_cast<int32_t>(y),
+                           static_cast<int32_t>(width),
+                           static_cast<int32_t>(height));
+    }
+  } catch (...) {
+    log_error("glViewport recording failed");
+  }
+}
+
+void Wrapper_glUseProgram(GLuint program) {
+  PFN_glUseProgram next = g_next_glUseProgram.load(std::memory_order_acquire);
+  if (next != nullptr) {
+    next(program);
+  }
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().bind_program(program == 0u ? 0u : register_program(program));
+    }
+  } catch (...) {
+    log_error("glUseProgram recording failed");
+  }
+}
+
+void Wrapper_glBindBuffer(GLenum target, GLuint buffer) {
+  PFN_glBindBuffer next = g_next_glBindBuffer.load(std::memory_order_acquire);
+  if (next != nullptr) {
+    next(target, buffer);
+  }
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().bind_buffer(static_cast<uint32_t>(target),
+                          buffer == 0u ? 0u : register_buffer(buffer));
+    }
+  } catch (...) {
+    log_error("glBindBuffer recording failed");
+  }
+}
+
+void Wrapper_glBindFramebuffer(GLenum target, GLuint framebuffer) {
+  PFN_glBindFramebuffer next =
+      g_next_glBindFramebuffer.load(std::memory_order_acquire);
+  if (next != nullptr) {
+    next(target, framebuffer);
+  }
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().bind_framebuffer(
+          static_cast<uint32_t>(target),
+          framebuffer == 0u ? 0u : register_framebuffer(framebuffer));
+    }
+  } catch (...) {
+    log_error("glBindFramebuffer recording failed");
+  }
+}
+
+void record_draw_arrays_guarded(const char* name, GLenum mode, GLint first,
+                                GLsizei count, GLsizei instance_count,
+                                bool instanced) {
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().record_draw_arrays(
+          name, static_cast<uint32_t>(mode), static_cast<int32_t>(first),
+          static_cast<int32_t>(count), static_cast<int32_t>(instance_count),
+          instanced);
+    }
+  } catch (...) {
+    log_error("draw array recording failed");
+  }
+}
+
+void record_draw_elements_guarded(const char* name, GLenum mode, GLsizei count,
+                                  GLenum type, const void* indices,
+                                  GLsizei instance_count, bool instanced) {
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().record_draw_elements(
+          name, static_cast<uint32_t>(mode), static_cast<int32_t>(count),
+          static_cast<uint32_t>(type),
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(indices)),
+          static_cast<int32_t>(instance_count), instanced);
+    }
+  } catch (...) {
+    log_error("draw element recording failed");
+  }
+}
+
+void Wrapper_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+  PFN_glDrawArrays next = g_next_glDrawArrays.load(std::memory_order_acquire);
+  if (next != nullptr) {
+    next(mode, first, count);
+  }
+  record_draw_arrays_guarded("glDrawArrays", mode, first, count, 1, false);
+}
+
+void Wrapper_glDrawElements(GLenum mode, GLsizei count, GLenum type,
+                            const void* indices) {
+  PFN_glDrawElements next =
+      g_next_glDrawElements.load(std::memory_order_acquire);
+  if (next != nullptr) {
+    next(mode, count, type, indices);
+  }
+  record_draw_elements_guarded("glDrawElements", mode, count, type, indices, 1,
+                               false);
+}
+
+void Wrapper_glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count,
+                                   GLsizei instance_count) {
+  PFN_glDrawArraysInstanced next =
+      g_next_glDrawArraysInstanced.load(std::memory_order_acquire);
+  if (next != nullptr) {
+    next(mode, first, count, instance_count);
+  }
+  record_draw_arrays_guarded("glDrawArraysInstanced", mode, first, count,
+                             instance_count, true);
+}
+
+void Wrapper_glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type,
+                                     const void* indices,
+                                     GLsizei instance_count) {
+  PFN_glDrawElementsInstanced next =
+      g_next_glDrawElementsInstanced.load(std::memory_order_acquire);
+  if (next != nullptr) {
+    next(mode, count, type, indices, instance_count);
+  }
+  record_draw_elements_guarded("glDrawElementsInstanced", mode, count, type,
+                               indices, instance_count, true);
+}
+
+EGLSurface Wrapper_eglCreateWindowSurface(EGLDisplay display, EGLConfig config,
+                                          EGLNativeWindowType window,
+                                          const EGLint* attrib_list) {
+  PFN_eglCreateWindowSurface next =
+      g_next_eglCreateWindowSurface.load(std::memory_order_acquire);
+  EGLSurface surface =
+      next != nullptr ? next(display, config, window, attrib_list)
+                      : EGL_NO_SURFACE;
+  try {
+    if (surface != EGL_NO_SURFACE) {
+      ensure_capture_started(false);
+      if (tracking_enabled()) {
+        register_display(display);
+        register_surface(display, surface);
+      }
+    }
+  } catch (...) {
+    log_error("eglCreateWindowSurface recording failed");
+  }
+  return surface;
+}
+
+EGLContext Wrapper_eglCreateContext(EGLDisplay display, EGLConfig config,
+                                    EGLContext share_context,
+                                    const EGLint* attrib_list) {
+  PFN_eglCreateContext next =
+      g_next_eglCreateContext.load(std::memory_order_acquire);
+  EGLContext context = next != nullptr
+                           ? next(display, config, share_context, attrib_list)
+                           : EGL_NO_CONTEXT;
+  try {
+    if (context != EGL_NO_CONTEXT) {
+      ensure_capture_started(false);
+      if (tracking_enabled()) {
+        register_display(display);
+        register_context(context);
+      }
+    }
+  } catch (...) {
+    log_error("eglCreateContext recording failed");
+  }
+  return context;
+}
+
+EGLBoolean Wrapper_eglMakeCurrent(EGLDisplay display, EGLSurface draw,
+                                  EGLSurface read, EGLContext context) {
+  PFN_eglMakeCurrent next =
+      g_next_eglMakeCurrent.load(std::memory_order_acquire);
+  EGLBoolean result = next != nullptr ? next(display, draw, read, context)
+                                      : EGL_FALSE;
+  try {
+    if (result == EGL_TRUE) {
+      ensure_capture_started(true);
+      if (tracking_enabled()) {
+        register_display(display);
+        uint32_t context_id = 0u;
+        if (context != EGL_NO_CONTEXT) {
+          context_id = register_context(context);
+        }
+        state().bind_context(context_id);
+        if (draw != EGL_NO_SURFACE) {
+          register_surface(display, draw);
+        }
+        if (read != EGL_NO_SURFACE && read != draw) {
+          register_surface(display, read);
+        }
+      }
+    }
+  } catch (...) {
+    log_error("eglMakeCurrent recording failed");
+  }
+  return result;
+}
+
+void record_present_guarded(const char* name, EGLDisplay display,
+                            EGLSurface surface, uint32_t damage_rect_count) {
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      register_display(display);
+      const uint32_t surface_id = register_surface(display, surface);
+      state().record_present(name, surface_id, damage_rect_count);
+      log_if_finished();
+    }
+  } catch (...) {
+    log_error("present recording failed");
+  }
+}
+
+EGLBoolean Wrapper_eglSwapBuffers(EGLDisplay display, EGLSurface surface) {
+  PFN_eglSwapBuffers next =
+      g_next_eglSwapBuffers.load(std::memory_order_acquire);
+  EGLBoolean result =
+      next != nullptr ? next(display, surface) : static_cast<EGLBoolean>(0);
+  record_present_guarded("eglSwapBuffers", display, surface, 0u);
+  return result;
+}
+
+EGLBoolean Wrapper_eglSwapBuffersWithDamageKHR(EGLDisplay display,
+                                               EGLSurface surface,
+                                               const EGLint* rects,
+                                               EGLint n_rects) {
+  PFN_eglSwapBuffersWithDamageKHR next =
+      g_next_eglSwapBuffersWithDamageKHR.load(std::memory_order_acquire);
+  EGLBoolean result =
+      next != nullptr ? next(display, surface, rects, n_rects)
+                      : static_cast<EGLBoolean>(0);
+  const uint32_t rect_count =
+      n_rects > 0 ? static_cast<uint32_t>(n_rects) : 0u;
+  record_present_guarded("eglSwapBuffersWithDamageKHR", display, surface,
+                         rect_count);
+  return result;
+}
+
+}  // namespace
+
+/* ================================================= Android GLES layer ABI */
+
+extern "C" __attribute__((visibility("default"))) void*
+AndroidGLESLayer_Initialize(
+    const void* layer_id,
+    void* (*get_next_layer_proc_address)(void*, const char*)) {
+  try {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_layer_id = layer_id;
+    g_next_layer_proc = get_next_layer_proc_address;
+  } catch (...) {
+    // Layer initialization must never fail the target.
+  }
+  ensure_configured();
+  return nullptr;
+}
+
+extern "C" __attribute__((visibility("default"))) void*
+AndroidGLESLayer_GetProcAddress(const char* name, void* next) {
+  if (name == nullptr) {
+    return next;
+  }
+  try {
+    ensure_configured();
+    if (!layer_enabled()) {
+      return next;
+    }
+    if (std::strcmp(name, "glGetString") == 0) {
+      g_next_glGetString.store(reinterpret_cast<PFN_glGetString>(next),
+                               std::memory_order_release);
+      return next;
+    }
+    if (std::strcmp(name, "eglQuerySurface") == 0) {
+      g_next_eglQuerySurface.store(reinterpret_cast<PFN_eglQuerySurface>(next),
+                                   std::memory_order_release);
+      return next;
+    }
+#define PERFCATTLE_GLES_INTERCEPT(NAME, TYPE, SLOT, WRAPPER)              \
+  if (std::strcmp(name, #NAME) == 0) {                                   \
+    SLOT.store(reinterpret_cast<TYPE>(next), std::memory_order_release); \
+    return reinterpret_cast<void*>(&WRAPPER);                            \
+  }
+    PERFCATTLE_GLES_INTERCEPT(glClear, PFN_glClear, g_next_glClear,
+                              Wrapper_glClear)
+    PERFCATTLE_GLES_INTERCEPT(glClearColor, PFN_glClearColor,
+                              g_next_glClearColor, Wrapper_glClearColor)
+    PERFCATTLE_GLES_INTERCEPT(glClearDepthf, PFN_glClearDepthf,
+                              g_next_glClearDepthf, Wrapper_glClearDepthf)
+    PERFCATTLE_GLES_INTERCEPT(glClearStencil, PFN_glClearStencil,
+                              g_next_glClearStencil, Wrapper_glClearStencil)
+    PERFCATTLE_GLES_INTERCEPT(glViewport, PFN_glViewport, g_next_glViewport,
+                              Wrapper_glViewport)
+    PERFCATTLE_GLES_INTERCEPT(glUseProgram, PFN_glUseProgram,
+                              g_next_glUseProgram, Wrapper_glUseProgram)
+    PERFCATTLE_GLES_INTERCEPT(glBindBuffer, PFN_glBindBuffer,
+                              g_next_glBindBuffer, Wrapper_glBindBuffer)
+    PERFCATTLE_GLES_INTERCEPT(glBindFramebuffer, PFN_glBindFramebuffer,
+                              g_next_glBindFramebuffer,
+                              Wrapper_glBindFramebuffer)
+    PERFCATTLE_GLES_INTERCEPT(glDrawArrays, PFN_glDrawArrays,
+                              g_next_glDrawArrays, Wrapper_glDrawArrays)
+    PERFCATTLE_GLES_INTERCEPT(glDrawElements, PFN_glDrawElements,
+                              g_next_glDrawElements, Wrapper_glDrawElements)
+    PERFCATTLE_GLES_INTERCEPT(glDrawArraysInstanced, PFN_glDrawArraysInstanced,
+                              g_next_glDrawArraysInstanced,
+                              Wrapper_glDrawArraysInstanced)
+    PERFCATTLE_GLES_INTERCEPT(glDrawElementsInstanced,
+                              PFN_glDrawElementsInstanced,
+                              g_next_glDrawElementsInstanced,
+                              Wrapper_glDrawElementsInstanced)
+#undef PERFCATTLE_GLES_INTERCEPT
+    if (std::strcmp(name, "eglCreateWindowSurface") == 0) {
+      g_next_eglCreateWindowSurface.store(
+          reinterpret_cast<PFN_eglCreateWindowSurface>(next),
+          std::memory_order_release);
+      return reinterpret_cast<void*>(&Wrapper_eglCreateWindowSurface);
+    }
+    if (std::strcmp(name, "eglCreateContext") == 0) {
+      g_next_eglCreateContext.store(
+          reinterpret_cast<PFN_eglCreateContext>(next),
+          std::memory_order_release);
+      return reinterpret_cast<void*>(&Wrapper_eglCreateContext);
+    }
+    if (std::strcmp(name, "eglMakeCurrent") == 0) {
+      g_next_eglMakeCurrent.store(reinterpret_cast<PFN_eglMakeCurrent>(next),
+                                  std::memory_order_release);
+      return reinterpret_cast<void*>(&Wrapper_eglMakeCurrent);
+    }
+    if (std::strcmp(name, "eglSwapBuffers") == 0) {
+      g_next_eglSwapBuffers.store(reinterpret_cast<PFN_eglSwapBuffers>(next),
+                                  std::memory_order_release);
+      return reinterpret_cast<void*>(&Wrapper_eglSwapBuffers);
+    }
+    if (std::strcmp(name, "eglSwapBuffersWithDamageKHR") == 0) {
+      g_next_eglSwapBuffersWithDamageKHR.store(
+          reinterpret_cast<PFN_eglSwapBuffersWithDamageKHR>(next),
+          std::memory_order_release);
+      return reinterpret_cast<void*>(&Wrapper_eglSwapBuffersWithDamageKHR);
+    }
+  } catch (...) {
+    // Never break layer setup.
+  }
+  return next;
+}
+
+__attribute__((destructor)) static void perfcattle_gles_layer_fini() {
+  try {
+    if (state().capture_active()) {
+      state().stop_capture();
+      log_info(
+          "PerfCattle GLES layer capture finalized incomplete on teardown");
+    }
+  } catch (...) {
+  }
+}

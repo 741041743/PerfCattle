@@ -1,18 +1,29 @@
 # -*- encoding: utf-8 -*-
-"""Android Vulkan GPU capture controller over adb.
+"""Android Vulkan / GLES capture controllers over adb.
 
-Drives the PerfCattle Android Vulkan capture layer end-to-end:
+Drives the PerfCattle Android capture layers end-to-end. The backend is
+selected explicitly with ``api="vulkan"`` (default) or ``api="gles"`` (on the
+controller, ``capture``, or ``cleanup``); unknown APIs raise a
+``ValueError`` and never fall back silently.
 
 1. ``probe`` verifies the adb device is online and reports Android/Vulkan info.
 2. ``capture`` deploys the layer APK (and optional target APK), creates a
    capture directory inside the target app's private files dir, configures the
-   Android GPU debug layer settings and PerfCattle system properties, launches
-   the target, polls for ``capture.json``, pulls ``capture.pccap`` +
-   ``capture.json`` (binary-safe via ``adb exec-out``), validates the capture
-   with :mod:`perfcattle.gpu.schema`, and always restores device state.
-3. Before changing device state, ``capture`` snapshots the four global GPU debug
-   settings and two PerfCattle properties. ``cleanup`` restores the exact prior
-   values (deleting/clearing values that were previously unset), removes the
+   Android GPU debug layer settings and PerfCattle system properties for the
+   selected API, launches the target, polls for ``capture.json``, pulls
+   ``capture.pccap`` + ``capture.json`` (binary-safe via ``adb exec-out``),
+   validates the capture with :mod:`perfcattle.gpu.schema` (including the
+   expected ``api``), and always restores device state.
+   * Vulkan touches ``enable_gpu_debug_layers``, ``gpu_debug_app``,
+     ``gpu_debug_layers``, ``gpu_debug_layer_app`` plus
+     ``debug.perfcattle.capture_dir``/``frames``.
+   * GLES touches ``enable_gpu_debug_layers``, ``gpu_debug_app``,
+     ``gpu_debug_layer_app``, ``gpu_debug_layers_gles`` plus
+     ``debug.gles.layers`` and ``debug.perfcattle.capture_dir``/``frames``;
+     the Vulkan ``gpu_debug_layers`` key is deliberately left untouched.
+3. Before changing device state, ``capture`` snapshots the API's debug
+   settings and properties. ``cleanup`` restores the exact prior values
+   (deleting/clearing values that were previously unset), removes the
    on-device capture files, force-stops the target, and verifies the restored
    state. Calling ``cleanup`` directly without a snapshot performs an explicit
    destructive cleanup (clears those keys) for dedicated test devices.
@@ -41,10 +52,16 @@ from perfcattle.gpu.schema import (
     validate_capture,
 )
 
+SUPPORTED_ANDROID_APIS = ("vulkan", "gles")
+DEFAULT_ANDROID_API = "vulkan"
+
 GPU_ANDROID_LAYER_NAME = "VK_LAYER_perfcattle_capture"
 GPU_ANDROID_LAYER_PACKAGE = "com.perfcattle.gpulayer"
+GPU_ANDROID_GLES_LAYER_NAME = "libGLESLayer_perfcattle_capture.so"
+GPU_ANDROID_GLES_LAYER_PACKAGE = "com.perfcattle.gleslayer"
 GPU_ANDROID_DEFAULT_ACTIVITY = "android.app.NativeActivity"
 
+# Vulkan debug layer settings/properties (kept as the default API).
 ANDROID_GPU_DEBUG_SETTINGS = (
     "enable_gpu_debug_layers",
     "gpu_debug_app",
@@ -55,6 +72,27 @@ ANDROID_CAPTURE_PROPS = (
     "debug.perfcattle.capture_dir",
     "debug.perfcattle.frames",
 )
+# GLES debug layer settings/properties. GLES captures deliberately do not touch
+# the Vulkan gpu_debug_layers key, so both backends stay independent.
+ANDROID_GLES_DEBUG_SETTINGS = (
+    "enable_gpu_debug_layers",
+    "gpu_debug_app",
+    "gpu_debug_layer_app",
+    "gpu_debug_layers_gles",
+)
+ANDROID_GLES_PROPS = (
+    "debug.gles.layers",
+    "debug.perfcattle.capture_dir",
+    "debug.perfcattle.frames",
+)
+ANDROID_API_SETTINGS = {
+    "vulkan": ANDROID_GPU_DEBUG_SETTINGS,
+    "gles": ANDROID_GLES_DEBUG_SETTINGS,
+}
+ANDROID_API_PROPS = {
+    "vulkan": ANDROID_CAPTURE_PROPS,
+    "gles": ANDROID_GLES_PROPS,
+}
 GPU_ANDROID_MAX_FRAMES = 1000
 
 _PCCAP_MAGIC = b"PCGPUCAP"
@@ -77,7 +115,7 @@ class AndroidGpuError(RuntimeError):
 
 @dataclass
 class AndroidGpuCapture:
-    """Result of one Android Vulkan capture."""
+    """Result of one Android Vulkan/GLES capture."""
 
     complete: bool = False
     api: str = ""
@@ -134,15 +172,36 @@ def _normalize_prop(value):
     return None if text in ("", "null") else text
 
 
-def _unset_snapshot() -> dict:
+def _validate_api(api) -> str:
+    if api is None:
+        return DEFAULT_ANDROID_API
+    text = str(api)
+    if text not in SUPPORTED_ANDROID_APIS:
+        raise ValueError(
+            f"unsupported Android GPU API {api!r} "
+            f"(supported: {', '.join(SUPPORTED_ANDROID_APIS)})"
+        )
+    return text
+
+
+def _api_settings(api: str) -> tuple:
+    return ANDROID_API_SETTINGS[_validate_api(api)]
+
+
+def _api_props(api: str) -> tuple:
+    return ANDROID_API_PROPS[_validate_api(api)]
+
+
+def _unset_snapshot(api: str = DEFAULT_ANDROID_API) -> dict:
     return {
-        "settings": {key: None for key in ANDROID_GPU_DEBUG_SETTINGS},
-        "properties": {prop: None for prop in ANDROID_CAPTURE_PROPS},
+        "settings": {key: None for key in _api_settings(api)},
+        "properties": {prop: None for prop in _api_props(api)},
     }
 
 
-def _normalize_snapshot(snapshot) -> dict:
-    normalized = _unset_snapshot()
+def _normalize_snapshot(snapshot, api: str = DEFAULT_ANDROID_API) -> dict:
+    api_value = _validate_api(api)
+    normalized = _unset_snapshot(api_value)
     if snapshot is None:
         return normalized
     if not isinstance(snapshot, dict):
@@ -151,19 +210,64 @@ def _normalize_snapshot(snapshot) -> dict:
     properties = snapshot.get("properties") or {}
     if not isinstance(settings, dict) or not isinstance(properties, dict):
         raise ValueError("snapshot settings/properties must be mappings")
-    for key in ANDROID_GPU_DEBUG_SETTINGS:
+    for key in _api_settings(api_value):
         if key in settings:
             value = settings[key]
             normalized["settings"][key] = (
                 None if value is None else _normalize_setting(value)
             )
-    for prop in ANDROID_CAPTURE_PROPS:
+    for prop in _api_props(api_value):
         if prop in properties:
             value = properties[prop]
             normalized["properties"][prop] = (
                 None if value is None else _normalize_prop(value)
             )
     return normalized
+
+
+def _infer_api_from_snapshot(snapshot, fallback: str = DEFAULT_ANDROID_API) -> str:
+    if not isinstance(snapshot, dict):
+        return fallback
+    settings = snapshot.get("settings") or {}
+    properties = snapshot.get("properties") or {}
+    if not isinstance(settings, dict) or not isinstance(properties, dict):
+        return fallback
+    has_gles = "gpu_debug_layers_gles" in settings or "debug.gles.layers" in properties
+    has_vulkan = "gpu_debug_layers" in settings
+    if has_gles and not has_vulkan:
+        return "gles"
+    if has_vulkan and not has_gles:
+        return "vulkan"
+    return fallback
+
+
+def _capture_settings(api: str, package: str) -> dict:
+    if api == "gles":
+        return {
+            "enable_gpu_debug_layers": "1",
+            "gpu_debug_app": package,
+            "gpu_debug_layer_app": GPU_ANDROID_GLES_LAYER_PACKAGE,
+            "gpu_debug_layers_gles": GPU_ANDROID_GLES_LAYER_NAME,
+        }
+    return {
+        "enable_gpu_debug_layers": "1",
+        "gpu_debug_app": package,
+        "gpu_debug_layers": GPU_ANDROID_LAYER_NAME,
+        "gpu_debug_layer_app": GPU_ANDROID_LAYER_PACKAGE,
+    }
+
+
+def _capture_properties(api: str, remote_dir: str, frames: int) -> list:
+    if api == "gles":
+        return [
+            ("debug.gles.layers", GPU_ANDROID_GLES_LAYER_NAME),
+            ("debug.perfcattle.capture_dir", remote_dir),
+            ("debug.perfcattle.frames", frames),
+        ]
+    return [
+        ("debug.perfcattle.capture_dir", remote_dir),
+        ("debug.perfcattle.frames", frames),
+    ]
 
 
 def _run_as_relative_dir(package: str, remote_dir: str) -> str:
@@ -174,7 +278,7 @@ def _run_as_relative_dir(package: str, remote_dir: str) -> str:
 
 
 class AndroidGpuController:
-    """Probe/deploy/capture/cleanup driver for Android Vulkan captures."""
+    """Probe/deploy/capture/cleanup driver for Android Vulkan/GLES captures."""
 
     DEFAULT_POLL_INTERVAL = 0.2
     DEFAULT_COMMAND_TIMEOUT = 30.0
@@ -183,6 +287,7 @@ class AndroidGpuController:
         self,
         adb="adb",
         *,
+        api=DEFAULT_ANDROID_API,
         runner=None,
         sleep=time.sleep,
         clock=time.monotonic,
@@ -190,6 +295,7 @@ class AndroidGpuController:
         command_timeout=DEFAULT_COMMAND_TIMEOUT,
     ):
         self.adb = str(adb)
+        self.api = _validate_api(api)
         self._runner = runner if runner is not None else self._subprocess_runner
         self._sleep = sleep
         self._clock = clock
@@ -464,9 +570,10 @@ class AndroidGpuController:
             "verified": {"settings": {}, "props": {}},
         }
 
-    def _snapshot_device(self, serial) -> dict:
-        snapshot = _unset_snapshot()
-        for key in ANDROID_GPU_DEBUG_SETTINGS:
+    def _snapshot_device(self, serial, api=DEFAULT_ANDROID_API) -> dict:
+        api_value = _validate_api(api)
+        snapshot = _unset_snapshot(api_value)
+        for key in _api_settings(api_value):
             result = self._shell(
                 serial,
                 f"settings get global {key}",
@@ -476,7 +583,7 @@ class AndroidGpuController:
             snapshot["settings"][key] = _normalize_setting(
                 getattr(result, "stdout", b"")
             )
-        for prop in ANDROID_CAPTURE_PROPS:
+        for prop in _api_props(api_value):
             result = self._shell(
                 serial,
                 f"getprop {prop}",
@@ -488,21 +595,32 @@ class AndroidGpuController:
             )
         return snapshot
 
-    def cleanup(self, serial, package, snapshot=None, *, remote_dir=None) -> dict:
+    def cleanup(
+        self, serial, package, snapshot=None, *, remote_dir=None, api=None
+    ) -> dict:
         """Restores device state.
 
         When ``snapshot`` is supplied (as ``capture`` always does), the exact
-        prior values of the four GPU debug settings and two PerfCattle
-        properties are restored: values that were previously unset are deleted
-        or cleared, and previously set values are written back. Without a
-        snapshot, this explicitly clears those keys (destructive cleanup for
-        dedicated test devices).
+        prior values of the API's GPU debug settings/properties are restored:
+        values that were previously unset are deleted or cleared, and
+        previously set values are written back. Without a snapshot, this
+        explicitly clears those keys (destructive cleanup for dedicated test
+        devices). ``api`` selects ``vulkan`` or ``gles`` (inferred from a
+        GLES snapshot when omitted).
         """
+        if api is not None:
+            api_value = _validate_api(api)
+        elif snapshot is not None:
+            api_value = _infer_api_from_snapshot(snapshot, self.api)
+        else:
+            api_value = self.api
         errors = []
         package_text = "" if package is None else str(package)
-        raw_snapshot = snapshot if snapshot is not None else _unset_snapshot()
+        raw_snapshot = (
+            snapshot if snapshot is not None else _unset_snapshot(api_value)
+        )
         try:
-            normalized_snapshot = _normalize_snapshot(raw_snapshot)
+            normalized_snapshot = _normalize_snapshot(raw_snapshot, api_value)
             package_text = self._validate_package(package)
             target_remote = self._validate_remote_dir(
                 remote_dir
@@ -545,7 +663,7 @@ class AndroidGpuController:
             except Exception:
                 pass
 
-        for key in ANDROID_GPU_DEBUG_SETTINGS:
+        for key in _api_settings(api_value):
             old = normalized_snapshot["settings"].get(key)
             if old is None:
                 command = f"settings delete global {key}"
@@ -554,7 +672,7 @@ class AndroidGpuController:
                 command = f"settings put global {key} {_shell_quote(old)}"
                 label = f"restore setting {key}={old!r}"
             run_soft(self._adb_args(selected, "shell", command), label)
-        for prop in ANDROID_CAPTURE_PROPS:
+        for prop in _api_props(api_value):
             old = normalized_snapshot["properties"].get(prop)
             if old is None:
                 command = f"setprop {prop} ''"
@@ -579,7 +697,7 @@ class AndroidGpuController:
 
         verified_settings = {}
         verified_props = {}
-        for key in ANDROID_GPU_DEBUG_SETTINGS:
+        for key in _api_settings(api_value):
             result = run_soft(
                 self._adb_args(selected, "shell", f"settings get global {key}"),
                 f"verify setting {key}",
@@ -596,7 +714,7 @@ class AndroidGpuController:
                         f"setting {key} was not restored: expected {expected!r}, "
                         f"got {value!r}"
                     )
-        for prop in ANDROID_CAPTURE_PROPS:
+        for prop in _api_props(api_value):
             result = run_soft(
                 self._adb_args(selected, "shell", f"getprop {prop}"),
                 f"verify property {prop}",
@@ -625,7 +743,15 @@ class AndroidGpuController:
     # ------------------------------------------------------------- capture
 
     def _poll_for_sidecar(
-        self, serial, package, remote_dir, *, timeout, cancel_event, poll_interval
+        self,
+        serial,
+        package,
+        remote_dir,
+        *,
+        timeout,
+        cancel_event,
+        poll_interval,
+        expected_api=None,
     ):
         sidecar = f"{remote_dir}/{CAPTURE_SIDECAR_FILENAME}"
         deadline = self._clock() + timeout
@@ -663,6 +789,15 @@ class AndroidGpuController:
                                     "invalid: " + "; ".join(errors),
                                     stage="validate",
                                 )
+                            if (
+                                expected_api is not None
+                                and document.get("api") != expected_api
+                            ):
+                                raise AndroidGpuError(
+                                    f"invalid capture: expected api "
+                                    f"'{expected_api}', got {document.get('api')!r}",
+                                    stage="validate",
+                                )
                             return document
                         else:
                             last_status = "capture.json reports complete=false"
@@ -685,7 +820,12 @@ class AndroidGpuController:
                 self._sleep(wait_for)
 
     def _pull_capture_files(
-        self, serial, package, remote_dir, output_dir: Path
+        self,
+        serial,
+        package,
+        remote_dir,
+        output_dir: Path,
+        expected_api=DEFAULT_ANDROID_API,
     ) -> tuple[dict, bytes]:
         # Pull the binary first, binary-safe through exec-out.
         remote_binary = f"run-as {package} cat {remote_dir}/{CAPTURE_BINARY_FILENAME}"
@@ -750,9 +890,10 @@ class AndroidGpuController:
             raise AndroidGpuError(
                 "invalid capture: " + "; ".join(errors), stage="validate"
             )
-        if document.get("api") != "vulkan":
+        if document.get("api") != expected_api:
             raise AndroidGpuError(
-                f"invalid capture: expected api 'vulkan', got {document.get('api')!r}",
+                f"invalid capture: expected api '{expected_api}', "
+                f"got {document.get('api')!r}",
                 stage="validate",
             )
         if document.get("complete") is not True:
@@ -794,7 +935,9 @@ class AndroidGpuController:
         remote_dir=None,
         poll_interval=None,
         install_layer=True,
+        api=None,
     ) -> AndroidGpuCapture:
+        api_value = _validate_api(api if api is not None else self.api)
         package_text = self._validate_package(package)
         frames_value = self._validate_frames(frames)
         timeout_value = self._validate_timeout(timeout)
@@ -825,10 +968,11 @@ class AndroidGpuController:
         selected = self._select_serial(serial)
         # Snapshot before any device mutation so every exit path restores the
         # exact pre-capture settings and properties.
-        snapshot = self._snapshot_device(selected)
+        snapshot = self._snapshot_device(selected, api_value)
         device_info = {
             "serial": selected,
             "package": package_text,
+            "api": api_value,
             "frames": frames_value,
             "remote_dir": remote_dir,
             "activity": activity_text,
@@ -858,13 +1002,8 @@ class AndroidGpuController:
             )
 
             stage = "settings"
-            settings_values = {
-                "enable_gpu_debug_layers": "1",
-                "gpu_debug_app": package_text,
-                "gpu_debug_layers": GPU_ANDROID_LAYER_NAME,
-                "gpu_debug_layer_app": GPU_ANDROID_LAYER_PACKAGE,
-            }
-            for key in ANDROID_GPU_DEBUG_SETTINGS:
+            settings_values = _capture_settings(api_value, package_text)
+            for key in _api_settings(api_value):
                 value = settings_values[key]
                 self._shell(
                     selected,
@@ -874,18 +1013,15 @@ class AndroidGpuController:
                 )
 
             stage = "props"
-            self._shell(
-                selected,
-                f"setprop debug.perfcattle.capture_dir {_shell_quote(remote_dir)}",
-                timeout=self.command_timeout,
-                stage=stage,
-            )
-            self._shell(
-                selected,
-                f"setprop debug.perfcattle.frames {frames_value}",
-                timeout=self.command_timeout,
-                stage=stage,
-            )
+            for prop, value in _capture_properties(
+                api_value, remote_dir, frames_value
+            ):
+                self._shell(
+                    selected,
+                    f"setprop {prop} {_shell_quote(str(value))}",
+                    timeout=self.command_timeout,
+                    stage=stage,
+                )
 
             stage = "launch"
             self._shell(
@@ -926,12 +1062,17 @@ class AndroidGpuController:
                 timeout=timeout_value,
                 cancel_event=cancel_event,
                 poll_interval=poll_interval,
+                expected_api=api_value,
             )
 
             stage = "pull"
             output_root.mkdir(parents=True, exist_ok=True)
             document, _binary = self._pull_capture_files(
-                selected, package_text, remote_dir, output_root
+                selected,
+                package_text,
+                remote_dir,
+                output_root,
+                expected_api=api_value,
             )
             summary = summarize_capture(document)
             events = document.get("events")
@@ -951,7 +1092,11 @@ class AndroidGpuController:
             )
         except BaseException as exc:
             cleanup_result = self.cleanup(
-                selected, package_text, snapshot=snapshot, remote_dir=remote_dir
+                selected,
+                package_text,
+                snapshot=snapshot,
+                remote_dir=remote_dir,
+                api=api_value,
             )
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
@@ -973,7 +1118,11 @@ class AndroidGpuController:
             ) from exc
 
         cleanup_result = self.cleanup(
-            selected, package_text, snapshot=snapshot, remote_dir=remote_dir
+            selected,
+            package_text,
+            snapshot=snapshot,
+            remote_dir=remote_dir,
+            api=api_value,
         )
         result.cleanup = cleanup_result
         if not cleanup_result.get("ok", False):

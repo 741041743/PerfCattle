@@ -11,10 +11,14 @@ import pytest
 
 from perfcattle.gpu.android_controller import (
     ANDROID_CAPTURE_PROPS,
+    ANDROID_GLES_DEBUG_SETTINGS,
+    ANDROID_GLES_PROPS,
     ANDROID_GPU_DEBUG_SETTINGS,
     AndroidGpuCapture,
     AndroidGpuController,
     AndroidGpuError,
+    GPU_ANDROID_GLES_LAYER_NAME,
+    GPU_ANDROID_GLES_LAYER_PACKAGE,
     GPU_ANDROID_LAYER_NAME,
     GPU_ANDROID_LAYER_PACKAGE,
 )
@@ -793,3 +797,325 @@ def test_cleanup_is_idempotent_and_tolerates_adb_failures():
     result = broken.cleanup(SERIAL, PACKAGE)
     assert result["ok"] is False
     assert result["errors"]
+
+# --------------------------------------------------------------- GLES API
+
+GLES_PACKAGE = "com.perfcattle.gltest"
+GLES_REMOTE_DIR = "/data/user/0/com.perfcattle.gltest/files/perfcattle"
+GLES_PCCAP_BYTES = (
+    b"PCGPUCAP" + (1).to_bytes(4, "little") + (3).to_bytes(4, "little") + b"\x00" * 32
+)
+
+
+def _gles_document(**overrides):
+    doc = _document(
+        api="gles",
+        adapter={
+            "vendor_id": 0,
+            "device_id": 0,
+            "description": "Qualcomm | Adreno (TM) 750 | OpenGL ES 3.2",
+        },
+        resources=[
+            {"id": 1, "kind": "egl_display", "name": "egl_display"},
+            {"id": 2, "kind": "egl_surface", "name": "egl_surface", "width": 2340, "height": 1080},
+            {"id": 3, "kind": "egl_context", "name": "egl_context"},
+            {"id": 4, "kind": "buffer", "name": "buffer_1"},
+            {"id": 5, "kind": "program", "name": "program_3"},
+        ],
+        events=[
+            {"index": 0, "kind": "clear", "name": "glClear", "timestamp_ns": 1000, "details": {"mask": 16384}},
+            {"index": 1, "kind": "draw", "name": "glDrawArrays", "timestamp_ns": 2000, "details": {"count": 3}},
+            {"index": 2, "kind": "present", "name": "eglSwapBuffers", "timestamp_ns": 3000, "details": {}},
+        ],
+    )
+    doc.update(overrides)
+    return doc
+
+
+@pytest.fixture
+def gles_apks(tmp_path):
+    layer = tmp_path / "perfcattle-gleslayer.apk"
+    app = tmp_path / "perfcattle-gltest.apk"
+    layer.write_bytes(b"gles-layer-apk")
+    app.write_bytes(b"gles-app-apk")
+    return layer, app
+
+
+def _assert_gles_cleanup_ran(fake):
+    for key in ANDROID_GLES_DEBUG_SETTINGS:
+        assert key not in fake.settings, key
+    for prop in ANDROID_GLES_PROPS:
+        assert fake.custom_props.get(prop, "") == "", prop
+    assert GLES_PACKAGE in fake.force_stops
+
+
+def test_controller_rejects_unknown_api(tmp_path, apks):
+    with pytest.raises(ValueError, match="unsupported Android GPU API"):
+        AndroidGpuController(api="metal")
+    with pytest.raises(ValueError, match="unsupported Android GPU API"):
+        AndroidGpuController(api="")
+
+    layer, _app = apks
+    fake = FakeAdb()
+    controller = make_controller(fake)
+    with pytest.raises(ValueError, match="unsupported Android GPU API"):
+        controller.capture(
+            SERIAL, PACKAGE, layer, tmp_path / "out", api="metal"
+        )
+    assert fake.calls == []
+    with pytest.raises(ValueError, match="unsupported Android GPU API"):
+        controller.cleanup(SERIAL, PACKAGE, api="metal")
+
+
+def test_gles_capture_end_to_end_builds_commands_validates_and_cleans_up(
+    tmp_path, gles_apks
+):
+    layer, app = gles_apks
+    fake = FakeAdb(
+        capture_document=_gles_document(), pccap=GLES_PCCAP_BYTES
+    )
+    out = tmp_path / "out"
+    controller = AndroidGpuController(
+        api="gles", runner=fake, sleep=lambda _s: None
+    )
+
+    result = controller.capture(
+        SERIAL, GLES_PACKAGE, layer, out, app_apk=app, frames=2, timeout=5.0
+    )
+
+    assert isinstance(result, AndroidGpuCapture)
+    assert result.complete is True
+    assert result.api == "gles"
+    assert result.device["api"] == "gles"
+    assert result.summary["api"] == "gles"
+    assert result.summary["event_counts"]["draw"] == 1
+    assert result.summary["event_counts"]["clear"] == 1
+    assert result.summary["event_counts"]["present"] == 1
+    assert result.summary["resource_counts"]["egl_surface"] == 1
+    assert (out / "capture.pccap").read_bytes() == GLES_PCCAP_BYTES
+    assert validate_capture(load_capture_json(out / "capture.json")) == []
+    assert result.cleanup["ok"] is True
+    assert result.cleanup["snapshot"]["settings"] == {
+        key: None for key in ANDROID_GLES_DEBUG_SETTINGS
+    }
+    assert result.cleanup["snapshot"]["properties"] == {
+        prop: None for prop in ANDROID_GLES_PROPS
+    }
+    assert result.warnings == []
+
+    joined = [" ".join(call) for call in fake.calls]
+
+    def has(needle):
+        return any(needle in call for call in joined)
+
+    assert any("install -r -t" in call and str(layer) in call for call in joined)
+    assert any("install -r -t" in call and str(app) in call for call in joined)
+    assert has(f"shell run-as {GLES_PACKAGE} mkdir -p files/perfcattle")
+    assert has("settings put global enable_gpu_debug_layers 1")
+    assert has(f"settings put global gpu_debug_app {GLES_PACKAGE}")
+    assert has(f"settings put global gpu_debug_layer_app {GPU_ANDROID_GLES_LAYER_PACKAGE}")
+    assert has(f"settings put global gpu_debug_layers_gles {GPU_ANDROID_GLES_LAYER_NAME}")
+    assert has(f"setprop debug.gles.layers {GPU_ANDROID_GLES_LAYER_NAME}")
+    assert has(f"setprop debug.perfcattle.capture_dir {GLES_REMOTE_DIR}")
+    assert has("setprop debug.perfcattle.frames 2")
+    # A GLES capture must not configure the Vulkan debug layer keys.
+    assert not has("settings put global gpu_debug_layers ")
+    assert not has("settings get global gpu_debug_layers ")
+    assert not has("settings delete global gpu_debug_layers ")
+    assert not has("com.perfcattle.gpulayer")
+    assert not has(GPU_ANDROID_LAYER_NAME)
+    _assert_gles_cleanup_ran(fake)
+    assert any(
+        f"settings get global {key}" in call
+        for call in joined
+        for key in ANDROID_GLES_DEBUG_SETTINGS
+    )
+    assert has("getprop debug.gles.layers")
+    assert has(f"am start -n {GLES_PACKAGE}/android.app.NativeActivity")
+
+
+GLES_PRIOR_SETTINGS = {
+    "enable_gpu_debug_layers": "0",
+    "gpu_debug_app": "com.old.glesapp",
+    "gpu_debug_layer_app": "com.old.gleslayer",
+    "gpu_debug_layers_gles": "libGLESLayer_old_sentinel.so",
+}
+GLES_PRIOR_PROPS = {
+    "debug.gles.layers": "libGLESLayer_old_sentinel.so",
+    "debug.perfcattle.capture_dir": "/data/local/tmp/gles_sentinel",
+    "debug.perfcattle.frames": "9",
+}
+
+
+def test_gles_capture_restores_sentinels_and_keeps_vulkan_key(tmp_path, gles_apks):
+    layer, _app = gles_apks
+    fake = FakeAdb(
+        capture_document=_gles_document(), pccap=GLES_PCCAP_BYTES
+    )
+    fake.settings.update(GLES_PRIOR_SETTINGS)
+    fake.settings["gpu_debug_layers"] = "VK_LAYER_perfcattle_untouched_sentinel"
+    fake.custom_props.update(GLES_PRIOR_PROPS)
+    out = tmp_path / "out"
+    controller = AndroidGpuController(
+        api="gles", runner=fake, sleep=lambda _s: None
+    )
+
+    result = controller.capture(
+        SERIAL, GLES_PACKAGE, layer, out, timeout=5.0
+    )
+
+    assert result.complete is True
+    assert result.cleanup["ok"] is True, result.cleanup
+    assert result.snapshot["settings"] == GLES_PRIOR_SETTINGS
+    assert result.snapshot["properties"] == GLES_PRIOR_PROPS
+    assert result.cleanup["snapshot"]["settings"] == GLES_PRIOR_SETTINGS
+    assert result.cleanup["snapshot"]["properties"] == GLES_PRIOR_PROPS
+    for key, value in GLES_PRIOR_SETTINGS.items():
+        assert fake.settings.get(key) == value, key
+    for prop, value in GLES_PRIOR_PROPS.items():
+        assert fake.custom_props.get(prop) == value, prop
+    assert (
+        fake.settings.get("gpu_debug_layers")
+        == "VK_LAYER_perfcattle_untouched_sentinel"
+    )
+    joined = [" ".join(call) for call in fake.calls]
+    assert any(
+        f"settings put global gpu_debug_layers_gles {GPU_ANDROID_GLES_LAYER_NAME}"
+        in call
+        for call in joined
+    )
+    assert any(
+        "settings put global gpu_debug_layers_gles libGLESLayer_old_sentinel.so"
+        in call
+        for call in joined
+    )
+    assert any("setprop debug.gles.layers libGLESLayer_old_sentinel.so" in call for call in joined)
+    assert not any("settings put global gpu_debug_layers " in call for call in joined)
+    assert not any(
+        "settings put global gpu_debug_layers VK_LAYER_perfcattle_untouched_sentinel"
+        in call
+        for call in joined
+    )
+
+
+def test_gles_capture_restores_sentinels_on_failure_and_timeout(tmp_path, gles_apks):
+    layer, _app = gles_apks
+    fake = FakeAdb(
+        capture_document=_gles_document(), pccap=GLES_PCCAP_BYTES
+    )
+    fake.settings.update(GLES_PRIOR_SETTINGS)
+    fake.settings["gpu_debug_layers"] = "VK_LAYER_perfcattle_untouched_sentinel"
+    fake.custom_props.update(GLES_PRIOR_PROPS)
+    fake.fail = lambda args, text: (
+        Result(1, "", "setprop failed")
+        if "setprop debug.perfcattle.frames 1" in text
+        else None
+    )
+    controller = AndroidGpuController(
+        api="gles", runner=fake, sleep=lambda _s: None
+    )
+    with pytest.raises(AndroidGpuError, match="setprop failed") as excinfo:
+        controller.capture(
+            SERIAL, GLES_PACKAGE, layer, tmp_path / "out", timeout=5.0
+        )
+    assert excinfo.value.cleanup["ok"] is True
+    for key, value in GLES_PRIOR_SETTINGS.items():
+        assert fake.settings.get(key) == value, key
+    for prop, value in GLES_PRIOR_PROPS.items():
+        assert fake.custom_props.get(prop) == value, prop
+    assert (
+        fake.settings.get("gpu_debug_layers")
+        == "VK_LAYER_perfcattle_untouched_sentinel"
+    )
+
+    # Timeout path with previously-unset GLES state leaves it cleared.
+    timeout_fake = FakeAdb(json_ready_after=10_000)
+    timeout_fake.fail = lambda args, text: (
+        Result(1, b"", b"No such file or directory")
+        if "cat files/perfcattle/capture.json" in text
+        else None
+    )
+    ticks = iter([0.0, 0.02, 0.04, 0.06, 10.0])
+    timeout_controller = AndroidGpuController(
+        api="gles",
+        runner=timeout_fake,
+        sleep=lambda _s: None,
+        clock=lambda: next(ticks, 10.0),
+    )
+    with pytest.raises(AndroidGpuError, match="timed out") as excinfo:
+        timeout_controller.capture(
+            SERIAL, GLES_PACKAGE, layer, tmp_path / "out2", timeout=0.05
+        )
+    assert excinfo.value.cleanup["ok"] is True
+    _assert_gles_cleanup_ran(timeout_fake)
+    assert timeout_fake.settings.get("gpu_debug_layers") is None
+
+
+def test_gles_cleanup_clears_unset_keys_and_infers_gles_snapshot(tmp_path):
+    fake = FakeAdb()
+    fake.settings = {
+        key: "old" for key in ANDROID_GLES_DEBUG_SETTINGS
+    }
+    fake.settings["gpu_debug_layers"] = "VK_LAYER_untouched"
+    fake.custom_props = {prop: "old" for prop in ANDROID_GLES_PROPS}
+    controller = AndroidGpuController(
+        api="gles", runner=fake, sleep=lambda _s: None
+    )
+    result = controller.cleanup(SERIAL, GLES_PACKAGE, remote_dir=GLES_REMOTE_DIR)
+    assert result["ok"] is True, result
+    assert result["verified"]["settings"] == {
+        key: "null" for key in ANDROID_GLES_DEBUG_SETTINGS
+    }
+    assert result["verified"]["props"] == {
+        prop: "" for prop in ANDROID_GLES_PROPS
+    }
+    _assert_gles_cleanup_ran(fake)
+    assert fake.settings.get("gpu_debug_layers") == "VK_LAYER_untouched"
+
+    # A cleanup on a default (Vulkan) controller infers GLES from a GLES
+    # snapshot and restores it exactly.
+    infer_fake = FakeAdb()
+    infer_fake.settings.update(GLES_PRIOR_SETTINGS)
+    infer_fake.settings["gpu_debug_layers"] = "VK_LAYER_untouched"
+    infer_fake.custom_props.update(GLES_PRIOR_PROPS)
+    snapshot = {
+        "settings": dict(GLES_PRIOR_SETTINGS),
+        "properties": dict(GLES_PRIOR_PROPS),
+    }
+    infer_fake.settings = {
+        key: "mutated" for key in ANDROID_GLES_DEBUG_SETTINGS
+    }
+    infer_fake.settings["gpu_debug_layers"] = "VK_LAYER_untouched"
+    infer_fake.custom_props = {prop: "mutated" for prop in ANDROID_GLES_PROPS}
+    inferred = make_controller(infer_fake).cleanup(
+        SERIAL, GLES_PACKAGE, snapshot=snapshot
+    )
+    assert inferred["ok"] is True, inferred
+    for key, value in GLES_PRIOR_SETTINGS.items():
+        assert infer_fake.settings.get(key) == value, key
+    for prop, value in GLES_PRIOR_PROPS.items():
+        assert infer_fake.custom_props.get(prop) == value, prop
+    assert infer_fake.settings.get("gpu_debug_layers") == "VK_LAYER_untouched"
+
+
+def test_gles_capture_rejects_wrong_api_sidecar_and_cleans_up(tmp_path, gles_apks):
+    layer, _app = gles_apks
+    fake = FakeAdb(
+        capture_document=_document(api="vulkan"), pccap=GLES_PCCAP_BYTES
+    )
+    fake.settings.update(GLES_PRIOR_SETTINGS)
+    fake.custom_props.update(GLES_PRIOR_PROPS)
+    controller = AndroidGpuController(
+        api="gles", runner=fake, sleep=lambda _s: None
+    )
+    with pytest.raises(AndroidGpuError, match="expected api 'gles'") as excinfo:
+        controller.capture(
+            SERIAL, GLES_PACKAGE, layer, tmp_path / "out", timeout=5.0
+        )
+    assert excinfo.value.stage == "validate"
+    assert excinfo.value.cleanup["ok"] is True
+    assert not (tmp_path / "out" / "capture.pccap").exists()
+    for key, value in GLES_PRIOR_SETTINGS.items():
+        assert fake.settings.get(key) == value, key
+    for prop, value in GLES_PRIOR_PROPS.items():
+        assert fake.custom_props.get(prop) == value, prop

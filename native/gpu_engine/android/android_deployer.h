@@ -60,6 +60,7 @@ struct AndroidCaptureOptions {
   std::string layer_apk;
   std::string app_apk;
   std::string output_dir;
+  std::string api = kAndroidApiVulkan;
   uint32_t frames = 1;
   double timeout_seconds = 10.0;
   std::string activity = kAndroidDefaultActivity;
@@ -108,7 +109,8 @@ class AndroidAdbController {
   AndroidCleanupResult Cleanup(const std::string& serial,
                                const std::string& package,
                                const AndroidDeviceSnapshot* snapshot = nullptr,
-                               const std::string& remote_dir = "");
+                               const std::string& remote_dir = "",
+                               const std::string& api = "");
   bool InstallApk(const std::string& serial, const std::string& apk_path,
                   std::string* error, int timeout_ms = 60000);
   AndroidCaptureResult Capture(const AndroidCaptureOptions& options);

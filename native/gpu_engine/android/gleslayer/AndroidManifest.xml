@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug-only APK that ships libGLESLayer_perfcattle_capture.so so the
+     Android GLES layer loader can discover it via the gpu_debug_layer_app
+     setting and the gpu_debug_layers_gles / debug.gles.layers list. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.perfcattle.gleslayer"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="35" />
+
+    <application
+        android:hasCode="false"
+        android:debuggable="true"
+        android:extractNativeLibs="true" />
+</manifest>

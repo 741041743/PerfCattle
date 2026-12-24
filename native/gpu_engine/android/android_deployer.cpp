@@ -434,12 +434,24 @@ bool AndroidAdbController::InstallApk(const std::string& serial,
 
 AndroidCleanupResult AndroidAdbController::Cleanup(
     const std::string& serial, const std::string& package,
-    const AndroidDeviceSnapshot* snapshot, const std::string& remote_dir) {
+    const AndroidDeviceSnapshot* snapshot, const std::string& remote_dir,
+    const std::string& api) {
   AndroidCleanupResult cleanup;
   cleanup.serial = serial;
   cleanup.package = package;
   if (snapshot != nullptr) {
     cleanup.snapshot = *snapshot;
+  }
+  const std::string api_value =
+      api.empty()
+          ? (snapshot != nullptr
+                 ? InferAndroidApiFromSnapshot(*snapshot, kAndroidApiVulkan)
+                 : std::string(kAndroidApiVulkan))
+          : api;
+  if (!IsSupportedAndroidGpuApi(api_value)) {
+    cleanup.errors.push_back("unsupported Android GPU API: " + api +
+                             " (supported: vulkan, gles)");
+    return cleanup;
   }
   if (!IsValidAndroidPackage(package)) {
     cleanup.errors.push_back("invalid Android package name: " + package);
@@ -461,12 +473,13 @@ AndroidCleanupResult AndroidAdbController::Cleanup(
   options.adb = adb_;
   options.serial = cleanup.serial;
   options.package = package;
+  options.api = api_value;
   options.remote_dir = remote_dir;
   const AndroidCapturePlan plan = BuildAndroidCapturePlan(options);
 
   const std::vector<std::vector<std::string>> restore_commands =
       BuildAndroidRestoreCommands(adb_, cleanup.serial, package,
-                                  restore_snapshot);
+                                  restore_snapshot, api_value);
   for (const std::vector<std::string>& command : restore_commands) {
     const AndroidCommandResult result = Run(command, 30000);
     if (!result.launched || result.timed_out || result.exit_code != 0) {
@@ -557,6 +570,13 @@ AndroidCaptureResult AndroidAdbController::Capture(
     result.error = "invalid Android package name: " + options.package;
     return result;
   }
+  const std::string api_value =
+      options.api.empty() ? std::string(kAndroidApiVulkan) : options.api;
+  if (!IsSupportedAndroidGpuApi(api_value)) {
+    result.error = "unsupported Android GPU API: " + options.api +
+                   " (supported: vulkan, gles)";
+    return result;
+  }
   if (options.frames == 0 || options.frames > kAndroidMaxFrames) {
     result.error = "frames must be between 1 and " +
                    std::to_string(kAndroidMaxFrames);
@@ -603,6 +623,7 @@ AndroidCaptureResult AndroidAdbController::Capture(
   plan_options.adb = adb_;
   plan_options.serial = serial;
   plan_options.package = package;
+  plan_options.api = api_value;
   plan_options.remote_dir = options.remote_dir;
   plan_options.activity = options.activity;
   plan_options.frames = options.frames;
@@ -647,7 +668,7 @@ AndroidCaptureResult AndroidAdbController::Capture(
 
   auto finish_with_cleanup = [&](std::string error) {
     const AndroidCleanupResult cleanup =
-        Cleanup(serial, package, &snapshot, options.remote_dir);
+        Cleanup(serial, package, &snapshot, options.remote_dir, api_value);
     result.cleanup = cleanup;
     if (!cleanup.ok) {
       const std::string cleanup_text = JoinErrors(cleanup.errors);
@@ -837,9 +858,9 @@ AndroidCaptureResult AndroidAdbController::Capture(
 
     try {
       const CaptureDocument document = CaptureReader::read(temp_dir.path);
-      if (document.api != Api::Vulkan) {
-        error = std::string("invalid capture: expected api 'vulkan', got '") +
-                api_to_string(document.api) + "'";
+      if (api_to_string(document.api) != api_value) {
+        error = std::string("invalid capture: expected api '") + api_value +
+                "', got '" + api_to_string(document.api) + "'";
       } else if (!document.complete) {
         error = "invalid capture: capture document is not complete";
       } else if (!ReplaceFileAtomic(temp_binary, binary_path, &error) ||

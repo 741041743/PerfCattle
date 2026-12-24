@@ -4,6 +4,7 @@
 
 #include <cctype>
 #include <exception>
+#include <iterator>
 #include <sstream>
 
 namespace perfcattle {
@@ -66,6 +67,43 @@ bool AndroidSettingIsUnset(const std::string& value) {
 bool AndroidPropertyIsUnset(const std::string& value) {
   const std::string trimmed = AndroidTrim(value);
   return trimmed.empty() || trimmed == "null";
+}
+
+bool IsSupportedAndroidGpuApi(const std::string& api) {
+  return api == kAndroidApiVulkan || api == kAndroidApiGles;
+}
+
+const std::vector<std::string>& AndroidApiSettings(const std::string& api) {
+  static const std::vector<std::string> vulkan_settings(
+      std::begin(kAndroidGpuDebugSettings), std::end(kAndroidGpuDebugSettings));
+  static const std::vector<std::string> gles_settings(
+      std::begin(kAndroidGlesDebugSettings),
+      std::end(kAndroidGlesDebugSettings));
+  return api == kAndroidApiGles ? gles_settings : vulkan_settings;
+}
+
+const std::vector<std::string>& AndroidApiProperties(const std::string& api) {
+  static const std::vector<std::string> vulkan_props(
+      std::begin(kAndroidCaptureProperties), std::end(kAndroidCaptureProperties));
+  static const std::vector<std::string> gles_props(
+      std::begin(kAndroidGlesCaptureProperties),
+      std::end(kAndroidGlesCaptureProperties));
+  return api == kAndroidApiGles ? gles_props : vulkan_props;
+}
+
+std::string InferAndroidApiFromSnapshot(const AndroidDeviceSnapshot& snapshot,
+                                        const std::string& fallback) {
+  const bool has_gles =
+      snapshot.settings.count("gpu_debug_layers_gles") != 0 ||
+      snapshot.properties.count("debug.gles.layers") != 0;
+  const bool has_vulkan = snapshot.settings.count("gpu_debug_layers") != 0;
+  if (has_gles && !has_vulkan) {
+    return kAndroidApiGles;
+  }
+  if (has_vulkan && !has_gles) {
+    return kAndroidApiVulkan;
+  }
+  return fallback;
 }
 
 std::string AndroidShellQuote(const std::string& value) {
@@ -319,8 +357,12 @@ VulkanProbeInfo ParseVulkanProbe(const std::string& vkjson_text) {
 AndroidCapturePlan BuildAndroidCapturePlan(
     const AndroidCapturePlanOptions& options) {
   AndroidCapturePlan plan;
+  const std::string api =
+      options.api.empty() ? std::string(kAndroidApiVulkan) : options.api;
   plan.serial = options.serial;
   plan.package = options.package;
+  plan.api = api == kAndroidApiGles ? std::string(kAndroidApiGles)
+                                    : std::string(kAndroidApiVulkan);
   plan.remote_dir = options.remote_dir.empty()
                         ? AndroidCaptureDirectory(options.package)
                         : options.remote_dir;
@@ -328,6 +370,7 @@ AndroidCapturePlan BuildAndroidCapturePlan(
   const std::string serial = options.serial;
   const std::string pkg = options.package;
   const std::string remote = plan.remote_dir;
+  const bool gles = plan.api == kAndroidApiGles;
 
   if (!options.layer_apk.empty()) {
     plan.install_layer = BuildInstallCommand(adb, serial, options.layer_apk);
@@ -344,31 +387,63 @@ AndroidCapturePlan BuildAndroidCapturePlan(
       "run-as " + pkg + " rm -f " + run_as_dir + "/capture.pccap " +
           run_as_dir + "/capture.json");
 
+  const std::string default_layer_name =
+      gles ? kAndroidGlesLayerName : kAndroidLayerName;
+  const std::string default_layer_package =
+      gles ? kAndroidGlesLayerPackage : kAndroidLayerPackage;
   const std::string layer_name =
-      options.layer_name.empty() ? kAndroidLayerName : options.layer_name;
+      options.layer_name.empty() ? default_layer_name : options.layer_name;
   const std::string layer_package =
-      options.layer_package.empty() ? kAndroidLayerPackage : options.layer_package;
-  plan.set_settings = {
-      BuildShellCommand(adb, serial,
-                        "settings put global enable_gpu_debug_layers 1"),
-      BuildShellCommand(adb, serial,
-                        "settings put global gpu_debug_app " +
-                            AndroidShellQuote(pkg)),
-      BuildShellCommand(adb, serial,
-                        "settings put global gpu_debug_layers " +
-                            AndroidShellQuote(layer_name)),
-      BuildShellCommand(adb, serial,
-                        "settings put global gpu_debug_layer_app " +
-                            AndroidShellQuote(layer_package)),
-  };
-  plan.set_properties = {
-      BuildShellCommand(adb, serial,
-                        "setprop debug.perfcattle.capture_dir " +
-                            AndroidShellQuote(remote)),
-      BuildShellCommand(adb, serial,
-                        "setprop debug.perfcattle.frames " +
-                            std::to_string(options.frames)),
-  };
+      options.layer_package.empty() ? default_layer_package
+                                    : options.layer_package;
+  if (gles) {
+    plan.set_settings = {
+        BuildShellCommand(adb, serial,
+                          "settings put global enable_gpu_debug_layers 1"),
+        BuildShellCommand(adb, serial,
+                          "settings put global gpu_debug_app " +
+                              AndroidShellQuote(pkg)),
+        BuildShellCommand(adb, serial,
+                          "settings put global gpu_debug_layer_app " +
+                              AndroidShellQuote(layer_package)),
+        BuildShellCommand(adb, serial,
+                          "settings put global gpu_debug_layers_gles " +
+                              AndroidShellQuote(layer_name)),
+    };
+    plan.set_properties = {
+        BuildShellCommand(adb, serial,
+                          "setprop debug.gles.layers " +
+                              AndroidShellQuote(layer_name)),
+        BuildShellCommand(adb, serial,
+                          "setprop debug.perfcattle.capture_dir " +
+                              AndroidShellQuote(remote)),
+        BuildShellCommand(adb, serial,
+                          "setprop debug.perfcattle.frames " +
+                              std::to_string(options.frames)),
+    };
+  } else {
+    plan.set_settings = {
+        BuildShellCommand(adb, serial,
+                          "settings put global enable_gpu_debug_layers 1"),
+        BuildShellCommand(adb, serial,
+                          "settings put global gpu_debug_app " +
+                              AndroidShellQuote(pkg)),
+        BuildShellCommand(adb, serial,
+                          "settings put global gpu_debug_layers " +
+                              AndroidShellQuote(layer_name)),
+        BuildShellCommand(adb, serial,
+                          "settings put global gpu_debug_layer_app " +
+                              AndroidShellQuote(layer_package)),
+    };
+    plan.set_properties = {
+        BuildShellCommand(adb, serial,
+                          "setprop debug.perfcattle.capture_dir " +
+                              AndroidShellQuote(remote)),
+        BuildShellCommand(adb, serial,
+                          "setprop debug.perfcattle.frames " +
+                              std::to_string(options.frames)),
+    };
+  }
   plan.force_stop =
       BuildShellCommand(adb, serial, "am force-stop " + AndroidShellQuote(pkg));
   const std::string activity = options.activity.empty()
@@ -388,50 +463,51 @@ AndroidCapturePlan BuildAndroidCapturePlan(
       BuildExecOutCommand(adb, serial,
                           "run-as " + pkg + " cat " + remote + "/capture.json");
 
-  for (const char* setting : kAndroidGpuDebugSettings) {
+  for (const std::string& setting : AndroidApiSettings(plan.api)) {
     plan.snapshot_settings.push_back(setting);
     plan.snapshot_commands.push_back(BuildShellCommand(
-        adb, serial, std::string("settings get global ") + setting));
+        adb, serial, "settings get global " + setting));
     plan.verify_commands.push_back(BuildShellCommand(
-        adb, serial, std::string("settings get global ") + setting));
+        adb, serial, "settings get global " + setting));
   }
-  for (const char* prop : kAndroidCaptureProperties) {
+  for (const std::string& prop : AndroidApiProperties(plan.api)) {
     plan.snapshot_properties.push_back(prop);
     plan.snapshot_commands.push_back(
-        BuildShellCommand(adb, serial, std::string("getprop ") + prop));
+        BuildShellCommand(adb, serial, "getprop " + prop));
     plan.verify_commands.push_back(
-        BuildShellCommand(adb, serial, std::string("getprop ") + prop));
+        BuildShellCommand(adb, serial, "getprop " + prop));
   }
   return plan;
 }
 
 std::vector<std::vector<std::string>> BuildAndroidRestoreCommands(
     const std::string& adb, const std::string& serial,
-    const std::string& package, const AndroidDeviceSnapshot& snapshot) {
+    const std::string& package, const AndroidDeviceSnapshot& snapshot,
+    const std::string& api) {
   std::vector<std::vector<std::string>> commands;
-  for (const char* setting : kAndroidGpuDebugSettings) {
+  for (const std::string& setting : AndroidApiSettings(api)) {
     const auto it = snapshot.settings.find(setting);
     const std::string value =
         it == snapshot.settings.end() ? std::string() : AndroidTrim(it->second);
     if (AndroidSettingIsUnset(value)) {
       commands.push_back(BuildShellCommand(
-          adb, serial, std::string("settings delete global ") + setting));
+          adb, serial, "settings delete global " + setting));
     } else {
       commands.push_back(BuildShellCommand(
-          adb, serial, std::string("settings put global ") + setting + " " +
+          adb, serial, "settings put global " + setting + " " +
                            AndroidShellQuote(value)));
     }
   }
-  for (const char* prop : kAndroidCaptureProperties) {
+  for (const std::string& prop : AndroidApiProperties(api)) {
     const auto it = snapshot.properties.find(prop);
     const std::string value =
         it == snapshot.properties.end() ? std::string() : AndroidTrim(it->second);
     if (AndroidPropertyIsUnset(value)) {
       commands.push_back(BuildShellCommand(
-          adb, serial, std::string("setprop ") + prop + " ''"));
+          adb, serial, "setprop " + prop + " ''"));
     } else {
       commands.push_back(BuildShellCommand(
-          adb, serial, std::string("setprop ") + prop + " " +
+          adb, serial, "setprop " + prop + " " +
                            AndroidShellQuote(value)));
     }
   }

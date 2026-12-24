@@ -19,10 +19,24 @@ const char* kUsage =
     "usage: gpu_android probe [--serial S] [--adb PATH]\n"
     "       gpu_android capture --package P --layer-apk APK --output DIR\n"
     "              [--app-apk APK] [--serial S] [--frames N]\n"
-    "              [--timeout-seconds N] [--activity NAME] [--remote-dir DIR]\n"
-    "              [--adb PATH]\n"
+    "              [--api vulkan|gles] [--timeout-seconds N]\n"
+    "              [--activity NAME] [--remote-dir DIR] [--adb PATH]\n"
     "       gpu_android cleanup --package P [--serial S] [--snapshot FILE]\n"
-    "              [--remote-dir DIR] [--adb PATH]\n";
+    "              [--api vulkan|gles] [--remote-dir DIR] [--adb PATH]\n";
+
+const char* const kAllAndroidSettings[] = {
+    "enable_gpu_debug_layers",
+    "gpu_debug_app",
+    "gpu_debug_layers",
+    "gpu_debug_layer_app",
+    "gpu_debug_layers_gles",
+};
+
+const char* const kAllAndroidProperties[] = {
+    "debug.perfcattle.capture_dir",
+    "debug.perfcattle.frames",
+    "debug.gles.layers",
+};
 
 nlohmann::json snapshot_to_json(const perfcattle::AndroidDeviceSnapshot& snapshot) {
   if (!snapshot.captured && snapshot.settings.empty() &&
@@ -33,19 +47,23 @@ nlohmann::json snapshot_to_json(const perfcattle::AndroidDeviceSnapshot& snapsho
       {"settings", nlohmann::json::object()},
       {"properties", nlohmann::json::object()},
   };
-  for (const char* key : perfcattle::kAndroidGpuDebugSettings) {
+  for (const char* key : kAllAndroidSettings) {
     const auto it = snapshot.settings.find(key);
-    if (it == snapshot.settings.end() ||
-        perfcattle::AndroidSettingIsUnset(it->second)) {
+    if (it == snapshot.settings.end()) {
+      continue;
+    }
+    if (perfcattle::AndroidSettingIsUnset(it->second)) {
       out["settings"][key] = nullptr;
     } else {
       out["settings"][key] = perfcattle::AndroidTrim(it->second);
     }
   }
-  for (const char* prop : perfcattle::kAndroidCaptureProperties) {
+  for (const char* prop : kAllAndroidProperties) {
     const auto it = snapshot.properties.find(prop);
-    if (it == snapshot.properties.end() ||
-        perfcattle::AndroidPropertyIsUnset(it->second)) {
+    if (it == snapshot.properties.end()) {
+      continue;
+    }
+    if (perfcattle::AndroidPropertyIsUnset(it->second)) {
       out["properties"][prop] = nullptr;
     } else {
       out["properties"][prop] = perfcattle::AndroidTrim(it->second);
@@ -79,7 +97,7 @@ bool load_snapshot_file(const std::string& path,
   }
   perfcattle::AndroidDeviceSnapshot result;
   result.captured = true;
-  for (const char* key : perfcattle::kAndroidGpuDebugSettings) {
+  for (const char* key : kAllAndroidSettings) {
     if (!parsed["settings"].contains(key)) {
       continue;
     }
@@ -94,7 +112,7 @@ bool load_snapshot_file(const std::string& path,
       return false;
     }
   }
-  for (const char* prop : perfcattle::kAndroidCaptureProperties) {
+  for (const char* prop : kAllAndroidProperties) {
     if (!parsed["properties"].contains(prop)) {
       continue;
     }
@@ -183,6 +201,7 @@ int cleanup_command(int argc, char** argv) {
   std::string package;
   std::string snapshot_path;
   std::string remote_dir;
+  std::string api;
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--serial" && i + 1 < argc) {
@@ -193,6 +212,8 @@ int cleanup_command(int argc, char** argv) {
       package = argv[++i];
     } else if (arg == "--snapshot" && i + 1 < argc) {
       snapshot_path = argv[++i];
+    } else if (arg == "--api" && i + 1 < argc) {
+      api = argv[++i];
     } else if (arg == "--remote-dir" && i + 1 < argc) {
       remote_dir = argv[++i];
     } else {
@@ -215,14 +236,26 @@ int cleanup_command(int argc, char** argv) {
     }
     snapshot_ptr = &snapshot;
   }
+  if (api.empty()) {
+    api = snapshot_ptr != nullptr
+              ? perfcattle::InferAndroidApiFromSnapshot(
+                    *snapshot_ptr, perfcattle::kAndroidApiVulkan)
+              : std::string(perfcattle::kAndroidApiVulkan);
+  }
+  if (!perfcattle::IsSupportedAndroidGpuApi(api)) {
+    std::cerr << "gpu_android: unsupported Android GPU API: " << api
+              << " (supported: vulkan, gles)\n";
+    return 2;
+  }
   perfcattle::AndroidAdbController controller(adb);
   const perfcattle::AndroidCleanupResult cleanup =
-      controller.Cleanup(serial, package, snapshot_ptr, remote_dir);
+      controller.Cleanup(serial, package, snapshot_ptr, remote_dir, api);
   nlohmann::json out = {
       {"ok", cleanup.ok},
       {"executed", cleanup.executed},
       {"serial", cleanup.serial},
       {"package", cleanup.package},
+      {"api", api},
       {"snapshot", snapshot_to_json(cleanup.snapshot)},
       {"errors", cleanup.errors},
       {"verified_settings", cleanup.verified_settings},
@@ -251,6 +284,8 @@ int capture_command(int argc, char** argv) {
       options.output_dir = argv[++i];
     } else if (arg == "--activity" && i + 1 < argc) {
       options.activity = argv[++i];
+    } else if (arg == "--api" && i + 1 < argc) {
+      options.api = argv[++i];
     } else if (arg == "--remote-dir" && i + 1 < argc) {
       options.remote_dir = argv[++i];
     } else if (arg == "--frames" && i + 1 < argc) {
@@ -276,6 +311,14 @@ int capture_command(int argc, char** argv) {
       options.output_dir.empty()) {
     std::cerr << "gpu_android: --package, --layer-apk and --output are required\n"
               << kUsage;
+    return 2;
+  }
+  if (options.api.empty()) {
+    options.api = perfcattle::kAndroidApiVulkan;
+  }
+  if (!perfcattle::IsSupportedAndroidGpuApi(options.api)) {
+    std::cerr << "gpu_android: unsupported Android GPU API: " << options.api
+              << " (supported: vulkan, gles)\n";
     return 2;
   }
   perfcattle::AndroidAdbController controller(adb);

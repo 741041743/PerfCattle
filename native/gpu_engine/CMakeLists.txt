@@ -58,6 +58,35 @@ if(ANDROID)
   set_target_properties(VkLayer_perfcattle_capture PROPERTIES
     OUTPUT_NAME "VkLayer_perfcattle_capture"
   )
+
+  # Android GLES/EGL capture layer. Loaded by the platform libEGL through the
+  # Android GLES layer ABI (AndroidGLESLayer_Initialize /
+  # AndroidGLESLayer_GetProcAddress). See native/README.md.
+  add_library(GLESLayer_perfcattle_capture SHARED
+    gles/egl_hook.cpp
+    gles/gles_capture_state.cpp
+    capture/capture_schema.cpp
+    capture/capture_writer.cpp
+  )
+  target_include_directories(GLESLayer_perfcattle_capture PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/gles
+    ${CMAKE_CURRENT_SOURCE_DIR}/capture
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+  )
+  target_compile_options(GLESLayer_perfcattle_capture PRIVATE
+    -Wall -Wextra -Wno-unused-parameter
+    -fvisibility=hidden -ffunction-sections -fdata-sections
+  )
+  target_link_options(GLESLayer_perfcattle_capture PRIVATE
+    -Wl,--gc-sections
+  )
+  target_link_libraries(GLESLayer_perfcattle_capture PRIVATE
+    log
+  )
+  # Produced artifact: libGLESLayer_perfcattle_capture.so
+  set_target_properties(GLESLayer_perfcattle_capture PROPERTIES
+    OUTPUT_NAME "GLESLayer_perfcattle_capture"
+  )
   return()
 endif()
 
@@ -105,6 +134,20 @@ target_include_directories(perfcattle_gpu_vulkan_state PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/third_party
 )
 target_link_libraries(perfcattle_gpu_vulkan_state PUBLIC
+  perfcattle_gpu_capture
+)
+
+# Platform-independent GLES/EGL capture recorder state (unit-tested on the
+# host, compiled into the Android GLES layer as well).
+add_library(perfcattle_gpu_gles_state STATIC
+  gles/gles_capture_state.cpp
+)
+target_include_directories(perfcattle_gpu_gles_state PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/gles
+  ${CMAKE_CURRENT_SOURCE_DIR}/capture
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_link_libraries(perfcattle_gpu_gles_state PUBLIC
   perfcattle_gpu_capture
 )
 
@@ -327,6 +370,16 @@ if(BUILD_TESTING)
     GTest::gtest_main
   )
   add_test(NAME test_vulkan_records COMMAND test_vulkan_records)
+
+  add_executable(test_gles_records
+    tests/test_gles_records.cpp
+  )
+  target_link_libraries(test_gles_records PRIVATE
+    perfcattle_gpu_gles_state
+    perfcattle_gpu_capture
+    GTest::gtest_main
+  )
+  add_test(NAME test_gles_records COMMAND test_gles_records)
 
   add_executable(test_android_deployer
     tests/test_android_deployer.cpp

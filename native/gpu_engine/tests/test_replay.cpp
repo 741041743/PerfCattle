@@ -679,3 +679,66 @@ TEST(Replay, VulkanCaptureExportsWithVulkanSpecificWarning) {
                 .find("Vulkan GPU command replay"),
             std::string::npos);
 }
+
+TEST(Replay, GlesCaptureExportsWithGlesSpecificWarning) {
+  TempDir dir("gles_replay");
+  const fs::path capture_dir = dir.path() / "capture";
+  {
+    CaptureWriter writer;
+    ASSERT_TRUE(writer.open(capture_dir, Api::GLES)) << writer.last_error();
+    writer.set_adapter(AdapterInfo{0, 0, "Qualcomm | Adreno | OpenGL ES 3.2"});
+    writer.set_frame(FrameInfo{0, 1000, 9000});
+    ASSERT_TRUE(writer.write_resource(make_resource(1, "egl_surface", "egl_surface")));
+    ASSERT_TRUE(writer.write_resource(make_resource(2, "buffer", "buffer_1")));
+    EventRecord clear;
+    clear.index = 0;
+    clear.kind = "clear";
+    clear.name = "glClear";
+    clear.timestamp_ns = 2000;
+    clear.details = {{"mask", 16384}};
+    ASSERT_TRUE(writer.write_event(clear));
+    EventRecord draw;
+    draw.index = 1;
+    draw.kind = "draw";
+    draw.name = "glDrawArrays";
+    draw.timestamp_ns = 3000;
+    draw.details = {{"count", 3}};
+    ASSERT_TRUE(writer.write_event(draw));
+    EventRecord present;
+    present.index = 2;
+    present.kind = "present";
+    present.name = "eglSwapBuffers";
+    present.timestamp_ns = 4000;
+    ASSERT_TRUE(writer.write_event(present));
+    ASSERT_TRUE(writer.finish(true)) << writer.last_error();
+  }
+
+  ReplaySummary summary;
+  ASSERT_EQ(perfcattle::replay_capture(capture_dir, ReplayOptions{}, &summary),
+            PC_OK)
+      << perfcattle::last_error();
+  EXPECT_EQ(summary.api, "gles");
+  EXPECT_TRUE(summary.complete);
+  EXPECT_EQ(summary.draw_calls, 1u);
+  EXPECT_EQ(summary.event_count, 3u);
+  EXPECT_EQ(summary.resource_count, 2u);
+  EXPECT_EQ(summary.frame_duration_ns, 8000u);
+  ASSERT_EQ(summary.warnings.size(), 1u);
+  EXPECT_EQ(
+      summary.warnings[0],
+      "GLES GPU command replay is not supported for capture format v1; "
+      "exporting captured events and resources only");
+
+  const fs::path out_json = dir.path() / "gles_replay.json";
+  ASSERT_EQ(perfcattle::export_capture_json(capture_dir, out_json), PC_OK)
+      << perfcattle::last_error();
+  nlohmann::json exported;
+  ASSERT_NO_THROW(exported = nlohmann::json::parse(read_file(out_json)));
+  EXPECT_EQ(exported.at("api"), "gles");
+  EXPECT_EQ(exported.at("replay").at("summary").at("api"), "gles");
+  ASSERT_EQ(exported.at("replay").at("warnings").size(), 1u);
+  EXPECT_NE(exported.at("replay").at("warnings")[0]
+                .get<std::string>()
+                .find("GLES GPU command replay"),
+            std::string::npos);
+}

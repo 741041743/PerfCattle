@@ -169,13 +169,16 @@ Notes:
   deterministically from the synthetic capture in `tests/test_replay.cpp`:
   `PERFCATTLE_FIXTURE_DIR=tests/fixtures native/build/test_replay.exe --gtest_filter=*GeneratesExpectedFixture*`.
 
-## Android Vulkan capture backend
+## Android capture backends (Vulkan and GLES/EGL)
 
-The Android backend is an observation-only Vulkan layer built for `arm64-v8a`
-(Android API 24+) plus a minimal NativeActivity test app and host-side
-deploy/control helpers. It targets the Adreno/Samsung device verified for this
-task (`R5CX21L23NE`, SM-S9260, Android 16 / SDK 36, Adreno 750), but uses only
-standard Android Vulkan loader mechanisms.
+The Android backends are observation-only layers built for `arm64-v8a` (Android
+API 24+) plus minimal NativeActivity test apps and host-side deploy/control
+helpers. Two backends are supported and selected explicitly with `--api
+vulkan|gles` / `api="vulkan"|"gles"` (default `vulkan`): a Vulkan layer
+(`VK_LAYER_perfcattle_capture`) and a GLES/EGL layer
+(`libGLESLayer_perfcattle_capture.so`). They target the Adreno/Samsung device
+verified for this task (`R5CX21L23NE`, SM-S9260, Android 16 / SDK 36, Adreno
+750), but use only standard Android loader mechanisms.
 
 ### Components
 
@@ -183,8 +186,12 @@ standard Android Vulkan loader mechanisms.
 | --- | --- |
 | `native/gpu_engine/vulkan/vk_layer.cpp` | Vulkan layer (`VK_LAYER_perfcattle_capture`), chains to the platform loader/driver and records metadata into the shared capture schema |
 | `native/gpu_engine/vulkan/vk_capture_state.{h,cpp}` | Platform-independent, mutex-protected capture state (resources, events, frame, finish); unit-tested on the host |
-| `native/gpu_engine/android/AndroidManifest.xml` | Layer APK manifest (`com.perfcattle.gpulayer`, `hasCode=false`) |
+| `native/gpu_engine/gles/egl_hook.cpp` | Android GLES/EGL layer (`libGLESLayer_perfcattle_capture.so`), loaded by platform `libEGL` through the `AndroidGLESLayer_Initialize` / `AndroidGLESLayer_GetProcAddress` ABI |
+| `native/gpu_engine/gles/gles_capture_state.{h,cpp}` | Platform-independent, mutex-protected GLES capture state (resources, bindings, events, frame, finish); unit-tested on the host |
+| `native/gpu_engine/android/AndroidManifest.xml` | Vulkan layer APK manifest (`com.perfcattle.gpulayer`, `hasCode=false`) |
+| `native/gpu_engine/android/gleslayer/AndroidManifest.xml` | GLES layer APK manifest (`com.perfcattle.gleslayer`, `hasCode=false`, `extractNativeLibs=true`) |
 | `native/gpu_engine/android/testapp/` | Minimal NativeActivity Vulkan app (`com.perfcattle.vulkantest`, `libgputest.so`): swapchain, render pass, triangle pipeline + vertex buffer, ~60 frames then exit |
+| `native/gpu_engine/android/gles_testapp/` | Minimal NativeActivity GLES2 app (`com.perfcattle.gltest`, `libgltest.so`): EGL window surface/context (`eglCreateWindowSurface`/`eglCreateContext`/`eglMakeCurrent`), shader program, triangle VBO + FBO, ~60 frames of `glViewport`/`glClearColor`/`glClear`/`glUseProgram`/`glBindBuffer`/`glDrawArrays`/`eglSwapBuffers`, then exit |
 | `native/gpu_engine/android/build_android.ps1` | CMake/NDK build + `aapt2`/`zipalign`/`apksigner` packaging (debug keystore cached under `native/build/android/`) |
 | `native/gpu_engine/android/android_control.{h,cpp}` | Pure adb command-plan builders and parsers (device selection, settings/properties, cleanup) |
 | `native/gpu_engine/android/android_deployer.{h,cpp}` | `AndroidAdbController` (injectable runner) for probe/install/cleanup/capture |
@@ -193,10 +200,10 @@ standard Android Vulkan loader mechanisms.
 
 ### Build
 
-The Android build requires the NDK (clang + `native_app_glue` + Vulkan
-headers) and Android SDK build-tools (`aapt2`, `zipalign`, `apksigner`,
-`android.jar`) plus Java/keytool. On this machine Unity's AndroidPlayer
-playback engine provides both and is auto-detected.
+The Android build requires the NDK (clang + `native_app_glue` + Vulkan +
+EGL/GLESv2 headers) and Android SDK build-tools (`aapt2`, `zipalign`,
+`apksigner`, `android.jar`) plus Java/keytool. On this machine Unity's
+AndroidPlayer playback engine provides both and is auto-detected.
 
 ```powershell
 # Layer only (as specified):
@@ -210,15 +217,20 @@ cmake --build native/build-android
 powershell -ExecutionPolicy Bypass -File native/gpu_engine/android/build_android.ps1
 ```
 
-`build_android.ps1` configures/builds the layer in `native/build-android`
-(producing `libVkLayer_perfcattle_capture.so`) and the test app in
-`native/build-android/testapp` (producing `libgputest.so`), then packages and
-signs both APKs with a locally generated debug keystore. Artifacts land in
+`build_android.ps1` configures/builds both layers in `native/build-android`
+(producing `libVkLayer_perfcattle_capture.so` and
+`libGLESLayer_perfcattle_capture.so`), the Vulkan test app in
+`native/build-android/testapp` (`libgputest.so`) and the GLES test app in
+`native/build-android/gles_testapp` (`libgltest.so`), then packages and signs
+the four APKs with a locally generated debug keystore. Artifacts land in
 `native/build/android/` (gitignored):
 
-- `perfcattle-gpulayer.apk` — layer APK (`lib/arm64-v8a/libVkLayer_perfcattle_capture.so`)
-- `perfcattle-vulkantest.apk` — test app APK (`lib/arm64-v8a/libgputest.so`)
+- `perfcattle-gpulayer.apk` — Vulkan layer APK (`lib/arm64-v8a/libVkLayer_perfcattle_capture.so`)
+- `perfcattle-vulkantest.apk` — Vulkan test app APK (`lib/arm64-v8a/libgputest.so`)
 - `VkLayer_perfcattle_capture.so`, `libVkLayer_perfcattle_capture.so`, `libgputest.so`
+- `perfcattle-gleslayer.apk` — GLES layer APK (`lib/arm64-v8a/libGLESLayer_perfcattle_capture.so`)
+- `perfcattle-gltest.apk` — GLES test app APK (`lib/arm64-v8a/libgltest.so`)
+- `libGLESLayer_perfcattle_capture.so`, `libgltest.so`
 
 Override detection with `-NdkPath`/`-SdkPath` (or `ANDROID_NDK_HOME`/`ANDROID_HOME`).
 `packaging/windows/build.ps1 -BuildAndroidLayer` invokes this script and copies
@@ -237,9 +249,9 @@ Vulkan call. It reads two Android system properties once:
 
 Capture runs through the Android GPU debug layer settings (global settings;
 they only apply to the app named by `gpu_debug_app`, which must be debuggable).
-Before changing any of these values, the controllers snapshot the four global
-settings and two PerfCattle properties; `frames` must be within 1..1000 on
-Python and C++ (the layer also clamps to 1..1000):
+Before changing any of these values, the controllers snapshot the API's global
+settings and properties; `frames` must be within 1..1000 on Python and C++ (the
+layer also clamps to 1..1000). For Vulkan these are:
 
 ```sh
 # snapshot: settings get global <key>; getprop <prop>
@@ -283,7 +295,7 @@ device destroy before that finalizes an incomplete capture with a warning.
 ```python
 from perfcattle.gpu.android_controller import AndroidGpuController
 
-controller = AndroidGpuController()
+controller = AndroidGpuController()             # api="vulkan" default; api="gles" for GLES
 info = controller.probe()                       # selects the single online device
 result = controller.capture(
     info["serial"],
@@ -296,6 +308,13 @@ result = controller.capture(
 )
 # result.complete, result.api == "vulkan", result.summary, result.snapshot,
 # result.cleanup
+
+# GLES: pass api="gles" (or construct AndroidGpuController(api="gles")).
+gles = AndroidGpuController().capture(
+    info["serial"], "com.perfcattle.gltest",
+    "native/build/android/perfcattle-gleslayer.apk", "captures/gles",
+    app_apk="native/build/android/perfcattle-gltest.apk", api="gles",
+)
 ```
 
 The same flow is available from the host CLI:
@@ -306,21 +325,29 @@ native/build/gpu_android.exe capture --serial R5CX21L23NE `
   --package com.perfcattle.vulkantest `
   --layer-apk native/build/android/perfcattle-gpulayer.apk `
   --output captures/out --timeout-seconds 15
-native/build/gpu_android.exe cleanup --serial R5CX21L23NE `
-  --package com.perfcattle.vulkantest [--snapshot snapshot.json] [--remote-dir DIR]
+native/build/gpu_android.exe capture --serial R5CX21L23NE --api gles `
+  --package com.perfcattle.gltest `
+  --layer-apk native/build/android/perfcattle-gleslayer.apk `
+  --app-apk native/build/android/perfcattle-gltest.apk `
+  --output captures/gles --timeout-seconds 15
+native/build/gpu_android.exe cleanup --serial R5CX21L23NE --api gles `
+  --package com.perfcattle.gltest [--snapshot snapshot.json] [--remote-dir DIR]
 ```
 
 `capture()` snapshots the device state, installs the layer (and optional app),
 creates the capture directory with `run-as` (the target must be debuggable;
 the path is derived from `remote_dir`, default `files/perfcattle`), sets the
-four global settings and two properties, force-stops and launches the target,
-polls `capture.json` via `run-as` (failing fast if a complete sidecar is
-schema-invalid), pulls `capture.pccap` + `capture.json` binary-safely with
-`adb exec-out`, validates via `perfcattle.gpu.schema` before atomically writing
-the output files, and always cleans up in a `finally`-equivalent path. Both
-Python and C++ expose the snapshot in their JSON/result protocol
+selected API's global settings and properties, force-stops and launches the
+target, polls `capture.json` via `run-as` (failing fast if a complete sidecar
+is schema-invalid or has the wrong `api`), pulls `capture.pccap` +
+`capture.json` binary-safely with `adb exec-out`, validates via
+`perfcattle.gpu.schema` before atomically writing the output files, and always
+cleans up in a `finally`-equivalent path. Unknown API names are rejected with
+an explicit error at every layer (Python, C++ controller, CLI) with no silent
+fallback. Both Python and C++ expose the snapshot in their JSON/result protocol
 (`snapshot.settings` / `snapshot.properties`, with `null` for previously unset
-entries); `gpu_android cleanup --snapshot FILE` restores from that JSON.
+entries); `gpu_android cleanup --snapshot FILE` restores from that JSON
+(inferring `api="gles"` from GLES-only snapshots when `--api` is omitted).
 
 ### Cleanup
 
@@ -357,13 +384,16 @@ $env:PERFCATTLE_ANDROID_E2E = "1"
 python -m pytest -q tests/test_gpu_android_e2e.py
 ```
 
-It seeds sentinel pre-existing GPU debug settings/properties before capture,
-asserts schema validity, `api == "vulkan"`, `complete == true`, frame duration
-> 0, draw/present events, swapchain/image/buffer/pipeline resources,
-`gpu_replay.exe` JSON export for Vulkan captures, exact restore of the
-sentinels through raw adb, and final cleanup state after removing the sentinels
-(leaving the device clean). Without `PERFCATTLE_ANDROID_E2E=1` the test is
-skipped so CI stays green.
+It runs both the Vulkan test (`test_android_vulkan_capture_end_to_end`) and the
+GLES test (`test_android_gles_capture_end_to_end`). Each seeds sentinel
+pre-existing GPU debug settings/properties before capture, asserts schema
+validity, the expected `api`, `complete == true`, frame duration > 0,
+clear/draw/present events, the backend's resources, `gpu_replay.exe` JSON
+export for that API, exact restore of the sentinels through raw adb (the GLES
+test also asserts `gpu_debug_layers` stayed untouched and the Vulkan test
+leaves the GLES keys untouched), and final cleanup state after removing the
+sentinels (leaving the device clean). Without `PERFCATTLE_ANDROID_E2E=1` the
+tests are skipped so CI stays green.
 
 ### Limitations / notes
 
@@ -376,13 +406,18 @@ skipped so CI stays green.
   and Android only enables GPU debug layers for debuggable apps). `capture_dir`
   must be writable by the target app (typically
   `/data/user/0/<package>/files/perfcattle`).
-- Control properties are read once on first Vulkan call; set them before
+- Control properties are read once on first Vulkan/EGL call; set them before
   launching the target. The capture directory path is constrained by Android's
   92-byte property limit.
 - All Vulkan instances in the target process (including system HWUI Vulkan on
-  Android 16) pass through the layer; if the target renders UI with HWUI, HWUI
-  device/command activity can be recorded alongside or before the app's own
-  frame. The capture window ends at the first successful present.
+  Android 16) pass through the Vulkan layer; if the target renders UI with
+  HWUI, HWUI device/command activity can be recorded alongside or before the
+  app's own frame. The capture window ends at the first successful present.
+- GLES captures leave `gpu_debug_layers` (Vulkan) untouched. On Android 16 the
+  in-process HWUI RenderThread preloads Vulkan when `enable_gpu_debug_layers=1`
+  and `gpu_debug_app` matches the target, so an invalid pre-existing
+  `gpu_debug_layers` value can abort the app even for a GLES-only capture;
+  leave that key unset or valid when capturing GLES.
 - Global GPU debug settings are per-user shared state. `capture()` snapshots
   them and restores prior values by default (including on failure/timeout/
   cancel); a standalone `cleanup`/`gpu_android cleanup` without a snapshot is
@@ -393,6 +428,136 @@ skipped so CI stays green.
   `ok=false` with details and does not hide the original error.
 - Observation-only: the layer never changes call arguments or return values and
   swallows capture/writer errors (logging to logcat tag `PerfCattleVkLayer`).
+
+## Android GLES/EGL capture backend
+
+The GLES backend is an observation-only Android GLES layer
+(`libGLESLayer_perfcattle_capture.so`, package `com.perfcattle.gleslayer`)
+built for `arm64-v8a` (Android API 24+). It is independent from the Vulkan
+layer and selected with `api="gles"` / `--api gles`.
+
+### Layer ABI and discovery (verified on Android 16 / SM-S9260)
+
+Android's platform `libEGL` (`frameworks/native/opengl/libs/EGL/egl_layers.*`)
+loads GLES layer libraries using the `EGL_ANDROID_GLES_layers` client extension
+mechanism. The ABI (from `egl_layers.h`) is:
+
+```c
+typedef void* (*PFNEGLGETNEXTLAYERPROCADDRESSPROC)(void* layer_id,
+                                                   const char* name);
+typedef EGLFuncPointer (*layer_init_func)(
+    const void* layer_id,
+    PFNEGLGETNEXTLAYERPROCADDRESSPROC get_next_layer_proc_address);
+typedef EGLFuncPointer (*layer_setup_func)(const char* name,
+                                           EGLFuncPointer next);
+```
+
+The layer exports:
+
+- `void* AndroidGLESLayer_Initialize(const void* layer_id,
+  PFNEGLGETNEXTLAYERPROCADDRESSPROC get_next_layer_proc_address)` — stores the
+  chain context, reads the control properties once, and returns `nullptr`.
+- `void* AndroidGLESLayer_GetProcAddress(const char* name, void* next)` —
+  returns `next` unchanged for every non-intercepted entry point (and for
+  *every* entry point when `debug.perfcattle.capture_dir` is empty/absent, so
+  the layer is inert with zero per-call wrappers). Intercepted names store
+  `next` and return the wrapper.
+
+Discovery uses the standard Android GPU debug layer settings: `enable_gpu_debug_layers=1`,
+`gpu_debug_app=<target package>` (debuggable), and `gpu_debug_layer_app=<layer
+APK package>`. `libEGL` searches each path from `gpu_debug_layer_app`'s
+`nativeLibraryDir` for the colon-separated file names in the global setting
+`gpu_debug_layers_gles` (falling back to system property `debug.gles.layers`
+only when the setting is empty). The value is the library *filename*, e.g.
+`libGLESLayer_perfcattle_capture.so`. The layer APK must be installed with
+`extractNativeLibs=true` so the `.so` exists under the app's `lib/arm64`
+directory. Observed logcat lines: `GLES debug layer list: ...`, `Searching
+<path> for GLES layers`, `GLES layer found: <path>`, `Loaded layer ...`.
+
+### Capture protocol (settings / properties)
+
+The layer reads two Android system properties once on the first EGL call:
+`debug.perfcattle.capture_dir` (empty/absent = disabled) and
+`debug.perfcattle.frames` (default 1, clamped 1..1000). A GLES capture
+configures only GLES-related keys and never touches the Vulkan
+`gpu_debug_layers` key:
+
+```sh
+# snapshot: settings get global <key>; getprop <prop>
+adb shell settings put global enable_gpu_debug_layers 1
+adb shell settings put global gpu_debug_app <package>
+adb shell settings put global gpu_debug_layer_app com.perfcattle.gleslayer
+adb shell settings put global gpu_debug_layers_gles libGLESLayer_perfcattle_capture.so
+adb shell setprop debug.gles.layers libGLESLayer_perfcattle_capture.so
+adb shell setprop debug.perfcattle.capture_dir /data/user/0/<package>/files/perfcattle
+adb shell setprop debug.perfcattle.frames 1
+adb shell am force-stop <package>
+adb shell am start -n <package>/android.app.NativeActivity
+```
+
+Both `gpu_debug_layers_gles` and `debug.gles.layers` are set to the same
+filename; the setting wins in `libEGL` when non-empty. `debug.gles.layers` is
+also snapshotted/restored (system property backup path). The controllers
+snapshot the four GLES settings (`enable_gpu_debug_layers`, `gpu_debug_app`,
+`gpu_debug_layer_app`, `gpu_debug_layers_gles`) and three properties
+(`debug.gles.layers`, `debug.perfcattle.capture_dir`,
+`debug.perfcattle.frames`) and restore exact prior values on all exit paths.
+The GLES test app declares
+`<queries><package android:name="com.perfcattle.gleslayer"/></queries>` for
+Android 11+ package visibility.
+
+### Interception and capture records
+
+The layer intercepts (observation only, forwarding every call unchanged and
+swallowing capture errors to logcat tag `PerfCattleGlesLayer`): `glClear`,
+`glClearColor`, `glClearDepthf`, `glClearStencil`, `glViewport`, `glUseProgram`,
+`glBindBuffer`, `glBindFramebuffer`, `glDrawArrays`, `glDrawElements`,
+`glDrawArraysInstanced`, `glDrawElementsInstanced`, `eglCreateWindowSurface`,
+`eglCreateContext`, `eglMakeCurrent`, `eglSwapBuffers`, and
+`eglSwapBuffersWithDamageKHR` (plus `glGetString`/`eglQuerySurface` passed
+through for adapter/surface metadata). Records use the shared capture format v1
+with `api: "gles"`, adapter `vendor_id=0`, `device_id=0`, and description from
+`GL_VENDOR | GL_RENDERER | GL_VERSION`:
+
+- resources: `egl_display`, `egl_surface` (width/height from `eglQuerySurface`),
+  `egl_context`, `program`, `buffer`, `framebuffer` (stable IDs keyed by tagged
+  EGL/GL handles).
+- events: `clear` (`glClear` mask, clear color/depth/stencil, bound
+  program/buffers/framebuffer, viewport, context); `draw` (`glDrawArrays` /
+  `glDrawElements` / instanced variants with primitive mode, count, index type,
+  bound program/buffers/framebuffer, viewport, context); `present`
+  (`eglSwapBuffers` / `eglSwapBuffersWithDamageKHR` with surface and damage rect
+  count). The frame begins at the first recorded event and ends at Present;
+  after `debug.perfcattle.frames` presents the writer is finalized with
+  `complete=true`. Bindings are tracked across calls and reset on context
+  changes (`eglMakeCurrent`). A layer destructor finalizes an unfinished active
+  capture as incomplete with a warning.
+
+Build the test app and layer APK with `build_android.ps1` (artifacts listed
+above): `perfcattle-gleslayer.apk` (`com.perfcattle.gleslayer`,
+`hasCode=false`, `debuggable=true`, `extractNativeLibs=true`) and
+`perfcattle-gltest.apk` (`com.perfcattle.gltest`, NativeActivity,
+`libgltest.so`).
+
+### Limitations / notes (GLES)
+
+- Single capture per process, first-frame/N-present window; no pixel data or
+  command replay (`gpu_replay` exports GLES captures with `replay.supported:
+  false` and a GLES-specific warning).
+- `arm64-v8a` only; API 24+; target app must be debuggable (`run-as` staging of
+  capture files) and reference the layer package in `<queries>` for package
+  visibility. `capture_dir` is limited to 91 chars by the system property.
+- First intercepted GL call starts the capture; adapter metadata is queried
+  from `glGetString` once a GL context is current (it can be empty if no context
+  was ever current). Surface dimensions require `eglQuerySurface`.
+- Non-zero framebuffer/program/buffer objects are registered when bound; the
+  default framebuffer (`0`) and already-bound state before the layer loads are
+  not registered.
+- Global GPU debug settings are shared per-user state; snapshots/restore are
+  exact and verified. On Android 16 HWUI's in-process Vulkan preload is gated
+  by the same `enable_gpu_debug_layers`/`gpu_debug_app` settings, so leave
+  `gpu_debug_layers` unset/valid when capturing GLES (the GLES flow does not
+  modify it).
 
 ## Windows D3D12 capture backend
 

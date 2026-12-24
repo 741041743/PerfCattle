@@ -145,6 +145,61 @@ CaptureBytes build_valid_capture() {
   return bytes;
 }
 
+CaptureBytes build_valid_gles_capture() {
+  TempDir dir;
+  CaptureWriter writer;
+  EXPECT_TRUE(writer.open(dir.path, Api::GLES)) << writer.last_error();
+  writer.set_adapter(AdapterInfo{0u, 0u, "Qualcomm | Adreno (TM) 750 | OpenGL ES 3.2"});
+  writer.set_frame(FrameInfo{0u, 1000u, 250000u});
+  ResourceRecord display;
+  display.kind = "egl_display";
+  display.name = "egl_display";
+  EXPECT_TRUE(writer.write_resource(display));
+  ResourceRecord surface;
+  surface.kind = "egl_surface";
+  surface.name = "egl_surface";
+  surface.width = 2340;
+  surface.height = 1080;
+  EXPECT_TRUE(writer.write_resource(surface));
+  ResourceRecord context;
+  context.kind = "egl_context";
+  context.name = "egl_context";
+  EXPECT_TRUE(writer.write_resource(context));
+  ResourceRecord buffer;
+  buffer.kind = "buffer";
+  buffer.name = "buffer_1";
+  EXPECT_TRUE(writer.write_resource(buffer));
+  ResourceRecord program;
+  program.kind = "program";
+  program.name = "program_3";
+  EXPECT_TRUE(writer.write_resource(program));
+  EventRecord clear;
+  clear.index = 0;
+  clear.kind = "clear";
+  clear.name = "glClear";
+  clear.timestamp_ns = 1000;
+  clear.details = {{"mask", 16384u}};
+  EXPECT_TRUE(writer.write_event(clear));
+  EventRecord draw;
+  draw.index = 1;
+  draw.kind = "draw";
+  draw.name = "glDrawArrays";
+  draw.timestamp_ns = 2000;
+  draw.details = {{"vertex_count", 3}};
+  EXPECT_TRUE(writer.write_event(draw));
+  EventRecord present;
+  present.index = 2;
+  present.kind = "present";
+  present.name = "eglSwapBuffers";
+  present.timestamp_ns = 3000;
+  EXPECT_TRUE(writer.write_event(present));
+  EXPECT_TRUE(writer.finish(true)) << writer.last_error();
+  CaptureBytes bytes;
+  bytes.pccap = read_file(dir.path / "capture.pccap");
+  bytes.json = read_file(dir.path / "capture.json");
+  return bytes;
+}
+
 struct FakeAdb {
   std::string serial = "R5CX21L23NE";
   std::vector<std::pair<std::string, std::string>> devices = {{serial, "device"}};
@@ -1232,4 +1287,314 @@ TEST(AndroidDeployer, CaptureCleanupFailureIsReportedWithoutHidingOriginalError)
   EXPECT_NE(result.error.find("timed out"), std::string::npos) << result.error;
   EXPECT_NE(result.error.find("cleanup failed"), std::string::npos) << result.error;
   EXPECT_FALSE(result.cleanup.ok);
+}
+
+TEST(AndroidControl, GlesPlanBuilderAndRestore) {
+  AndroidCapturePlanOptions options;
+  options.adb = "adb.exe";
+  options.serial = "SERIAL1";
+  options.package = "com.perfcattle.gltest";
+  options.layer_apk = "C:/apks/gles-layer.apk";
+  options.app_apk = "C:/apks/gles-app.apk";
+  options.api = kAndroidApiGles;
+  options.frames = 2;
+  const AndroidCapturePlan plan = BuildAndroidCapturePlan(options);
+
+  EXPECT_EQ(plan.api, "gles");
+  EXPECT_EQ(plan.remote_dir,
+            "/data/user/0/com.perfcattle.gltest/files/perfcattle");
+  ASSERT_EQ(plan.set_settings.size(), 4u);
+  EXPECT_EQ(join(plan.set_settings[0]),
+            "adb.exe -s SERIAL1 shell settings put global enable_gpu_debug_layers 1");
+  EXPECT_EQ(join(plan.set_settings[1]),
+            "adb.exe -s SERIAL1 shell settings put global gpu_debug_app com.perfcattle.gltest");
+  EXPECT_EQ(join(plan.set_settings[2]),
+            "adb.exe -s SERIAL1 shell settings put global gpu_debug_layer_app com.perfcattle.gleslayer");
+  EXPECT_EQ(join(plan.set_settings[3]),
+            "adb.exe -s SERIAL1 shell settings put global gpu_debug_layers_gles libGLESLayer_perfcattle_capture.so");
+  ASSERT_EQ(plan.set_properties.size(), 3u);
+  EXPECT_EQ(join(plan.set_properties[0]),
+            "adb.exe -s SERIAL1 shell setprop debug.gles.layers libGLESLayer_perfcattle_capture.so");
+  EXPECT_EQ(join(plan.set_properties[1]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.capture_dir "
+            "/data/user/0/com.perfcattle.gltest/files/perfcattle");
+  EXPECT_EQ(join(plan.set_properties[2]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.frames 2");
+
+  ASSERT_EQ(plan.snapshot_settings.size(), 4u);
+  EXPECT_EQ(plan.snapshot_settings[0], "enable_gpu_debug_layers");
+  EXPECT_EQ(plan.snapshot_settings[2], "gpu_debug_layer_app");
+  EXPECT_EQ(plan.snapshot_settings[3], "gpu_debug_layers_gles");
+  ASSERT_EQ(plan.snapshot_properties.size(), 3u);
+  EXPECT_EQ(plan.snapshot_properties[0], "debug.gles.layers");
+  EXPECT_EQ(plan.snapshot_properties[2], "debug.perfcattle.frames");
+  ASSERT_EQ(plan.snapshot_commands.size(), 7u);
+  EXPECT_EQ(join(plan.snapshot_commands[0]),
+            "adb.exe -s SERIAL1 shell settings get global enable_gpu_debug_layers");
+  EXPECT_EQ(join(plan.snapshot_commands[3]),
+            "adb.exe -s SERIAL1 shell settings get global gpu_debug_layers_gles");
+  EXPECT_EQ(join(plan.snapshot_commands[4]),
+            "adb.exe -s SERIAL1 shell getprop debug.gles.layers");
+  EXPECT_EQ(join(plan.snapshot_commands[6]),
+            "adb.exe -s SERIAL1 shell getprop debug.perfcattle.frames");
+  ASSERT_EQ(plan.verify_commands.size(), 7u);
+  for (const auto& command : plan.set_settings) {
+    EXPECT_EQ(join(command).find("settings put global gpu_debug_layers "),
+              std::string::npos)
+        << join(command);
+  }
+  for (const auto& command : plan.snapshot_commands) {
+    EXPECT_EQ(join(command).find("settings get global gpu_debug_layers "),
+              std::string::npos)
+        << join(command);
+  }
+
+  AndroidDeviceSnapshot snapshot;
+  snapshot.captured = true;
+  snapshot.settings = {
+      {"enable_gpu_debug_layers", "0"},
+      {"gpu_debug_app", "com.old.glesapp"},
+      {"gpu_debug_layer_app", "com.old.gleslayer"},
+      {"gpu_debug_layers_gles", "libGLESLayer_old.so"},
+  };
+  snapshot.properties = {
+      {"debug.gles.layers", "libGLESLayer_old.so"},
+      {"debug.perfcattle.capture_dir", "/data/local/tmp/old"},
+      {"debug.perfcattle.frames", "9"},
+  };
+  const auto restore = BuildAndroidRestoreCommands(
+      "adb.exe", "SERIAL1", "com.perfcattle.gltest", snapshot, kAndroidApiGles);
+  ASSERT_EQ(restore.size(), 8u);
+  EXPECT_EQ(join(restore[0]),
+            "adb.exe -s SERIAL1 shell settings put global enable_gpu_debug_layers 0");
+  EXPECT_EQ(join(restore[2]),
+            "adb.exe -s SERIAL1 shell settings put global gpu_debug_layer_app com.old.gleslayer");
+  EXPECT_EQ(join(restore[3]),
+            "adb.exe -s SERIAL1 shell settings put global gpu_debug_layers_gles libGLESLayer_old.so");
+  EXPECT_EQ(join(restore[4]),
+            "adb.exe -s SERIAL1 shell setprop debug.gles.layers libGLESLayer_old.so");
+  EXPECT_EQ(join(restore[6]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.frames 9");
+  EXPECT_EQ(join(restore[7]),
+            "adb.exe -s SERIAL1 shell am force-stop com.perfcattle.gltest");
+
+  AndroidDeviceSnapshot unset_snapshot;
+  unset_snapshot.captured = true;
+  const auto clear = BuildAndroidRestoreCommands(
+      "adb.exe", "SERIAL1", "com.perfcattle.gltest", unset_snapshot,
+      kAndroidApiGles);
+  ASSERT_EQ(clear.size(), 8u);
+  EXPECT_EQ(join(clear[0]),
+            "adb.exe -s SERIAL1 shell settings delete global enable_gpu_debug_layers");
+  EXPECT_EQ(join(clear[3]),
+            "adb.exe -s SERIAL1 shell settings delete global gpu_debug_layers_gles");
+  EXPECT_EQ(join(clear[4]),
+            "adb.exe -s SERIAL1 shell setprop debug.gles.layers ''");
+  for (const auto& command : clear) {
+    EXPECT_EQ(join(command).find("settings delete global gpu_debug_layers "),
+              std::string::npos)
+        << join(command);
+  }
+
+  EXPECT_TRUE(IsSupportedAndroidGpuApi("vulkan"));
+  EXPECT_TRUE(IsSupportedAndroidGpuApi("gles"));
+  EXPECT_FALSE(IsSupportedAndroidGpuApi("metal"));
+  EXPECT_EQ(InferAndroidApiFromSnapshot(unset_snapshot), "vulkan");
+  EXPECT_EQ(InferAndroidApiFromSnapshot(snapshot), "gles");
+}
+
+TEST(AndroidDeployer, GlesCaptureSnapshotsRestoresAndKeepsVulkanKey) {
+  TempDir dir;
+  const fs::path layer = dir.path / "perfcattle-gleslayer.apk";
+  fs::path app = dir.path / "perfcattle-gltest.apk";
+  std::ofstream(layer, std::ios::binary) << "layer";
+  std::ofstream(app, std::ios::binary) << "app";
+  const CaptureBytes bytes = build_valid_gles_capture();
+
+  auto fake = std::make_shared<FakeAdb>();
+  fake->pccap = bytes.pccap;
+  fake->json_text = bytes.json;
+  fake->settings = {
+      {"enable_gpu_debug_layers", "0"},
+      {"gpu_debug_app", "com.old.glesapp"},
+      {"gpu_debug_layer_app", "com.old.gleslayer"},
+      {"gpu_debug_layers_gles", "libGLESLayer_old.so"},
+      {"gpu_debug_layers", "VK_LAYER_perfcattle_untouched"},
+  };
+  fake->dynamic_props = {
+      {"debug.gles.layers", "libGLESLayer_old.so"},
+      {"debug.perfcattle.capture_dir", "/data/local/tmp/gles_old"},
+      {"debug.perfcattle.frames", "9"},
+  };
+
+  AndroidCaptureOptions options;
+  options.serial = "R5CX21L23NE";
+  options.package = "com.perfcattle.gltest";
+  options.layer_apk = layer.string();
+  options.app_apk = app.string();
+  options.output_dir = (dir.path / "out").string();
+  options.api = kAndroidApiGles;
+  options.timeout_seconds = 5.0;
+  options.poll_interval_ms = 5;
+
+  const AndroidCaptureResult result = make_controller(fake).Capture(options);
+  EXPECT_TRUE(result.ok) << result.error;
+  EXPECT_TRUE(result.complete);
+  EXPECT_EQ(result.api, "gles");
+  EXPECT_EQ(result.event_count, 3u);
+  EXPECT_EQ(result.resource_count, 5u);
+  EXPECT_EQ(result.draw_calls, 1u);
+  EXPECT_EQ(result.frame_duration_ns, 249000u);
+  EXPECT_EQ(result.events_by_kind.at("clear"), 1u);
+  EXPECT_EQ(result.events_by_kind.at("draw"), 1u);
+  EXPECT_EQ(result.events_by_kind.at("present"), 1u);
+  EXPECT_EQ(result.resources_by_kind.at("egl_surface"), 1u);
+  EXPECT_TRUE(result.cleanup.ok);
+
+  EXPECT_EQ(result.snapshot.settings.at("gpu_debug_layers_gles"),
+            "libGLESLayer_old.so");
+  EXPECT_EQ(result.snapshot.properties.at("debug.gles.layers"),
+            "libGLESLayer_old.so");
+  EXPECT_EQ(fake->settings.at("enable_gpu_debug_layers"), "0");
+  EXPECT_EQ(fake->settings.at("gpu_debug_app"), "com.old.glesapp");
+  EXPECT_EQ(fake->settings.at("gpu_debug_layers_gles"),
+            "libGLESLayer_old.so");
+  EXPECT_EQ(fake->settings.at("gpu_debug_layers"),
+            "VK_LAYER_perfcattle_untouched");
+  EXPECT_EQ(fake->dynamic_props.at("debug.gles.layers"),
+            "libGLESLayer_old.so");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.frames"), "9");
+
+  EXPECT_TRUE(has_command(fake->calls,
+                          "settings put global gpu_debug_layers_gles libGLESLayer_perfcattle_capture.so"));
+  EXPECT_TRUE(has_command(fake->calls,
+                          "settings put global gpu_debug_layer_app com.perfcattle.gleslayer"));
+  EXPECT_TRUE(has_command(fake->calls,
+                          "setprop debug.gles.layers libGLESLayer_perfcattle_capture.so"));
+  EXPECT_TRUE(has_command(fake->calls,
+                          "settings put global gpu_debug_layers_gles libGLESLayer_old.so"));
+  EXPECT_FALSE(has_command(fake->calls, "settings put global gpu_debug_layers "));
+  EXPECT_FALSE(has_command(fake->calls, "settings get global gpu_debug_layers "));
+  EXPECT_FALSE(has_command(fake->calls, "settings delete global gpu_debug_layers "));
+  EXPECT_FALSE(has_command(fake->calls, "VK_LAYER_perfcattle_capture"));
+  EXPECT_FALSE(has_command(fake->calls, "com.perfcattle.gpulayer"));
+}
+
+TEST(AndroidDeployer, GlesCaptureRejectsUnsupportedApiAndWrongSidecar) {
+  TempDir dir;
+  const fs::path layer = dir.path / "perfcattle-gleslayer.apk";
+  std::ofstream(layer, std::ios::binary) << "layer";
+
+  AndroidCaptureOptions options;
+  options.serial = "R5CX21L23NE";
+  options.package = "com.perfcattle.gltest";
+  options.layer_apk = layer.string();
+  options.output_dir = (dir.path / "out").string();
+  options.timeout_seconds = 5.0;
+  options.poll_interval_ms = 5;
+
+  auto unsupported_fake = std::make_shared<FakeAdb>();
+  AndroidCaptureOptions bad = options;
+  bad.api = "metal";
+  AndroidCaptureResult result =
+      make_controller(unsupported_fake).Capture(bad);
+  EXPECT_FALSE(result.ok);
+  EXPECT_NE(result.error.find("unsupported Android GPU API"), std::string::npos)
+      << result.error;
+  EXPECT_TRUE(unsupported_fake->calls.empty());
+
+  auto cleanup_fake = std::make_shared<FakeAdb>();
+  const AndroidCleanupResult bad_cleanup = make_controller(cleanup_fake).Cleanup(
+      "R5CX21L23NE", "com.perfcattle.gltest", nullptr, "", "metal");
+  EXPECT_FALSE(bad_cleanup.ok);
+  EXPECT_FALSE(bad_cleanup.executed);
+  EXPECT_TRUE(cleanup_fake->calls.empty());
+
+  // A Vulkan capture under a GLES request is rejected and cleaned up.
+  auto wrong_fake = std::make_shared<FakeAdb>();
+  const CaptureBytes vulkan_bytes = build_valid_capture();
+  wrong_fake->pccap = vulkan_bytes.pccap;
+  wrong_fake->json_text = vulkan_bytes.json;
+  wrong_fake->settings = {
+      {"gpu_debug_layers_gles", "libGLESLayer_old.so"},
+      {"gpu_debug_layers", "VK_LAYER_perfcattle_untouched"},
+  };
+  wrong_fake->dynamic_props = {
+      {"debug.gles.layers", "libGLESLayer_old.so"},
+  };
+  options.api = kAndroidApiGles;
+  options.output_dir = (dir.path / "out-wrong").string();
+  result = make_controller(wrong_fake).Capture(options);
+  EXPECT_FALSE(result.ok);
+  EXPECT_NE(result.error.find("expected api 'gles'"), std::string::npos)
+      << result.error;
+  EXPECT_TRUE(result.cleanup.ok);
+  EXPECT_FALSE(fs::exists(dir.path / "out-wrong" / "capture.pccap"));
+  EXPECT_EQ(wrong_fake->settings.at("gpu_debug_layers_gles"),
+            "libGLESLayer_old.so");
+  EXPECT_EQ(wrong_fake->settings.at("gpu_debug_layers"),
+            "VK_LAYER_perfcattle_untouched");
+  EXPECT_EQ(wrong_fake->dynamic_props.at("debug.gles.layers"),
+            "libGLESLayer_old.so");
+}
+
+TEST(AndroidDeployer, GlesCleanupRestoresSnapshotAndClearsOnlyGlesKeys) {
+  auto fake = std::make_shared<FakeAdb>();
+  fake->settings = {
+      {"enable_gpu_debug_layers", "0"},
+      {"gpu_debug_app", "com.old.glesapp"},
+      {"gpu_debug_layer_app", "com.old.gleslayer"},
+      {"gpu_debug_layers_gles", "libGLESLayer_old.so"},
+      {"gpu_debug_layers", "VK_LAYER_perfcattle_untouched"},
+  };
+  fake->dynamic_props = {
+      {"debug.gles.layers", "libGLESLayer_old.so"},
+      {"debug.perfcattle.capture_dir", "/data/local/tmp/gles_old"},
+  };
+  AndroidDeviceSnapshot snapshot;
+  snapshot.captured = true;
+  snapshot.settings = fake->settings;
+  snapshot.settings.erase("gpu_debug_layers");
+  snapshot.properties = fake->dynamic_props;
+
+  fake->settings = {
+      {"enable_gpu_debug_layers", "1"},
+      {"gpu_debug_app", "com.perfcattle.gltest"},
+      {"gpu_debug_layer_app", "com.perfcattle.gleslayer"},
+      {"gpu_debug_layers_gles", "libGLESLayer_perfcattle_capture.so"},
+      {"gpu_debug_layers", "VK_LAYER_perfcattle_untouched"},
+  };
+  fake->dynamic_props = {
+      {"debug.gles.layers", "libGLESLayer_perfcattle_capture.so"},
+      {"debug.perfcattle.capture_dir",
+       "/data/user/0/com.perfcattle.gltest/files/perfcattle"},
+      {"debug.perfcattle.frames", "1"},
+  };
+
+  AndroidAdbController controller = make_controller(fake);
+  // api empty infers GLES from the snapshot.
+  const AndroidCleanupResult cleanup = controller.Cleanup(
+      "R5CX21L23NE", "com.perfcattle.gltest", &snapshot);
+  EXPECT_TRUE(cleanup.ok) << (cleanup.errors.empty() ? "" : cleanup.errors[0]);
+  EXPECT_EQ(fake->settings.at("gpu_debug_app"), "com.old.glesapp");
+  EXPECT_EQ(fake->settings.at("gpu_debug_layers_gles"),
+            "libGLESLayer_old.so");
+  EXPECT_EQ(fake->settings.at("gpu_debug_layers"),
+            "VK_LAYER_perfcattle_untouched");
+  EXPECT_EQ(fake->dynamic_props.at("debug.gles.layers"),
+            "libGLESLayer_old.so");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.frames"), "");
+  EXPECT_FALSE(has_command(fake->calls, "settings delete global gpu_debug_layers "));
+
+  // Explicit GLES cleanup without a snapshot is destructive for GLES keys
+  // only; the Vulkan key is untouched.
+  EXPECT_TRUE(controller.Cleanup("R5CX21L23NE", "com.perfcattle.gltest",
+                                 nullptr, "", "gles")
+                  .ok);
+  EXPECT_EQ(fake->settings.count("enable_gpu_debug_layers"), 0u);
+  EXPECT_EQ(fake->settings.count("gpu_debug_layers_gles"), 0u);
+  EXPECT_EQ(fake->settings.at("gpu_debug_layers"),
+            "VK_LAYER_perfcattle_untouched");
+  EXPECT_EQ(fake->dynamic_props.at("debug.gles.layers"), "");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.capture_dir"), "");
 }

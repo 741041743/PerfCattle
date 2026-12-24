@@ -10,13 +10,19 @@ namespace perfcattle {
 
 inline constexpr const char* kAndroidLayerName = "VK_LAYER_perfcattle_capture";
 inline constexpr const char* kAndroidLayerPackage = "com.perfcattle.gpulayer";
+inline constexpr const char* kAndroidGlesLayerName =
+    "libGLESLayer_perfcattle_capture.so";
+inline constexpr const char* kAndroidGlesLayerPackage =
+    "com.perfcattle.gleslayer";
 inline constexpr const char* kAndroidDefaultActivity =
     "android.app.NativeActivity";
 inline constexpr const char* kAndroidCaptureDirSuffix = "files/perfcattle";
+inline constexpr const char* kAndroidApiVulkan = "vulkan";
+inline constexpr const char* kAndroidApiGles = "gles";
 /* Maximum frames accepted by the layer/controllers (mirrors the layer clamp). */
 inline constexpr uint32_t kAndroidMaxFrames = 1000u;
 
-/* Android GPU debug settings applied while capturing. */
+/* Android GPU debug settings applied while capturing a Vulkan frame. */
 inline constexpr const char* kAndroidGpuDebugSettings[] = {
     "enable_gpu_debug_layers",
     "gpu_debug_app",
@@ -24,8 +30,25 @@ inline constexpr const char* kAndroidGpuDebugSettings[] = {
     "gpu_debug_layer_app",
 };
 
-/* PerfCattle layer control properties. */
+/* PerfCattle layer control properties (Vulkan). */
 inline constexpr const char* kAndroidCaptureProperties[] = {
+    "debug.perfcattle.capture_dir",
+    "debug.perfcattle.frames",
+};
+
+/* Android GPU debug settings applied while capturing a GLES frame. GLES
+ * captures deliberately do not touch the Vulkan gpu_debug_layers key so both
+ * backends stay independent. */
+inline constexpr const char* kAndroidGlesDebugSettings[] = {
+    "enable_gpu_debug_layers",
+    "gpu_debug_app",
+    "gpu_debug_layer_app",
+    "gpu_debug_layers_gles",
+};
+
+/* PerfCattle + Android GLES layer control properties. */
+inline constexpr const char* kAndroidGlesCaptureProperties[] = {
+    "debug.gles.layers",
     "debug.perfcattle.capture_dir",
     "debug.perfcattle.frames",
 };
@@ -41,6 +64,11 @@ struct AndroidDeviceSnapshot {
 
 bool AndroidSettingIsUnset(const std::string& value);
 bool AndroidPropertyIsUnset(const std::string& value);
+bool IsSupportedAndroidGpuApi(const std::string& api);
+const std::vector<std::string>& AndroidApiSettings(const std::string& api);
+const std::vector<std::string>& AndroidApiProperties(const std::string& api);
+std::string InferAndroidApiFromSnapshot(const AndroidDeviceSnapshot& snapshot,
+                                        const std::string& fallback = kAndroidApiVulkan);
 /* Returns `value` unchanged when it is a safe literal token, otherwise wraps
  * it in single quotes for /system/bin/sh. */
 std::string AndroidShellQuote(const std::string& value);
@@ -103,8 +131,9 @@ struct AndroidCapturePlanOptions {
   std::string layer_apk;
   std::string app_apk;
   std::string remote_dir; /* empty -> /data/user/0/<package>/files/perfcattle */
-  std::string layer_name = kAndroidLayerName;
-  std::string layer_package = kAndroidLayerPackage;
+  std::string api = kAndroidApiVulkan;
+  std::string layer_name;    /* empty -> API default */
+  std::string layer_package; /* empty -> API default */
   std::string activity = kAndroidDefaultActivity;
   uint32_t frames = 1;
 };
@@ -112,6 +141,7 @@ struct AndroidCapturePlanOptions {
 struct AndroidCapturePlan {
   std::string serial;
   std::string package;
+  std::string api;
   std::string remote_dir;
   std::vector<std::string> install_layer;
   std::vector<std::string> install_app;
@@ -138,7 +168,8 @@ AndroidCapturePlan BuildAndroidCapturePlan(
  * target is force-stopped. */
 std::vector<std::vector<std::string>> BuildAndroidRestoreCommands(
     const std::string& adb, const std::string& serial,
-    const std::string& package, const AndroidDeviceSnapshot& snapshot);
+    const std::string& package, const AndroidDeviceSnapshot& snapshot,
+    const std::string& api = kAndroidApiVulkan);
 
 }  // namespace perfcattle
 
