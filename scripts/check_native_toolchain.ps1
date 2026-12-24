@@ -76,7 +76,7 @@ function Find-OnPath {
     return $cmd.Source
 }
 
-function Invoke-ToolCapture {
+function Invoke-ToolProbe {
     param(
         [string]$Path,
         [string[]]$Arguments
@@ -84,11 +84,19 @@ function Invoke-ToolCapture {
     try {
         if ($null -eq $Arguments) { $Arguments = @() }
         $output = & $Path @Arguments 2>&1
+        $code = $LASTEXITCODE
+        if ($null -eq $code) { $code = -1 }
         $text = ($output | Out-String)
-        if ($null -eq $text) { return '' }
-        return $text
+        if ($null -eq $text) { $text = '' }
+        return [pscustomobject]@{
+            Text     = $text
+            ExitCode = [int]$code
+        }
     } catch {
-        return ''
+        return [pscustomobject]@{
+            Text     = ''
+            ExitCode = -1
+        }
     }
 }
 
@@ -140,8 +148,12 @@ function Resolve-ToolCandidate {
             [void]$tried.Add("$candidate (not found)")
             continue
         }
-        $output = Invoke-ToolCapture -Path $candidate -Arguments $Arguments
-        $version = Get-VersionString -Text $output -Pattern $VersionPattern
+        $probe = Invoke-ToolProbe -Path $candidate -Arguments $Arguments
+        if ($probe.ExitCode -ne 0) {
+            [void]$tried.Add("$candidate (exited $($probe.ExitCode))")
+            continue
+        }
+        $version = Get-VersionString -Text $probe.Text -Pattern $VersionPattern
         if ($null -eq $version) {
             [void]$tried.Add("$candidate (failed to run or no recognized version)")
             continue
@@ -174,11 +186,12 @@ function Resolve-CMake {
         }
     }
     $candidates = New-Object System.Collections.Generic.List[string]
-    # Known-good portable CMake first: D:\tools\pypi_tools\bin\cmake.exe is a
-    # broken pip console-script stub that fails without PYTHONPATH, so the real
-    # data\bin executable must not be shadowed by PATH ordering.
-    Add-Candidate -List $candidates -Path 'D:\tools\pypi_tools\cmake\data\bin\cmake.exe'
+    # PATH candidates first, then known-good portable CMake paths. Every
+    # candidate is executed and version-validated, so the broken pip
+    # console-script stub D:\tools\pypi_tools\bin\cmake.exe (which fails to
+    # run) is skipped even when its directory comes first on PATH.
     foreach ($p in @(Get-PathCandidates 'cmake.exe')) { Add-Candidate -List $candidates -Path $p }
+    Add-Candidate -List $candidates -Path 'D:\tools\pypi_tools\cmake\data\bin\cmake.exe'
     Add-Candidate -List $candidates -Path 'D:\tools\dist\cmake\bin\cmake.exe'
     return Resolve-ToolCandidate -Candidates $candidates.ToArray() `
         -Arguments @('--version') `
@@ -195,13 +208,55 @@ function Resolve-Ninja {
         }
     }
     $candidates = New-Object System.Collections.Generic.List[string]
-    Add-Candidate -List $candidates -Path 'D:\tools\pypi_tools\bin\ninja.exe'
+    # PATH candidates first, then known-good portable Ninja paths.
     foreach ($p in @(Get-PathCandidates 'ninja.exe')) { Add-Candidate -List $candidates -Path $p }
+    Add-Candidate -List $candidates -Path 'D:\tools\pypi_tools\bin\ninja.exe'
     Add-Candidate -List $candidates -Path 'D:\tools\dist\ninja\ninja.exe'
     return Resolve-ToolCandidate -Candidates $candidates.ToArray() `
         -Arguments @('--version') `
         -VersionPattern '(?m)^\s*(\d+\.\d+(?:\.\d+)?)' `
         -MinimumVersion '1.11'
+}
+
+function Add-DefaultPythonCandidates {
+    param([System.Collections.Generic.List[object]]$List)
+    $roots = New-Object System.Collections.Generic.List[string]
+
+    $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    if (-not [string]::IsNullOrEmpty($localAppData)) {
+        Add-Candidate -List $roots -Path (Join-Path $localAppData 'Programs\Python')
+    } elseif (-not [string]::IsNullOrEmpty($env:LOCALAPPDATA)) {
+        Add-Candidate -List $roots -Path (Join-Path $env:LOCALAPPDATA 'Programs\Python')
+    }
+
+    $programFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+    if (-not [string]::IsNullOrEmpty($programFiles)) {
+        Add-Candidate -List $roots -Path $programFiles
+    }
+    Add-Candidate -List $roots -Path (Get-ProgramFilesX86)
+
+    foreach ($root in $roots) {
+        if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
+        $dirs = New-Object System.Collections.Generic.List[object]
+        foreach ($d in @(Get-ChildItem -LiteralPath $root -Directory -Filter 'Python*' -ErrorAction SilentlyContinue)) {
+            $parsed = New-Object System.Version(0, 0)
+            $m = [regex]::Match($d.Name, '^Python(\d)\.?(\d+)')
+            if ($m.Success) {
+                $candidateVersion = $m.Groups[1].Value + '.' + $m.Groups[2].Value
+                [void][version]::TryParse($candidateVersion, [ref]$parsed)
+            }
+            [void]$dirs.Add([pscustomobject]@{
+                FullName = $d.FullName
+                Version  = $parsed
+            })
+        }
+        foreach ($d in @($dirs | Sort-Object Version -Descending)) {
+            $exe = Join-Path $d.FullName 'python.exe'
+            if (Test-Path -LiteralPath $exe -PathType Leaf) {
+                [void]$List.Add([pscustomobject]@{ Path = $exe; Arguments = @('--version') })
+            }
+        }
+    }
 }
 
 function Find-Python {
@@ -222,6 +277,8 @@ function Find-Python {
     foreach ($p in @(Get-PathCandidates 'py.exe')) {
         [void]$candidates.Add([pscustomobject]@{ Path = $p; Arguments = @('-3', '--version') })
     }
+    # Default install locations when Python is not on PATH / py.exe is absent.
+    Add-DefaultPythonCandidates -List $candidates
 
     $tried = New-Object System.Collections.Generic.List[string]
     foreach ($candidate in $candidates) {
@@ -229,8 +286,12 @@ function Find-Python {
             [void]$tried.Add("$($candidate.Path) (not found)")
             continue
         }
-        $output = Invoke-ToolCapture -Path $candidate.Path -Arguments $candidate.Arguments
-        $version = Get-VersionString -Text $output -Pattern 'Python\s+(\d+\.\d+(?:\.\d+)?)'
+        $probe = Invoke-ToolProbe -Path $candidate.Path -Arguments $candidate.Arguments
+        if ($probe.ExitCode -ne 0) {
+            [void]$tried.Add("$($candidate.Path) (exited $($probe.ExitCode))")
+            continue
+        }
+        $version = Get-VersionString -Text $probe.Text -Pattern 'Python\s+(\d+\.\d+(?:\.\d+)?)'
         if ($null -eq $version) {
             [void]$tried.Add("$($candidate.Path) (failed to run or no Python version)")
             continue
@@ -314,8 +375,10 @@ function Find-Msvc {
     }
 
     $version = $null
-    $clOutput = Invoke-ToolCapture -Path $clPath -Arguments @()
-    $version = Get-VersionString -Text $clOutput -Pattern 'Version\s+(\d+\.\d+(?:\.\d+)?)'
+    # cl.exe without input files exits non-zero while printing its banner, so
+    # the exit code is intentionally not required here.
+    $clProbe = Invoke-ToolProbe -Path $clPath -Arguments @()
+    $version = Get-VersionString -Text $clProbe.Text -Pattern 'Version\s+(\d+\.\d+(?:\.\d+)?)'
     if ($null -eq $version) {
         try {
             $info = (Get-Item -LiteralPath $clPath).VersionInfo
@@ -344,11 +407,12 @@ function Find-ClangOrGcc {
     Add-Candidate -List $clangCandidates -Path (Join-Path (Get-ProgramFilesX86) 'LLVM\bin\clang++.exe')
     foreach ($clang in $clangCandidates) {
         if (-not (Test-Path -LiteralPath $clang -PathType Leaf)) { continue }
-        $out = Invoke-ToolCapture -Path $clang -Arguments @('--version')
-        if ([string]::IsNullOrWhiteSpace($out)) { continue }
-        $ver = Get-VersionString -Text $out -Pattern 'clang version\s+(\d+\.\d+(?:\.\d+)?)'
-        if ($null -eq $ver) { $ver = Get-VersionString -Text $out -Pattern '(\d+\.\d+(?:\.\d+)?)' }
-        if ($null -eq $ver) { $ver = 'unknown' }
+        $probe = Invoke-ToolProbe -Path $clang -Arguments @('--version')
+        if ($probe.ExitCode -ne 0) { continue }
+        # Require a parsed clang banner version; anything else is skipped in
+        # favour of the next candidate (same semantics as Find-Zig).
+        $ver = Get-VersionString -Text $probe.Text -Pattern '(?i)clang version\s+(\d+\.\d+(?:\.\d+)?)'
+        if ($null -eq $ver) { continue }
         return [pscustomobject]@{ Kind = 'clang++'; Label = "clang++ $ver"; Version = $ver; Path = $clang }
     }
 
@@ -356,10 +420,11 @@ function Find-ClangOrGcc {
     foreach ($p in @(Get-PathCandidates 'g++.exe')) { Add-Candidate -List $gppCandidates -Path $p }
     foreach ($gpp in $gppCandidates) {
         if (-not (Test-Path -LiteralPath $gpp -PathType Leaf)) { continue }
-        $out = Invoke-ToolCapture -Path $gpp -Arguments @('--version')
-        if ([string]::IsNullOrWhiteSpace($out)) { continue }
-        $ver = Get-VersionString -Text $out -Pattern '(\d+\.\d+(?:\.\d+)?)'
-        if ($null -eq $ver) { $ver = 'unknown' }
+        $probe = Invoke-ToolProbe -Path $gpp -Arguments @('--version')
+        if ($probe.ExitCode -ne 0) { continue }
+        # Require a GCC banner line that names g++ and carries a version.
+        $ver = Get-VersionString -Text $probe.Text -Pattern '(?im)^[^\r\n]*g\+\+(?:\.exe)?[^\r\n]*?(\d+\.\d+(?:\.\d+)?)'
+        if ($null -eq $ver) { continue }
         return [pscustomobject]@{ Kind = 'g++'; Label = "g++ $ver"; Version = $ver; Path = $gpp }
     }
 
@@ -373,8 +438,9 @@ function Find-Zig {
     Add-Candidate -List $candidates -Path 'D:\tools\pypi_tools\ziglang\zig.exe'
     foreach ($candidate in $candidates) {
         if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
-        $out = Invoke-ToolCapture -Path $candidate -Arguments @('version')
-        $ver = Get-VersionString -Text $out -Pattern '(?m)^\s*(\d+\.\d+(?:\.\d+)?)'
+        $probe = Invoke-ToolProbe -Path $candidate -Arguments @('version')
+        if ($probe.ExitCode -ne 0) { continue }
+        $ver = Get-VersionString -Text $probe.Text -Pattern '(?m)^\s*(\d+\.\d+(?:\.\d+)?)'
         if ($null -eq $ver) { continue }
         return [pscustomobject]@{ Kind = 'zig'; Label = "zig c++ $ver"; Version = $ver; Path = $candidate }
     }

@@ -34,8 +34,11 @@ Notes:
   `ninja==1.13.2`, `ziglang==0.17.1`). It is not a required pip step and is not
   needed on this machine because the tools are already on `D:`.
 - Every CMake/Ninja/Python/compiler candidate is executed and version-checked
-  before it is accepted; a candidate that fails to run or is too old is skipped
-  and the next candidate is tried.
+  before it is accepted; a candidate that exits non-zero, fails to run, has no
+  recognized version banner, or is too old is skipped and the next candidate is
+  tried. PATH candidates are tried first, then the known portable
+  `D:\tools\pypi_tools` paths, so a broken earlier PATH entry (like the pip
+  cmake stub) cannot shadow a working tool.
 
 ## Check the toolchain
 
@@ -57,14 +60,21 @@ Toolchain: PASS
 The script exits non-zero and prints `MISSING: ...` lines plus
 `Toolchain: FAIL` when CMake (< 3.25), Ninja (< 1.11), the Windows SDK D3D11
 headers/libs (`d3d11.h`, `d3d11.lib`), or Python (< 3.10, located via
-`python`/`python3`/`py -3`) is missing. If MSVC is used, `link.exe` must be
+`python`/`python3`/`py -3` on PATH or default install locations such as
+`%LocalAppData%\Programs\Python\Python*` and `C:\Program Files\Python*`) is
+missing. If MSVC is used, `link.exe` must be
 present; with zig/clang++/g++ it is not required, but the Windows SDK
 headers/libs still are. Candidate resolution only reports `MISSING:` after all
 candidates have been tried and rejected (including the status of each tried
 location in the diagnostic).
+clang++/g++ candidates are only accepted when `--version` exits 0 and prints a
+recognized `clang version ...` / `g++ ... <version>` banner; otherwise the
+search continues (same semantics as zig).
 
-Automated positive/negative smoke test (normal PASS, broken candidates earlier
-on PATH still PASS, and forced-missing exits non-zero with `MISSING:` lines):
+Automated positive/negative smoke test (normal PASS with `Python:` line,
+broken cmake/ninja candidates earlier on PATH still PASS with the real tool
+versions, forced-missing exits non-zero with `MISSING:` lines, and
+`zig-cxx.cmd` falls through a `PC_ZIG` directory without `zig.exe`):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/test_check_native_toolchain.ps1
