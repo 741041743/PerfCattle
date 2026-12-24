@@ -1,12 +1,18 @@
 #include "perfcattle_gpu.h"
 
 #include "result.h"
+#include "target_process.h"
 
 #include <filesystem>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <unordered_map>
+#include <vector>
+
+#include <nlohmann/json.hpp>
 
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
@@ -26,10 +32,18 @@ int invalid_argument(const char* message) {
   return PC_ERR_INVALID_ARGUMENT;
 }
 
+int invalid_argument(const std::string& message) {
+  perfcattle::set_last_error(message);
+  return PC_ERR_INVALID_ARGUMENT;
+}
+
 int unknown_session(uint32_t session_id) {
   perfcattle::set_last_error("unknown capture session: " + std::to_string(session_id));
   return PC_ERR_NOT_FOUND;
 }
+
+std::mutex g_sessions_mutex;
+std::unordered_map<uint32_t, perfcattle::TargetSession> g_sessions;
 
 #ifdef _WIN32
 std::string format_hresult(HRESULT hr) {
@@ -38,7 +52,70 @@ std::string format_hresult(HRESULT hr) {
       << static_cast<uint32_t>(hr);
   return out.str();
 }
+
+bool utf8_to_wide(const char* value, std::wstring& out) {
+  if (value == nullptr) {
+    out.clear();
+    return true;
+  }
+  const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value, -1,
+                                         nullptr, 0);
+  if (length <= 0) {
+    return false;
+  }
+  std::vector<wchar_t> buffer(static_cast<size_t>(length));
+  const int written = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value, -1,
+                                         buffer.data(), length);
+  if (written <= 0) {
+    return false;
+  }
+  out.assign(buffer.data());
+  return true;
+}
 #endif
+
+bool parse_start_options(const char* options_json,
+                         perfcattle::TargetLaunchOptions& out,
+                         std::string& error) {
+  out = perfcattle::TargetLaunchOptions{};
+  if (options_json == nullptr || options_json[0] == '\0') {
+    return true;
+  }
+  try {
+    const nlohmann::json parsed = nlohmann::json::parse(options_json);
+    if (!parsed.is_object()) {
+      error = "invalid options_json: expected a JSON object";
+      return false;
+    }
+    if (parsed.contains("handshake_timeout_ms")) {
+      const nlohmann::json& value = parsed.at("handshake_timeout_ms");
+      if (!value.is_number_integer()) {
+        error = "invalid options_json: handshake_timeout_ms must be an integer";
+        return false;
+      }
+      if (value.is_number_unsigned()) {
+        const uint64_t raw = value.get<uint64_t>();
+        if (raw > 0xFFFFFFFFull) {
+          error = "invalid options_json: handshake_timeout_ms is out of range";
+          return false;
+        }
+        out.handshake_timeout_ms = static_cast<uint32_t>(raw);
+      } else {
+        const int64_t raw = value.get<int64_t>();
+        if (raw < 0 || raw > 0xFFFFFFFFll) {
+          error = "invalid options_json: handshake_timeout_ms must be in range "
+                  "0..4294967295";
+          return false;
+        }
+        out.handshake_timeout_ms = static_cast<uint32_t>(raw);
+      }
+    }
+    return true;
+  } catch (const std::exception& exception) {
+    error = std::string("invalid options_json: ") + exception.what();
+    return false;
+  }
+}
 
 }  // namespace
 
@@ -94,9 +171,6 @@ PC_EXPORT int pc_gpu_probe_d3d11(void) {
 PC_EXPORT int pc_gpu_start_capture(const char* target_exe, const char* target_args,
                                    const char* output_path, const char* options_json,
                                    uint32_t* session_id) {
-  (void)target_args;
-  (void)options_json;
-
   if (is_null_or_empty(target_exe)) {
     return invalid_argument("target_exe must not be null or empty");
   }
@@ -106,20 +180,75 @@ PC_EXPORT int pc_gpu_start_capture(const char* target_exe, const char* target_ar
   if (session_id == nullptr) {
     return invalid_argument("session_id must not be null");
   }
+  *session_id = 0;
 
-  perfcattle::set_last_error("capture start is not implemented in this build");
-  return PC_ERR_NOT_IMPLEMENTED;
+  perfcattle::TargetLaunchOptions options;
+  std::string options_error;
+  if (!parse_start_options(options_json, options, options_error)) {
+    return invalid_argument(options_error);
+  }
+
+#ifdef _WIN32
+  std::wstring exe_wide;
+  std::wstring args_wide;
+  std::wstring output_wide;
+  if (!utf8_to_wide(target_exe, exe_wide)) {
+    return invalid_argument("target_exe is not valid UTF-8");
+  }
+  if (!utf8_to_wide(target_args, args_wide)) {
+    return invalid_argument("target_args is not valid UTF-8");
+  }
+  if (!utf8_to_wide(output_path, output_wide)) {
+    return invalid_argument("output_path is not valid UTF-8");
+  }
+
+  perfcattle::TargetSession session;
+  const int result = perfcattle::launch_d3d11_target(
+      exe_wide, args_wide, std::filesystem::path(output_wide), &session, options);
+  if (result != PC_OK) {
+    return result;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(g_sessions_mutex);
+    const uint32_t id = session.id;
+    g_sessions[id] = session;
+    *session_id = id;
+  }
+  return PC_OK;
+#else
+  (void)target_args;
+  (void)options_json;
+  perfcattle::set_last_error("capture start is only supported on Windows");
+  return PC_ERR_UNAVAILABLE;
+#endif
 }
 
 PC_EXPORT int pc_gpu_trigger_capture(uint32_t session_id, uint32_t frame_count) {
   if (frame_count == 0u) {
     return invalid_argument("frame_count must be greater than zero");
   }
-  return unknown_session(session_id);
+
+  std::lock_guard<std::mutex> lock(g_sessions_mutex);
+  const auto it = g_sessions.find(session_id);
+  if (it == g_sessions.end()) {
+    return unknown_session(session_id);
+  }
+  return perfcattle::trigger_target(it->second, frame_count);
 }
 
 PC_EXPORT int pc_gpu_stop_capture(uint32_t session_id) {
-  return unknown_session(session_id);
+  perfcattle::TargetSession session;
+  {
+    std::lock_guard<std::mutex> lock(g_sessions_mutex);
+    const auto it = g_sessions.find(session_id);
+    if (it == g_sessions.end()) {
+      return unknown_session(session_id);
+    }
+    session = it->second;
+    g_sessions.erase(it);
+  }
+  return perfcattle::stop_target(session);
 }
 
 PC_EXPORT int pc_gpu_replay_to_json(const char* capture_path, const char* json_path,
@@ -162,6 +291,14 @@ PC_EXPORT int pc_gpu_replay_to_json(const char* capture_path, const char* json_p
 }
 
 PC_EXPORT int pc_gpu_shutdown(void) {
+  std::unordered_map<uint32_t, perfcattle::TargetSession> sessions;
+  {
+    std::lock_guard<std::mutex> lock(g_sessions_mutex);
+    sessions.swap(g_sessions);
+  }
+  for (auto& entry : sessions) {
+    perfcattle::stop_target(entry.second);
+  }
   perfcattle::clear_last_error();
   return PC_OK;
 }

@@ -78,21 +78,45 @@ TEST(StartCapture, RejectsInvalidArguments) {
   non_empty_error();
 }
 
-TEST(StartCapture, ValidArgumentsReturnNotImplementedWithoutTouchingFiles) {
+TEST(StartCapture, ValidArgumentsReportMissingTargetWithoutTouchingFiles) {
   const auto output = temp_path("perfcattle_task2_not_created.pcgpu");
+  const auto missing = temp_path("perfcattle_task2_missing_target.exe");
   std::error_code ec;
   std::filesystem::remove(output, ec);
+  std::filesystem::remove(missing, ec);
 
-  uint32_t session_id = 0;
+  uint32_t session_id = 777;
   const std::string output_str = output.string();
-  EXPECT_EQ(pc_gpu_start_capture("target.exe", "--flag", output_str.c_str(), "{}",
+  const std::string missing_str = missing.string();
+  EXPECT_EQ(pc_gpu_start_capture(missing_str.c_str(), "--flag", output_str.c_str(), "{}",
                                  &session_id),
-            PC_ERR_NOT_IMPLEMENTED);
-  const char* error = non_empty_error();
-  EXPECT_NE(std::string(error).find("not implemented"), std::string::npos);
+            PC_ERR_NOT_FOUND);
+  non_empty_error();
+  EXPECT_EQ(session_id, 0u);
   EXPECT_FALSE(std::filesystem::exists(output));
 
   std::filesystem::remove(output, ec);
+}
+
+TEST(StartCapture, RejectsInvalidOptionsJsonBeforeLaunching) {
+  const std::string missing = (temp_path("perfcattle_task2_invalid_options_target.exe")).string();
+  const char* invalid_options[] = {
+      "{bad",
+      "[]",
+      "{\"handshake_timeout_ms\": \"slow\"}",
+      "{\"handshake_timeout_ms\": -1}",
+      "{\"handshake_timeout_ms\": 2.5}",
+  };
+  for (const char* options : invalid_options) {
+    uint32_t session_id = 777;
+    EXPECT_EQ(pc_gpu_start_capture(missing.c_str(), nullptr, "out.pcgpu", options,
+                                   &session_id),
+              PC_ERR_INVALID_ARGUMENT)
+        << options;
+    const char* error = non_empty_error();
+    EXPECT_NE(std::string(error).find("options"), std::string::npos) << error;
+    EXPECT_EQ(session_id, 0u) << options;
+  }
 }
 
 TEST(TriggerCapture, RejectsZeroFrameCount) {

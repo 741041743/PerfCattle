@@ -55,6 +55,18 @@ target_include_directories(perfcattle_gpu_capture PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/third_party
 )
 
+add_library(perfcattle_gpu_control STATIC
+  control/pipe_protocol.cpp
+  control/target_process.cpp
+)
+target_include_directories(perfcattle_gpu_control PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/control
+  ${CMAKE_CURRENT_SOURCE_DIR}/common
+)
+target_link_libraries(perfcattle_gpu_control PUBLIC
+  perfcattle_gpu_common
+)
+
 add_library(perfcattle_gpu SHARED
   common/gpu_abi.cpp
 )
@@ -68,10 +80,12 @@ target_include_directories(perfcattle_gpu PUBLIC
 )
 target_include_directories(perfcattle_gpu PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/common
+  ${CMAKE_CURRENT_SOURCE_DIR}/control
 )
 target_link_libraries(perfcattle_gpu PRIVATE
   perfcattle_gpu_common
   perfcattle_gpu_capture
+  perfcattle_gpu_control
   ${D3D11_LIB}
   ${DXGI_LIB}
 )
@@ -80,6 +94,14 @@ add_executable(gpu_capture
   cli/gpu_capture_main.cpp
 )
 target_link_libraries(gpu_capture PRIVATE perfcattle_gpu)
+
+# Test helper used by controller tests; not registered as a CTest test itself.
+add_executable(pipe_client_helper
+  tests/pipe_client_helper.cpp
+)
+target_link_libraries(pipe_client_helper PRIVATE
+  perfcattle_gpu_control
+)
 
 # gpu_replay currently only prints the compile-time schema version and does not
 # call into the engine, so it does not link perfcattle_gpu (or load its DLL).
@@ -118,6 +140,26 @@ if(BUILD_TESTING)
     GTest::gtest_main
   )
   add_test(NAME test_capture_schema COMMAND test_capture_schema)
+
+  add_executable(test_pipe_protocol
+    tests/test_pipe_protocol.cpp
+  )
+  target_link_libraries(test_pipe_protocol PRIVATE
+    perfcattle_gpu_control
+    GTest::gtest_main
+  )
+  add_test(NAME test_pipe_protocol COMMAND test_pipe_protocol)
+
+  add_executable(test_target_process
+    tests/test_target_process.cpp
+  )
+  target_link_libraries(test_target_process PRIVATE
+    perfcattle_gpu_control
+    perfcattle_gpu
+    GTest::gtest_main
+  )
+  add_dependencies(test_target_process pipe_client_helper)
+  add_test(NAME test_target_process COMMAND test_target_process)
 
   function(pc_add_cli_contract_test name cli mode)
     add_test(
