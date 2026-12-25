@@ -192,7 +192,12 @@ def _assert_device_clean(adb: str, serial: str) -> None:
         assert value == "", f"{prop} still set to {value!r}"
 
 
-def test_android_gles_capture_end_to_end(tmp_path):
+@pytest.mark.parametrize(
+    ("swap_mode", "expected_swap"),
+    [("core", "core"), ("khr", "khr")],
+    ids=["core-swap", "khr-swap"],
+)
+def test_android_gles_capture_end_to_end(tmp_path, swap_mode, expected_swap):
     if shutil.which("adb") is None:
         pytest.skip("adb is not available on PATH")
     apk_dir = _apk_dir()
@@ -214,6 +219,11 @@ def test_android_gles_capture_end_to_end(tmp_path):
     assert probe["abi"] == "arm64-v8a"
 
     adb = controller.adb
+    # App-only test property selecting the swap path. It is not part of the
+    # controller snapshot/restore protocol, so snapshot and restore it here.
+    test_swap_prop = "debug.perfcattle.test_swap"
+    prior_test_swap = _raw_adb(adb, selected, "shell", f"getprop {test_swap_prop}")
+
     # Seed pre-existing GLES debug layer state to prove cleanup restores it
     # exactly. The Vulkan gpu_debug_layers key must stay untouched by a GLES
     # capture; record its prior value (normally unset) and verify it unchanged.
@@ -235,8 +245,11 @@ def test_android_gles_capture_end_to_end(tmp_path):
         _raw_adb(adb, selected, "shell", f"settings put global {key} {value}")
     for prop, value in sentinel_props.items():
         _raw_adb(adb, selected, "shell", f"setprop {prop} {value}")
+    _raw_adb(adb, selected, "shell", f"setprop {test_swap_prop} {swap_mode}")
 
     output_dir = tmp_path / "capture"
+    khr_supported = True
+    skip_reason = ""
     try:
         result = controller.capture(
             selected,
@@ -280,49 +293,91 @@ def test_android_gles_capture_end_to_end(tmp_path):
 
         document = load_capture_json(output_dir)
         assert validate_capture(document) == []
-        assert document["api"] == "gles"
-        assert document["complete"] is True
-        summary = summarize_capture(document)
-        assert summary["api"] == "gles"
-        assert summary["complete"] is True
-        assert summary["frame_duration_ns"] is not None
-        assert summary["frame_duration_ns"] > 0
-        assert summary["event_counts"].get("clear", 0) >= 1
-        assert summary["event_counts"].get("draw", 0) >= 1
-        assert summary["event_counts"].get("present", 0) >= 1
-        for kind in (
-            "egl_display",
-            "egl_surface",
-            "egl_context",
-            "buffer",
-            "program",
-            "framebuffer",
-        ):
-            assert summary["resource_counts"].get(kind, 0) >= 1, summary["resource_counts"]
-        assert document["adapter"]["description"]
-        assert document["adapter"]["vendor_id"] == 0
-        assert document["adapter"]["device_id"] == 0
-        assert document["frame"]["end_ns"] > document["frame"]["begin_ns"]
+        presents = [event for event in document["events"] if event.get("kind") == "present"]
+        assert presents, "GLES capture has no present event"
+        present_details = presents[0].get("details", {})
+        swap_kind = present_details.get("swap")
+        logcat = _raw_adb(
+            adb, selected, "logcat", "-d", "-s", "PerfCattleGlesTest:I"
+        )
+        swap_lines = [line for line in logcat.splitlines() if "swap path:" in line]
 
-        # gpu_replay export accepts GLES captures with an explicit GLES warning.
-        if GPU_REPLAY.is_file():
-            replay_json = tmp_path / "replay.json"
-            replay = subprocess.run(
-                [str(GPU_REPLAY), "--input", str(output_dir), "--json", str(replay_json)],
-                capture_output=True,
-                timeout=30,
+        if expected_swap == "khr" and swap_kind != "khr":
+            fallback = (
+                "EGL_KHR_swap_buffers_with_damage not advertised" in logcat
+                or "eglSwapBuffersWithDamageKHR unavailable" in logcat
             )
-            assert replay.returncode == 0, replay.stderr.decode("utf-8", errors="replace")
-            exported = json.loads(replay_json.read_text(encoding="utf-8"))
-            assert exported["api"] == "gles"
-            assert exported["replay"]["summary"]["api"] == "gles"
-            assert exported["replay"]["summary"]["event_count"] == summary["event_count"]
-            assert any(
-                "GLES GPU command replay" in warning
-                for warning in exported["replay"]["warnings"]
-            )
+            if fallback:
+                khr_supported = False
+                skip_reason = (
+                    "device GLES driver does not expose "
+                    "EGL_KHR_swap_buffers_with_damage "
+                    f"(swap log: {swap_lines[-1] if swap_lines else 'none'})"
+                )
+            else:
+                assert swap_kind == "khr", (
+                    f"expected KHR swap present, got {presents[0]!r}; "
+                    f"swap log: {swap_lines[-1] if swap_lines else 'none'}"
+                )
+
+        if khr_supported:
+            assert present_details.get("swap") == expected_swap, present_details
+            assert swap_lines, "test app did not log its selected swap path"
+            assert f"swap path: {expected_swap}" in swap_lines[-1].lower(), swap_lines[-1]
+            if expected_swap == "khr":
+                assert presents[0]["name"] == "eglSwapBuffersWithDamageKHR"
+                assert present_details.get("damage_rect_count", 0) >= 1
+            else:
+                assert presents[0]["name"] == "eglSwapBuffers"
+
+            assert document["api"] == "gles"
+            assert document["complete"] is True
+            summary = summarize_capture(document)
+            assert summary["api"] == "gles"
+            assert summary["complete"] is True
+            assert summary["frame_duration_ns"] is not None
+            assert summary["frame_duration_ns"] > 0
+            assert summary["event_counts"].get("clear", 0) >= 1
+            assert summary["event_counts"].get("draw", 0) >= 1
+            assert summary["event_counts"].get("present", 0) >= 1
+            for kind in (
+                "egl_display",
+                "egl_surface",
+                "egl_context",
+                "buffer",
+                "program",
+                "framebuffer",
+            ):
+                assert summary["resource_counts"].get(kind, 0) >= 1, summary["resource_counts"]
+            assert document["adapter"]["description"]
+            assert document["adapter"]["vendor_id"] == 0
+            assert document["adapter"]["device_id"] == 0
+            assert document["frame"]["end_ns"] > document["frame"]["begin_ns"]
+
+            # gpu_replay export accepts GLES captures with an explicit GLES warning.
+            if GPU_REPLAY.is_file():
+                replay_json = tmp_path / "replay.json"
+                replay = subprocess.run(
+                    [str(GPU_REPLAY), "--input", str(output_dir), "--json", str(replay_json)],
+                    capture_output=True,
+                    timeout=30,
+                )
+                assert replay.returncode == 0, replay.stderr.decode("utf-8", errors="replace")
+                exported = json.loads(replay_json.read_text(encoding="utf-8"))
+                assert exported["api"] == "gles"
+                assert exported["replay"]["summary"]["api"] == "gles"
+                assert exported["replay"]["summary"]["event_count"] == summary["event_count"]
+                assert any(
+                    "GLES GPU command replay" in warning
+                    for warning in exported["replay"]["warnings"]
+                )
     finally:
-        # Remove the test sentinels so the device is left clean.
+        # Restore the app-only swap property and remove the test sentinels so
+        # the device is left clean.
+        if prior_test_swap:
+            _raw_adb(adb, selected, "shell", f"setprop {test_swap_prop} {prior_test_swap}")
+        else:
+            _raw_adb(adb, selected, "shell", f"setprop {test_swap_prop} ''")
         for key in sentinel_settings:
             _raw_adb(adb, selected, "shell", f"settings delete global {key}")
         for prop in sentinel_props:
@@ -331,3 +386,8 @@ def test_android_gles_capture_end_to_end(tmp_path):
     _assert_device_clean(adb, selected)
     pid = _raw_adb(adb, selected, "shell", "pidof com.perfcattle.gltest")
     assert pid == "", f"GLES test app still running (pid {pid})"
+    assert (
+        _raw_adb(adb, selected, "shell", f"getprop {test_swap_prop}") == prior_test_swap
+    )
+    if not khr_supported:
+        pytest.skip(skip_reason)

@@ -179,12 +179,15 @@ uint64_t handle_key(Handle handle) {
 
 /* First pointer-sized word of a dispatchable handle (loader dispatch table
  * pointer). Standard Vulkan layer mechanism for finding per-device state from
- * handle types such as VkCommandBuffer and VkQueue. */
+ * handle types such as VkCommandBuffer and VkQueue. The first word is a
+ * pointer, so read it as uintptr_t (4 bytes on armeabi-v7a, 8 on arm64/x64)
+ * instead of over-reading a 64-bit value past the table's first slot. */
 uint64_t dispatch_key(const void* dispatchable) {
   if (dispatchable == nullptr) {
     return 0u;
   }
-  return *reinterpret_cast<const uint64_t*>(dispatchable);
+  return static_cast<uint64_t>(
+      *reinterpret_cast<const uintptr_t*>(dispatchable));
 }
 
 std::string read_android_property(const char* name) {
@@ -524,11 +527,11 @@ VKAPI_ATTR VkResult VKAPI_CALL LayerEnumerateInstanceExtensionProperties(
     VkExtensionProperties* pProperties);
 
 PFN_vkVoidFunction lookup_layer_device_entry(const char* pName);
-PFN_vkVoidFunction VKAPI_CALL LayerGetInstanceProcAddr(VkInstance instance,
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL LayerGetInstanceProcAddr(VkInstance instance,
                                                       const char* pName);
-PFN_vkVoidFunction VKAPI_CALL LayerGetDeviceProcAddr(VkDevice device,
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL LayerGetDeviceProcAddr(VkDevice device,
                                                     const char* pName);
-PFN_vkVoidFunction VKAPI_CALL LayerGetPhysicalDeviceProcAddr(
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL LayerGetPhysicalDeviceProcAddr(
     VkPhysicalDevice physicalDevice, const char* pName);
 
 /* --------------------------------------------------------- instance */
@@ -1266,7 +1269,7 @@ VKAPI_ATTR VkResult VKAPI_CALL LayerEnumerateInstanceExtensionProperties(
   return VK_SUCCESS;
 }
 
-PFN_vkVoidFunction VKAPI_CALL LayerGetPhysicalDeviceProcAddr(
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL LayerGetPhysicalDeviceProcAddr(
     VkPhysicalDevice physicalDevice, const char* pName) {
   PFN_GetPhysicalDeviceProcAddr gpdpa = nullptr;
   VkInstance instance = VK_NULL_HANDLE;
@@ -1290,7 +1293,7 @@ PFN_vkVoidFunction VKAPI_CALL LayerGetPhysicalDeviceProcAddr(
   return nullptr;
 }
 
-PFN_vkVoidFunction VKAPI_CALL LayerGetInstanceProcAddr(VkInstance instance,
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL LayerGetInstanceProcAddr(VkInstance instance,
                                                       const char* pName) {
   if (pName == nullptr) {
     return nullptr;
@@ -1394,7 +1397,7 @@ PFN_vkVoidFunction lookup_layer_device_entry(const char* pName) {
   return nullptr;
 }
 
-PFN_vkVoidFunction VKAPI_CALL LayerGetDeviceProcAddr(VkDevice device,
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL LayerGetDeviceProcAddr(VkDevice device,
                                                     const char* pName) {
   if (pName == nullptr) {
     return nullptr;
@@ -1437,12 +1440,14 @@ using PerfCattleNegotiateLayerInterface =
 
 extern "C" {
 
-PC_VK_LAYER_EXPORT VkResult VKAPI_CALL vkEnumerateInstanceLayerProperties(
+PC_VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
+vkEnumerateInstanceLayerProperties(
     uint32_t* pPropertyCount, VkLayerProperties* pProperties) {
   return LayerEnumerateInstanceLayerProperties(pPropertyCount, pProperties);
 }
 
-PC_VK_LAYER_EXPORT VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(
+PC_VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
+vkEnumerateInstanceExtensionProperties(
     const char* pLayerName, uint32_t* pPropertyCount,
     VkExtensionProperties* pProperties) {
   return LayerEnumerateInstanceExtensionProperties(pLayerName, pPropertyCount,
@@ -1452,16 +1457,19 @@ PC_VK_LAYER_EXPORT VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(
 /* Legacy device-layer enumeration is still called by Android's layer
  * discovery (AddLayerLibrary) for each library it loads; without this export
  * the loader dereferences a null function pointer. */
-PC_VK_LAYER_EXPORT VkResult VKAPI_CALL vkEnumerateDeviceLayerProperties(
-    VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount,
-    VkLayerProperties* pProperties) {
+PC_VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
+vkEnumerateDeviceLayerProperties(VkPhysicalDevice physicalDevice,
+                                 uint32_t* pPropertyCount,
+                                 VkLayerProperties* pProperties) {
   (void)physicalDevice;
   return LayerEnumerateInstanceLayerProperties(pPropertyCount, pProperties);
 }
 
-PC_VK_LAYER_EXPORT VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(
-    VkPhysicalDevice physicalDevice, const char* pLayerName,
-    uint32_t* pPropertyCount, VkExtensionProperties* pProperties) {
+PC_VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
+vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
+                                     const char* pLayerName,
+                                     uint32_t* pPropertyCount,
+                                     VkExtensionProperties* pProperties) {
   (void)physicalDevice;
   (void)pProperties;
   if (pLayerName != nullptr && std::strcmp(pLayerName, kLayerName) != 0) {
@@ -1474,17 +1482,17 @@ PC_VK_LAYER_EXPORT VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(
   return VK_SUCCESS;
 }
 
-PC_VK_LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(
+PC_VK_LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(
     VkInstance instance, const char* pName) {
   return LayerGetInstanceProcAddr(instance, pName);
 }
 
-PC_VK_LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(
+PC_VK_LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(
     VkDevice device, const char* pName) {
   return LayerGetDeviceProcAddr(device, pName);
 }
 
-PC_VK_LAYER_EXPORT VkResult VKAPI_CALL
+PC_VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
 vkNegotiateLoaderLayerInterfaceVersion(
     PerfCattleNegotiateLayerInterface* pVersionStruct) {
   const int32_t result = perfcattle::vk_negotiate::Negotiate(

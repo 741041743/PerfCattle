@@ -317,6 +317,7 @@ TEST(GlesLayer, FailedEglSwapBuffersDoesNotRecordPresent) {
   EXPECT_EQ(count_events(document, "present"), 1);
   ASSERT_EQ(document.events.size(), 2u);
   EXPECT_EQ(document.events[1].name, "eglSwapBuffers");
+  EXPECT_EQ(document.events[1].details.at("swap").get<std::string>(), "core");
 }
 
 TEST(GlesLayer, FailedEglSwapBuffersWithDamageKHRDoesNotRecordPresent) {
@@ -345,6 +346,7 @@ TEST(GlesLayer, FailedEglSwapBuffersWithDamageKHRDoesNotRecordPresent) {
   EXPECT_EQ(document.events[1].name, "eglSwapBuffersWithDamageKHR");
   EXPECT_EQ(document.events[1].details.at("damage_rect_count").get<uint32_t>(),
             1u);
+  EXPECT_EQ(document.events[1].details.at("swap").get<std::string>(), "khr");
 }
 
 TEST(GlesLayer, NoContextMakeCurrentSkipsAdapterQueryAndRetries) {

@@ -171,10 +171,11 @@ Notes:
 
 ## Android capture backends (Vulkan and GLES/EGL)
 
-The Android backends are observation-only layers built for `arm64-v8a` (Android
-API 24+) plus minimal NativeActivity test apps and host-side deploy/control
-helpers. Two backends are supported and selected explicitly with `--api
-vulkan|gles` / `api="vulkan"|"gles"` (default `vulkan`): a Vulkan layer
+The Android backends are observation-only layers built for `arm64-v8a` and
+`armeabi-v7a` (Android API 24+) plus minimal NativeActivity test apps and
+host-side deploy/control helpers. Every APK packages both ABIs. Two backends
+are supported and selected explicitly with `--api vulkan|gles` /
+`api="vulkan"|"gles"` (default `vulkan`): a Vulkan layer
 (`VK_LAYER_perfcattle_capture`) and a GLES/EGL layer
 (`libGLESLayer_perfcattle_capture.so`). They target the Adreno/Samsung device
 verified for this task (`R5CX21L23NE`, SM-S9260, Android 16 / SDK 36, Adreno
@@ -191,7 +192,7 @@ verified for this task (`R5CX21L23NE`, SM-S9260, Android 16 / SDK 36, Adreno
 | `native/gpu_engine/android/AndroidManifest.xml` | Vulkan layer APK manifest (`com.perfcattle.gpulayer`, `hasCode=false`) |
 | `native/gpu_engine/android/gleslayer/AndroidManifest.xml` | GLES layer APK manifest (`com.perfcattle.gleslayer`, `hasCode=false`, `extractNativeLibs=true`) |
 | `native/gpu_engine/android/testapp/` | Minimal NativeActivity Vulkan app (`com.perfcattle.vulkantest`, `libgputest.so`): swapchain, render pass, triangle pipeline + vertex buffer, ~60 frames then exit |
-| `native/gpu_engine/android/gles_testapp/` | Minimal NativeActivity GLES2 app (`com.perfcattle.gltest`, `libgltest.so`): EGL window surface/context (`eglCreateWindowSurface`/`eglCreateContext`/`eglMakeCurrent`), shader program, triangle VBO + FBO, ~60 frames of `glViewport`/`glClearColor`/`glClear`/`glUseProgram`/`glBindBuffer`/`glDrawArrays`/`eglSwapBuffers`, then exit |
+| `native/gpu_engine/android/gles_testapp/` | Minimal NativeActivity GLES2 app (`com.perfcattle.gltest`, `libgltest.so`): EGL window surface/context (`eglCreateWindowSurface`/`eglCreateContext`/`eglMakeCurrent`), shader program, triangle VBO + FBO, ~60 frames of `glViewport`/`glClearColor`/`glClear`/`glUseProgram`/`glBindBuffer`/`glDrawArrays`/`eglSwapBuffers` (or `eglSwapBuffersWithDamageKHR` when `debug.perfcattle.test_swap=khr`), then exit |
 | `native/gpu_engine/android/build_android.ps1` | CMake/NDK build + `aapt2`/`zipalign`/`apksigner` packaging (debug keystore cached under `native/build/android/`) |
 | `native/gpu_engine/android/android_control.{h,cpp}` | Pure adb command-plan builders and parsers (device selection, settings/properties, cleanup) |
 | `native/gpu_engine/android/android_deployer.{h,cpp}` | `AndroidAdbController` (injectable runner) for probe/install/cleanup/capture |
@@ -206,31 +207,33 @@ EGL/GLESv2 headers) and Android SDK build-tools (`aapt2`, `zipalign`,
 AndroidPlayer playback engine provides both and is auto-detected.
 
 ```powershell
-# Layer only (as specified):
-cmake -S native/gpu_engine -B native/build-android -G Ninja `
+# Layer only (repeat per ABI; build dirs are native/build-android-<abi>):
+cmake -S native/gpu_engine -B native/build-android-arm64-v8a -G Ninja `
   -DCMAKE_TOOLCHAIN_FILE="F:/Program Files/Unity/Hub/Editor/2022.3.62f1/Editor/Data/PlaybackEngines/AndroidPlayer/NDK/build/cmake/android.toolchain.cmake" `
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DBUILD_TESTING=OFF `
   -DCMAKE_BUILD_TYPE=Release
-cmake --build native/build-android
+cmake --build native/build-android-arm64-v8a
 
 # Layer + test app + signed debug APKs (recommended):
 powershell -ExecutionPolicy Bypass -File native/gpu_engine/android/build_android.ps1
 ```
 
-`build_android.ps1` configures/builds both layers in `native/build-android`
-(producing `libVkLayer_perfcattle_capture.so` and
-`libGLESLayer_perfcattle_capture.so`), the Vulkan test app in
-`native/build-android/testapp` (`libgputest.so`) and the GLES test app in
-`native/build-android/gles_testapp` (`libgltest.so`), then packages and signs
-the four APKs with a locally generated debug keystore. Artifacts land in
-`native/build/android/` (gitignored):
+`build_android.ps1` builds `arm64-v8a` and `armeabi-v7a` (override with
+`-Abis`) in per-ABI directories (`native/build-android-<abi>`): both layers
+(`libVkLayer_perfcattle_capture.so`, `libGLESLayer_perfcattle_capture.so`), the
+Vulkan test app in `native/build-android-<abi>/testapp` (`libgputest.so`) and
+the GLES test app in `native/build-android-<abi>/gles_testapp` (`libgltest.so`).
+It then packages and signs the four APKs with a locally generated debug
+keystore, placing one native library per ABI in each APK
+(`lib/<abi>/<name>.so`), and verifies every ABI entry with `zipalign`/`apksigner`
+checks. Artifacts land in `native/build/android/` (gitignored):
 
-- `perfcattle-gpulayer.apk` — Vulkan layer APK (`lib/arm64-v8a/libVkLayer_perfcattle_capture.so`)
-- `perfcattle-vulkantest.apk` — Vulkan test app APK (`lib/arm64-v8a/libgputest.so`)
-- `VkLayer_perfcattle_capture.so`, `libVkLayer_perfcattle_capture.so`, `libgputest.so`
-- `perfcattle-gleslayer.apk` — GLES layer APK (`lib/arm64-v8a/libGLESLayer_perfcattle_capture.so`)
-- `perfcattle-gltest.apk` — GLES test app APK (`lib/arm64-v8a/libgltest.so`)
-- `libGLESLayer_perfcattle_capture.so`, `libgltest.so`
+- `perfcattle-gpulayer.apk` — Vulkan layer APK (`lib/arm64-v8a/` + `lib/armeabi-v7a/` `libVkLayer_perfcattle_capture.so`)
+- `perfcattle-vulkantest.apk` — Vulkan test app APK (`lib/arm64-v8a/` + `lib/armeabi-v7a/` `libgputest.so`)
+- `perfcattle-gleslayer.apk` — GLES layer APK (`lib/arm64-v8a/` + `lib/armeabi-v7a/` `libGLESLayer_perfcattle_capture.so`)
+- `perfcattle-gltest.apk` — GLES test app APK (`lib/arm64-v8a/` + `lib/armeabi-v7a/` `libgltest.so`)
+- `lib/<abi>/libVkLayer_perfcattle_capture.so`, `lib/<abi>/libGLESLayer_perfcattle_capture.so`, `lib/<abi>/libgputest.so`, `lib/<abi>/libgltest.so` — stripped per-ABI libraries
+- `VkLayer_perfcattle_capture.so`, `libVkLayer_perfcattle_capture.so`, `libGLESLayer_perfcattle_capture.so`, `libgputest.so`, `libgltest.so` — stable-name copies of the `arm64-v8a` libraries
 
 Override detection with `-NdkPath`/`-SdkPath` (or `ANDROID_NDK_HOME`/`ANDROID_HOME`).
 `packaging/windows/build.ps1 -BuildAndroidLayer` invokes this script and copies
@@ -408,16 +411,22 @@ $env:PERFCATTLE_ANDROID_E2E = "1"
 python -m pytest -q tests/test_gpu_android_e2e.py
 ```
 
-It runs both the Vulkan test (`test_android_vulkan_capture_end_to_end`) and the
-GLES test (`test_android_gles_capture_end_to_end`). Each seeds sentinel
-pre-existing GPU debug settings/properties before capture, asserts schema
-validity, the expected `api`, `complete == true`, frame duration > 0,
-clear/draw/present events, the backend's resources, `gpu_replay.exe` JSON
-export for that API, exact restore of the sentinels through raw adb (the GLES
-test also asserts `gpu_debug_layers` stayed untouched and the Vulkan test
-leaves the GLES keys untouched), and final cleanup state after removing the
-sentinels (leaving the device clean). Without `PERFCATTLE_ANDROID_E2E=1` the
-tests are skipped so CI stays green.
+It runs the Vulkan test (`test_android_vulkan_capture_end_to_end`) and the GLES
+test (`test_android_gles_capture_end_to_end`) for both swap paths: `core`
+(`eglSwapBuffers`, default) and `khr` (`eglSwapBuffersWithDamageKHR`, selected
+by setting the app-only property `debug.perfcattle.test_swap=khr`; the test
+snapshots and restores that property itself). Each seeds sentinel pre-existing
+GPU debug settings/properties before capture, asserts schema validity, the
+expected `api`, `complete == true`, frame duration > 0, clear/draw/present
+events, the backend's resources, present event swap details (`swap: "core"` or
+`"khr"`, `damage_rect_count >= 1` for KHR), the app's logged swap path,
+`gpu_replay.exe` JSON export for that API, exact restore of the sentinels
+through raw adb (the GLES test also asserts `gpu_debug_layers` stayed untouched
+and the Vulkan test leaves the GLES keys untouched), and final cleanup state
+after removing the sentinels (leaving the device clean). If the device does not
+advertise `EGL_KHR_swap_buffers_with_damage`, the `khr` case detects the app's
+fallback log and skips with a clear reason instead of failing. Without
+`PERFCATTLE_ANDROID_E2E=1` the tests are skipped so CI stays green.
 
 ### Limitations / notes
 
@@ -425,7 +434,13 @@ tests are skipped so CI stays green.
   resources/events are recorded from device creation up to the Nth present;
   pixel data and command replay are not captured (`gpu_replay` reports
   `replay.supported: false`, as for D3D11).
-- `arm64-v8a` only (the layer, test app and APKs are built for 64-bit ARM).
+- Multi-ABI APKs (`arm64-v8a` + `armeabi-v7a`). Compilation, packaging and ELF
+  ABI for both ABIs are verified statically (including a 32-bit ARM calling
+  convention fix for the Vulkan layer and pointer-width dispatch keys).
+  Runtime end-to-end validation is on `arm64-v8a` only because the reference
+  device (`R5CX21L23NE`) reports `ro.product.cpu.abilist=arm64-v8a` only;
+  running the `armeabi-v7a` path end-to-end requires a 32-bit-capable device or
+  emulator.
 - Target app must be debuggable (`run-as` is used to stage/read capture files
   and Android only enables GPU debug layers for debuggable apps). `capture_dir`
   must be writable by the target app (typically
@@ -457,7 +472,7 @@ tests are skipped so CI stays green.
 
 The GLES backend is an observation-only Android GLES layer
 (`libGLESLayer_perfcattle_capture.so`, package `com.perfcattle.gleslayer`)
-built for `arm64-v8a` (Android API 24+). It is independent from the Vulkan
+built for `arm64-v8a` and `armeabi-v7a` (Android API 24+). It is independent from the Vulkan
 layer and selected with `api="gles"` / `--api gles`.
 
 ### Layer ABI and discovery (verified on Android 16 / SM-S9260)
@@ -497,8 +512,8 @@ APK package>`. `libEGL` searches each path from `gpu_debug_layer_app`'s
 `gpu_debug_layers_gles` (falling back to system property `debug.gles.layers`
 only when the setting is empty). The value is the library *filename*, e.g.
 `libGLESLayer_perfcattle_capture.so`. The layer APK must be installed with
-`extractNativeLibs=true` so the `.so` exists under the app's `lib/arm64`
-directory. Observed logcat lines: `GLES debug layer list: ...`, `Searching
+`extractNativeLibs=true` so the `.so` exists under the app's `lib/<abi>`
+directory (e.g. `lib/arm64` on a 64-bit device). Observed logcat lines: `GLES debug layer list: ...`, `Searching
 <path> for GLES layers`, `GLES layer found: <path>`, `Loaded layer ...`.
 
 ### Capture protocol (settings / properties)
@@ -553,8 +568,9 @@ with `api: "gles"`, adapter `vendor_id=0`, `device_id=0`, and description from
   program/buffers/framebuffer, viewport, context); `draw` (`glDrawArrays` /
   `glDrawElements` / instanced variants with primitive mode, count, index type,
   bound program/buffers/framebuffer, viewport, context); `present`
-  (`eglSwapBuffers` / `eglSwapBuffersWithDamageKHR` with surface and damage rect
-  count). The frame begins at the first recorded event and ends at Present;
+  (`eglSwapBuffers` / `eglSwapBuffersWithDamageKHR` with surface, damage rect
+  count, and `swap: "core"` for `eglSwapBuffers` or `swap: "khr"` for
+  `eglSwapBuffersWithDamageKHR`). The frame begins at the first recorded event and ends at Present;
   after `debug.perfcattle.frames` presents the writer is finalized with
   `complete=true`. Bindings are tracked across calls and reset on context
   changes (`eglMakeCurrent`). A layer destructor finalizes an unfinished active
@@ -572,14 +588,29 @@ Build the test app and layer APK with `build_android.ps1` (artifacts listed
 above): `perfcattle-gleslayer.apk` (`com.perfcattle.gleslayer`,
 `hasCode=false`, `debuggable=true`, `extractNativeLibs=true`) and
 `perfcattle-gltest.apk` (`com.perfcattle.gltest`, NativeActivity,
-`libgltest.so`).
+`libgltest.so`). Both APKs contain `arm64-v8a` and `armeabi-v7a` libraries.
+
+The test app selects its swap entry point from the app-only system property
+`debug.perfcattle.test_swap`: unset/`core` uses `eglSwapBuffers`; `khr` uses
+`eglSwapBuffersWithDamageKHR`, resolved via `eglGetProcAddress` after checking
+that `eglQueryString(EGL_EXTENSIONS)` advertises
+`EGL_KHR_swap_buffers_with_damage`. If the extension is unavailable it logs a
+fallback warning and uses `eglSwapBuffers`. The selected path is logged to
+logcat tag `PerfCattleGlesTest` (`swap path: khr ...` / `swap path: core ...`).
+This property is test-app-only: it is not part of the controller snapshot /
+cleanup protocol (the e2e test snapshots and restores it directly via adb).
+The KHR swap path is verified on device: the layer records the present event as
+`eglSwapBuffersWithDamageKHR` with `swap: "khr"` and `damage_rect_count: 1`.
 
 ### Limitations / notes (GLES)
 
 - Single capture per process, first-frame/N-present window; no pixel data or
   command replay (`gpu_replay` exports GLES captures with `replay.supported:
   false` and a GLES-specific warning).
-- `arm64-v8a` only; API 24+; target app must be debuggable (`run-as` staging of
+- Multi-ABI (`arm64-v8a` + `armeabi-v7a`) APIs 24+; runtime e2e is validated on
+  `arm64-v8a` only (the reference device is 64-bit-only), while `armeabi-v7a`
+  is build/packaging verified and requires a 32-bit-capable device/emulator for
+  runtime validation. Target app must be debuggable (`run-as` staging of
   capture files) and reference the layer package in `<queries>` for package
   visibility. `capture_dir` is limited to 91 chars by the system property.
 - First intercepted GL call starts the capture; adapter metadata is queried

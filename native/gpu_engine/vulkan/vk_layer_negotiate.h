@@ -26,7 +26,7 @@ namespace vk_negotiate {
  *
  * The plain types below keep this header host-compilable (for unit tests and
  * static_asserts) without requiring Vulkan headers on the build host; the
- * layout is ABI-identical on Android arm64 and host x64. */
+ * layout is ABI-identical on Android arm64/armv7 and host x64. */
 inline constexpr int32_t kLayerNegotiateUninitialized = 0;
 inline constexpr int32_t kLayerNegotiateInterfaceStruct = 1;
 inline constexpr uint32_t kMinSupportedVersion = 1;
@@ -34,11 +34,24 @@ inline constexpr uint32_t kMaxSupportedVersion = 2;
 inline constexpr int32_t kResultSuccess = 0;
 inline constexpr int32_t kResultErrorInitializationFailed = -3;
 
-using ProcAddress = void (*)();
-using GetInstanceProcAddrFn = ProcAddress (*)(void* instance, const char* name);
-using GetDeviceProcAddrFn = ProcAddress (*)(void* device, const char* name);
-using GetPhysicalDeviceProcAddrFn = ProcAddress (*)(void* physical_device,
-                                                    const char* name);
+/* On 32-bit ARM, Vulkan entry points use the hard-float calling convention
+ * (VKAPI_PTR in the Vulkan headers). The negotiation struct fields hold Vulkan
+ * entry points, so the host-compilable types below must carry the same
+ * convention to avoid an ABI mismatch on armeabi-v7a. */
+#if defined(__arm__) && !defined(__aarch64__)
+#define PC_VK_NEGOTIATE_PCS __attribute__((pcs("aapcs-vfp")))
+#else
+#define PC_VK_NEGOTIATE_PCS
+#endif
+
+using ProcAddress = void(PC_VK_NEGOTIATE_PCS*)(void);
+using GetInstanceProcAddrFn = ProcAddress(PC_VK_NEGOTIATE_PCS*)(void* instance,
+                                                                 const char* name);
+using GetDeviceProcAddrFn = ProcAddress(PC_VK_NEGOTIATE_PCS*)(void* device,
+                                                               const char* name);
+using GetPhysicalDeviceProcAddrFn =
+    ProcAddress(PC_VK_NEGOTIATE_PCS*)(void* physical_device, const char* name);
+#undef PC_VK_NEGOTIATE_PCS
 
 struct NegotiateLayerInterface {
   int32_t sType;
@@ -66,6 +79,21 @@ static_assert(offsetof(NegotiateLayerInterface,
                        pfnGetPhysicalDeviceProcAddr) == 40,
               "pfnGetPhysicalDeviceProcAddr offset must match canonical ABI");
 static_assert(sizeof(NegotiateLayerInterface) == 48,
+              "VkNegotiateLayerInterface size must match canonical ABI");
+#elif UINTPTR_MAX == 0xffffffffU
+static_assert(offsetof(NegotiateLayerInterface, pNext) == 4,
+              "pNext must follow sType with pointer alignment");
+static_assert(offsetof(NegotiateLayerInterface, loaderLayerInterfaceVersion) ==
+                  8,
+              "loaderLayerInterfaceVersion must follow pNext");
+static_assert(offsetof(NegotiateLayerInterface, pfnGetInstanceProcAddr) == 12,
+              "pfnGetInstanceProcAddr offset must match canonical ABI");
+static_assert(offsetof(NegotiateLayerInterface, pfnGetDeviceProcAddr) == 16,
+              "pfnGetDeviceProcAddr offset must match canonical ABI");
+static_assert(offsetof(NegotiateLayerInterface,
+                       pfnGetPhysicalDeviceProcAddr) == 20,
+              "pfnGetPhysicalDeviceProcAddr offset must match canonical ABI");
+static_assert(sizeof(NegotiateLayerInterface) == 24,
               "VkNegotiateLayerInterface size must match canonical ABI");
 #else
 static_assert(offsetof(NegotiateLayerInterface, pNext) ==

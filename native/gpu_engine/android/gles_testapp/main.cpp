@@ -8,12 +8,17 @@
  */
 
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <android/log.h>
 #include <android_native_app_glue.h>
+#include <sys/system_properties.h>
 
+#include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <string>
 
 namespace {
 
@@ -26,8 +31,34 @@ void log_info(const char* message) {
   __android_log_print(ANDROID_LOG_INFO, kLogTag, "%s", message);
 }
 
+void log_warn(const char* message) {
+  __android_log_print(ANDROID_LOG_WARN, kLogTag, "%s", message);
+}
+
 void log_error(const char* message) {
   __android_log_print(ANDROID_LOG_ERROR, kLogTag, "%s", message);
+}
+
+/* Returns true when `name` appears as a whitespace-separated token in the
+ * EGL extension string. */
+bool has_extension_token(const char* extensions, const char* name) {
+  if (extensions == nullptr || name == nullptr) {
+    return false;
+  }
+  const size_t name_len = std::strlen(name);
+  if (name_len == 0) {
+    return false;
+  }
+  const char* cursor = extensions;
+  while ((cursor = std::strstr(cursor, name)) != nullptr) {
+    const bool left_ok = cursor == extensions || cursor[-1] == ' ';
+    const bool right_ok = cursor[name_len] == '\0' || cursor[name_len] == ' ';
+    if (left_ok && right_ok) {
+      return true;
+    }
+    cursor += name_len;
+  }
+  return false;
 }
 
 const char kVertexShader[] =
@@ -61,6 +92,10 @@ struct GlesState {
   GLuint fbo_texture = 0;
   GLint position_location = -1;
   GLint color_location = -1;
+
+  // Swap path: core eglSwapBuffers by default, or eglSwapBuffersWithDamageKHR
+  // when debug.perfcattle.test_swap=khr and the driver advertises support.
+  PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC swap_with_damage = nullptr;
 };
 
 GLuint compile_shader(GLenum type, const char* source) {
@@ -166,6 +201,49 @@ bool create_offscreen_target(GlesState& state) {
   return true;
 }
 
+/* Chooses the swap entry point from the system property
+ * debug.perfcattle.test_swap ("core"/unset = eglSwapBuffers, "khr" =
+ * eglSwapBuffersWithDamageKHR when EGL_KHR_swap_buffers_with_damage is
+ * advertised and resolvable). Logs the selected path for device tests. */
+void configure_swap_mode(GlesState& state) {
+  char requested[PROP_VALUE_MAX] = {};
+  const int length =
+      __system_property_get("debug.perfcattle.test_swap", requested);
+  bool want_khr = false;
+  if (length > 0) {
+    std::string value(requested, static_cast<size_t>(length));
+    for (char& ch : value) {
+      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    want_khr = value == "khr";
+  }
+  if (!want_khr) {
+    log_info("swap path: core (eglSwapBuffers)");
+    return;
+  }
+  const char* extensions = eglQueryString(state.display, EGL_EXTENSIONS);
+  const bool advertised = has_extension_token(
+      extensions, "EGL_KHR_swap_buffers_with_damage");
+  const auto proc = reinterpret_cast<PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC>(
+      eglGetProcAddress("eglSwapBuffersWithDamageKHR"));
+  if (advertised && proc != nullptr) {
+    state.swap_with_damage = proc;
+    log_info("swap path: khr (eglSwapBuffersWithDamageKHR)");
+    return;
+  }
+  if (!advertised) {
+    log_warn(
+        "EGL_KHR_swap_buffers_with_damage not advertised; falling back to "
+        "eglSwapBuffers");
+  }
+  else {
+    log_warn(
+        "eglSwapBuffersWithDamageKHR unavailable; falling back to "
+        "eglSwapBuffers");
+  }
+  log_info("swap path: core (fallback)");
+}
+
 bool initialize_gles(GlesState& state, ANativeWindow* window) {
   state.display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
   if (state.display == EGL_NO_DISPLAY) {
@@ -215,6 +293,7 @@ bool initialize_gles(GlesState& state, ANativeWindow* window) {
     log_error("eglMakeCurrent failed");
     return false;
   }
+  configure_swap_mode(state);
 
   const char* vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
   const char* renderer =
@@ -262,7 +341,15 @@ bool draw_frame(GlesState& state, ANativeWindow* window) {
     glUniform4f(state.color_location, 0.2f, 0.8f, 0.4f, 1.0f);
   }
   glDrawArrays(GL_TRIANGLES, 0, 3);
-  if (eglSwapBuffers(state.display, state.surface) != EGL_TRUE) {
+  if (state.swap_with_damage != nullptr) {
+    EGLint rects[4] = {0, 0, width, height};
+    if (state.swap_with_damage(state.display, state.surface, rects, 1) !=
+        EGL_TRUE) {
+      log_error("eglSwapBuffersWithDamageKHR failed");
+      return false;
+    }
+  }
+  else if (eglSwapBuffers(state.display, state.surface) != EGL_TRUE) {
     log_error("eglSwapBuffers failed");
     return false;
   }

@@ -277,11 +277,35 @@ TEST(GlesCaptureState, RecordsGlesEventsResourcesAndFrame) {
   EXPECT_EQ(present.name, "eglSwapBuffers");
   EXPECT_EQ(present.details.at("surface").get<uint32_t>(), surface_id);
   EXPECT_EQ(present.details.at("damage_rect_count").get<uint32_t>(), 0u);
+  EXPECT_EQ(present.details.at("swap").get<std::string>(), "core");
 
   for (size_t i = 1; i < doc.events.size(); ++i) {
     EXPECT_GE(doc.events[i].timestamp_ns, doc.events[i - 1].timestamp_ns);
   }
   EXPECT_GE(doc.events.back().timestamp_ns, doc.frame.begin_ns);
+}
+
+TEST(GlesCaptureState, PresentRecordsSwapPathKhr) {
+  TempDir dir;
+  GlesCaptureState state;
+  state.set_capture_directory(dir.path);
+  const uint32_t surface_id =
+      state.register_resource(0x20, make_resource("egl_surface", "surface"));
+
+  ASSERT_TRUE(state.begin_capture(1u));
+  state.set_viewport(0, 0, 800, 600);
+  state.record_clear(kGlColorBufferBit);
+  state.record_present("eglSwapBuffersWithDamageKHR", surface_id, 2u);
+  EXPECT_TRUE(state.capture_complete());
+
+  const CaptureDocument doc = read_document(dir.path);
+  ASSERT_EQ(doc.events.size(), 2u);
+  const EventRecord& present = doc.events[1];
+  ASSERT_EQ(present.kind, "present");
+  EXPECT_EQ(present.name, "eglSwapBuffersWithDamageKHR");
+  EXPECT_EQ(present.details.at("surface").get<uint32_t>(), surface_id);
+  EXPECT_EQ(present.details.at("damage_rect_count").get<uint32_t>(), 2u);
+  EXPECT_EQ(present.details.at("swap").get<std::string>(), "khr");
 }
 
 TEST(GlesCaptureState, MultiFrameCaptureStopsAfterRequestedFrames) {

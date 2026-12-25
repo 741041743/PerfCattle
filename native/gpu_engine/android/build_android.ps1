@@ -1,12 +1,19 @@
 <#
 .SYNOPSIS
-Builds the PerfCattle Android Vulkan and GLES/EGL capture artifacts:
-  - native/build/android/VkLayer_perfcattle_capture.so       (also libVkLayer_perfcattle_capture.so)
-  - native/build/android/perfcattle-gpulayer.apk            (Vulkan layer APK, com.perfcattle.gpulayer)
-  - native/build/android/perfcattle-vulkantest.apk          (NativeActivity Vulkan test app, com.perfcattle.vulkantest)
-  - native/build/android/libGLESLayer_perfcattle_capture.so (also libgltest.so)
-  - native/build/android/perfcattle-gleslayer.apk           (GLES layer APK, com.perfcattle.gleslayer)
-  - native/build/android/perfcattle-gltest.apk              (NativeActivity GLES test app, com.perfcattle.gltest)
+Builds the PerfCattle Android Vulkan and GLES/EGL capture artifacts for
+arm64-v8a and armeabi-v7a (override with -Abis arm64-v8a,armeabi-v7a):
+  - native/build/android/lib/<abi>/libVkLayer_perfcattle_capture.so
+  - native/build/android/lib/<abi>/libGLESLayer_perfcattle_capture.so
+  - native/build/android/lib/<abi>/libgputest.so / libgltest.so
+  - native/build/android/VkLayer_perfcattle_capture.so, libVkLayer_perfcattle_capture.so,
+    libGLESLayer_perfcattle_capture.so, libgputest.so, libgltest.so
+    (stable-name copies of the arm64-v8a artifacts)
+  - native/build/android/perfcattle-gpulayer.apk            (Vulkan layer APK, com.perfcattle.gpulayer, multi-ABI)
+  - native/build/android/perfcattle-vulkantest.apk          (NativeActivity Vulkan test app, com.perfcattle.vulkantest, multi-ABI)
+  - native/build/android/perfcattle-gleslayer.apk           (GLES layer APK, com.perfcattle.gleslayer, multi-ABI)
+  - native/build/android/perfcattle-gltest.apk              (NativeActivity GLES test app, com.perfcattle.gltest, multi-ABI)
+
+Each APK contains lib/arm64-v8a/<name>.so and lib/armeabi-v7a/<name>.so.
 
 Requires the Android NDK r23+ (clang, native_app_glue, libvulkan, EGL/GLESv2) and Android
 SDK build-tools (aapt2, zipalign, apksigner) plus Java/keytool. On a Unity
@@ -19,7 +26,8 @@ param(
     [string]$Configuration = "Release",
     [string]$NdkPath = "",
     [string]$SdkPath = "",
-    [string]$BuildRoot = ""
+    [string]$BuildRoot = "",
+    [string[]]$Abis = @("arm64-v8a", "armeabi-v7a")
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,11 +39,8 @@ $RepoRoot = (Resolve-Path (Join-Path $GpuEngineDir '..\..')).Path
 if ([string]::IsNullOrWhiteSpace($BuildRoot)) {
     $BuildRoot = Join-Path $RepoRoot 'native\build'
 }
-$LayerBuildDir = Join-Path $RepoRoot 'native\build-android'
 $TestAppSourceDir = Join-Path $ScriptDir 'testapp'
-$TestAppBuildDir = Join-Path $LayerBuildDir 'testapp'
 $GlesTestAppSourceDir = Join-Path $ScriptDir 'gles_testapp'
-$GlesTestAppBuildDir = Join-Path $LayerBuildDir 'gles_testapp'
 $GlesLayerSourceDir = Join-Path $ScriptDir 'gleslayer'
 $ApkOutDir = Join-Path $BuildRoot 'android'
 $AndroidJar = $null
@@ -376,94 +381,145 @@ try {
 
     New-Item -ItemType Directory -Force -Path $ApkOutDir | Out-Null
 
-    # ------------------------------------------------------------ layer build
-    Write-Host "`n-- Configuring Android Vulkan + GLES layers"
-    $layerConfigure = @(
-        '-S', $GpuEngineDir,
-        '-B', $LayerBuildDir,
-        '-G', 'Ninja',
-        "-DCMAKE_TOOLCHAIN_FILE=$toolchain",
-        '-DANDROID_ABI=arm64-v8a',
-        '-DANDROID_PLATFORM=android-24',
-        '-DBUILD_TESTING=OFF',
-        "-DCMAKE_BUILD_TYPE=$Configuration"
-    )
-    if ($ninja) { $layerConfigure += "-DCMAKE_MAKE_PROGRAM=$ninja" }
-    Invoke-Checked -FilePath $cmake -Arguments $layerConfigure -Label 'CMake configure (Android layer)' | Out-Null
-    Write-Host "-- Building Android Vulkan + GLES layers"
-    Invoke-Checked -FilePath $cmake -Arguments @('--build', $LayerBuildDir, '--config', $Configuration) -Label 'CMake build (Android layer)' | Out-Null
-
-    $layerSo = Join-Path $LayerBuildDir 'libVkLayer_perfcattle_capture.so'
-    if (-not (Test-Path -LiteralPath $layerSo -PathType Leaf)) {
-        Fail "layer library missing: $layerSo"
+    # ------------------------------------------------- multi-ABI native builds
+    $abisToBuild = @()
+    foreach ($abi in $Abis) {
+        if ([string]::IsNullOrWhiteSpace($abi)) { continue }
+        if ($abi -notin @('arm64-v8a', 'armeabi-v7a')) {
+            Fail "unsupported Android ABI: $abi (expected arm64-v8a or armeabi-v7a)"
+        }
+        if ($abisToBuild -notcontains $abi) { $abisToBuild += $abi }
     }
-    $glesLayerSo = Join-Path $LayerBuildDir 'libGLESLayer_perfcattle_capture.so'
-    if (-not (Test-Path -LiteralPath $glesLayerSo -PathType Leaf)) {
-        Fail "GLES layer library missing: $glesLayerSo"
-    }
+    if ($abisToBuild.Count -eq 0) { Fail 'no Android ABIs to build' }
+    Write-Host "ABIs:     $($abisToBuild -join ', ')"
 
-    # ---------------------------------------------------------- testapp build
-    Write-Host "`n-- Configuring Android Vulkan test app"
-    $testConfigure = @(
-        '-S', $TestAppSourceDir,
-        '-B', $TestAppBuildDir,
-        '-G', 'Ninja',
-        "-DCMAKE_TOOLCHAIN_FILE=$toolchain",
-        '-DANDROID_ABI=arm64-v8a',
-        '-DANDROID_PLATFORM=android-24',
-        "-DCMAKE_BUILD_TYPE=$Configuration"
-    )
-    if ($ninja) { $testConfigure += "-DCMAKE_MAKE_PROGRAM=$ninja" }
-    Invoke-Checked -FilePath $cmake -Arguments $testConfigure -Label 'CMake configure (Android testapp)' | Out-Null
-    Write-Host "-- Building Android Vulkan test app"
-    Invoke-Checked -FilePath $cmake -Arguments @('--build', $TestAppBuildDir, '--config', $Configuration) -Label 'CMake build (Android testapp)' | Out-Null
-
-    $testSo = Join-Path $TestAppBuildDir 'libgputest.so'
-    if (-not (Test-Path -LiteralPath $testSo -PathType Leaf)) {
-        Fail "test app library missing: $testSo"
-    }
-
-    # ---------------------------------------------------- GLES testapp build
-    Write-Host "`n-- Configuring Android GLES test app"
-    $glesTestConfigure = @(
-        '-S', $GlesTestAppSourceDir,
-        '-B', $GlesTestAppBuildDir,
-        '-G', 'Ninja',
-        "-DCMAKE_TOOLCHAIN_FILE=$toolchain",
-        '-DANDROID_ABI=arm64-v8a',
-        '-DANDROID_PLATFORM=android-24',
-        "-DCMAKE_BUILD_TYPE=$Configuration"
-    )
-    if ($ninja) { $glesTestConfigure += "-DCMAKE_MAKE_PROGRAM=$ninja" }
-    Invoke-Checked -FilePath $cmake -Arguments $glesTestConfigure -Label 'CMake configure (Android GLES testapp)' | Out-Null
-    Write-Host "-- Building Android GLES test app"
-    Invoke-Checked -FilePath $cmake -Arguments @('--build', $GlesTestAppBuildDir, '--config', $Configuration) -Label 'CMake build (Android GLES testapp)' | Out-Null
-
-    $glesTestSo = Join-Path $GlesTestAppBuildDir 'libgltest.so'
-    if (-not (Test-Path -LiteralPath $glesTestSo -PathType Leaf)) {
-        Fail "GLES test app library missing: $glesTestSo"
-    }
-
-    # Optional strip to reduce APK size; failure to find llvm-strip is non-fatal.
     $strip = Join-Path $Ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-strip.exe'
-    $layerSoStripped = Join-Path $ApkOutDir 'libVkLayer_perfcattle_capture.so'
-    $testSoStripped = Join-Path $ApkOutDir 'libgputest.so'
-    $glesLayerSoStripped = Join-Path $ApkOutDir 'libGLESLayer_perfcattle_capture.so'
-    $glesTestSoStripped = Join-Path $ApkOutDir 'libgltest.so'
-    Copy-Item -LiteralPath $layerSo -Destination $layerSoStripped -Force
-    Copy-Item -LiteralPath $testSo -Destination $testSoStripped -Force
-    Copy-Item -LiteralPath $glesLayerSo -Destination $glesLayerSoStripped -Force
-    Copy-Item -LiteralPath $glesTestSo -Destination $glesTestSoStripped -Force
-    if (Test-Path -LiteralPath $strip -PathType Leaf) {
-        $stripResult = Invoke-Capture -FilePath $strip -Arguments @('--strip-unneeded', $layerSoStripped)
-        if ($stripResult.ExitCode -ne 0) { Write-Warning "llvm-strip failed for layer: $($stripResult.Text)" }
-        $stripResult = Invoke-Capture -FilePath $strip -Arguments @('--strip-unneeded', $testSoStripped)
-        if ($stripResult.ExitCode -ne 0) { Write-Warning "llvm-strip failed for testapp: $($stripResult.Text)" }
-        $stripResult = Invoke-Capture -FilePath $strip -Arguments @('--strip-unneeded', $glesLayerSoStripped)
-        if ($stripResult.ExitCode -ne 0) { Write-Warning "llvm-strip failed for GLES layer: $($stripResult.Text)" }
-        $stripResult = Invoke-Capture -FilePath $strip -Arguments @('--strip-unneeded', $glesTestSoStripped)
-        if ($stripResult.ExitCode -ne 0) { Write-Warning "llvm-strip failed for GLES testapp: $($stripResult.Text)" }
+    $libOutRoot = Join-Path $ApkOutDir 'lib'
+    if (Test-Path -LiteralPath $libOutRoot) {
+        Remove-Item -LiteralPath $libOutRoot -Recurse -Force
     }
+
+    function Copy-AndStrip {
+        param([string]$Source, [string]$Destination, [string]$Label)
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force
+        if (Test-Path -LiteralPath $strip -PathType Leaf) {
+            $stripResult = Invoke-Capture -FilePath $strip -Arguments @('--strip-unneeded', $Destination)
+            if ($stripResult.ExitCode -ne 0) {
+                Write-Warning "llvm-strip failed for ${Label}: $($stripResult.Text)"
+            }
+        }
+        if (-not (Test-Path -LiteralPath $Destination -PathType Leaf)) {
+            Fail "stripped artifact missing: $Destination"
+        }
+    }
+
+    $soByAbi = @{}
+    foreach ($abi in $abisToBuild) {
+        $layerBuildDir = Join-Path $RepoRoot "native\build-android-$abi"
+        $testAppBuildDir = Join-Path $layerBuildDir 'testapp'
+        $glesTestAppBuildDir = Join-Path $layerBuildDir 'gles_testapp'
+        Write-Host "`n== ABI: $abi =="
+
+        # ------------------------------------------------------- layer build
+        Write-Host "-- Configuring Android Vulkan + GLES layers ($abi)"
+        $layerConfigure = @(
+            '-S', $GpuEngineDir,
+            '-B', $layerBuildDir,
+            '-G', 'Ninja',
+            "-DCMAKE_TOOLCHAIN_FILE=$toolchain",
+            "-DANDROID_ABI=$abi",
+            '-DANDROID_PLATFORM=android-24',
+            '-DBUILD_TESTING=OFF',
+            "-DCMAKE_BUILD_TYPE=$Configuration"
+        )
+        if ($ninja) { $layerConfigure += "-DCMAKE_MAKE_PROGRAM=$ninja" }
+        Invoke-Checked -FilePath $cmake -Arguments $layerConfigure -Label "CMake configure (Android layer, $abi)" | Out-Null
+        Write-Host "-- Building Android Vulkan + GLES layers ($abi)"
+        Invoke-Checked -FilePath $cmake -Arguments @('--build', $layerBuildDir, '--config', $Configuration) -Label "CMake build (Android layer, $abi)" | Out-Null
+
+        $layerSo = Join-Path $layerBuildDir 'libVkLayer_perfcattle_capture.so'
+        if (-not (Test-Path -LiteralPath $layerSo -PathType Leaf)) {
+            Fail "layer library missing ($abi): $layerSo"
+        }
+        $glesLayerSo = Join-Path $layerBuildDir 'libGLESLayer_perfcattle_capture.so'
+        if (-not (Test-Path -LiteralPath $glesLayerSo -PathType Leaf)) {
+            Fail "GLES layer library missing ($abi): $glesLayerSo"
+        }
+
+        # --------------------------------------------------- Vulkan testapp
+        Write-Host "-- Configuring Android Vulkan test app ($abi)"
+        $testConfigure = @(
+            '-S', $TestAppSourceDir,
+            '-B', $testAppBuildDir,
+            '-G', 'Ninja',
+            "-DCMAKE_TOOLCHAIN_FILE=$toolchain",
+            "-DANDROID_ABI=$abi",
+            '-DANDROID_PLATFORM=android-24',
+            "-DCMAKE_BUILD_TYPE=$Configuration"
+        )
+        if ($ninja) { $testConfigure += "-DCMAKE_MAKE_PROGRAM=$ninja" }
+        Invoke-Checked -FilePath $cmake -Arguments $testConfigure -Label "CMake configure (Android testapp, $abi)" | Out-Null
+        Write-Host "-- Building Android Vulkan test app ($abi)"
+        Invoke-Checked -FilePath $cmake -Arguments @('--build', $testAppBuildDir, '--config', $Configuration) -Label "CMake build (Android testapp, $abi)" | Out-Null
+
+        $testSo = Join-Path $testAppBuildDir 'libgputest.so'
+        if (-not (Test-Path -LiteralPath $testSo -PathType Leaf)) {
+            Fail "test app library missing ($abi): $testSo"
+        }
+
+        # --------------------------------------------------- GLES testapp
+        Write-Host "-- Configuring Android GLES test app ($abi)"
+        $glesTestConfigure = @(
+            '-S', $GlesTestAppSourceDir,
+            '-B', $glesTestAppBuildDir,
+            '-G', 'Ninja',
+            "-DCMAKE_TOOLCHAIN_FILE=$toolchain",
+            "-DANDROID_ABI=$abi",
+            '-DANDROID_PLATFORM=android-24',
+            "-DCMAKE_BUILD_TYPE=$Configuration"
+        )
+        if ($ninja) { $glesTestConfigure += "-DCMAKE_MAKE_PROGRAM=$ninja" }
+        Invoke-Checked -FilePath $cmake -Arguments $glesTestConfigure -Label "CMake configure (Android GLES testapp, $abi)" | Out-Null
+        Write-Host "-- Building Android GLES test app ($abi)"
+        Invoke-Checked -FilePath $cmake -Arguments @('--build', $glesTestAppBuildDir, '--config', $Configuration) -Label "CMake build (Android GLES testapp, $abi)" | Out-Null
+
+        $glesTestSo = Join-Path $glesTestAppBuildDir 'libgltest.so'
+        if (-not (Test-Path -LiteralPath $glesTestSo -PathType Leaf)) {
+            Fail "GLES test app library missing ($abi): $glesTestSo"
+        }
+
+        # Optional strip to reduce APK size; failure to find llvm-strip is non-fatal.
+        $abiLibDir = Join-Path $libOutRoot $abi
+        New-Item -ItemType Directory -Force -Path $abiLibDir | Out-Null
+        $layerSoStripped = Join-Path $abiLibDir 'libVkLayer_perfcattle_capture.so'
+        $testSoStripped = Join-Path $abiLibDir 'libgputest.so'
+        $glesLayerSoStripped = Join-Path $abiLibDir 'libGLESLayer_perfcattle_capture.so'
+        $glesTestSoStripped = Join-Path $abiLibDir 'libgltest.so'
+        Copy-AndStrip -Source $layerSo -Destination $layerSoStripped -Label "Vulkan layer ($abi)"
+        Copy-AndStrip -Source $testSo -Destination $testSoStripped -Label "Vulkan testapp ($abi)"
+        Copy-AndStrip -Source $glesLayerSo -Destination $glesLayerSoStripped -Label "GLES layer ($abi)"
+        Copy-AndStrip -Source $glesTestSo -Destination $glesTestSoStripped -Label "GLES testapp ($abi)"
+
+        $soByAbi[$abi] = @{
+            vulkan_layer = $layerSoStripped
+            vulkan_test  = $testSoStripped
+            gles_layer   = $glesLayerSoStripped
+            gles_test    = $glesTestSoStripped
+        }
+    }
+
+    # Stable-name copies beside the APKs (arm64-v8a when available, else the
+    # first requested ABI) for host tooling and packaging compatibility. Every
+    # ABI's stripped libraries are kept under native/build/android/lib/<abi>/.
+    $primaryAbi = $abisToBuild[0]
+    if ($abisToBuild -contains 'arm64-v8a') { $primaryAbi = 'arm64-v8a' }
+    $primarySo = $soByAbi[$primaryAbi]
+    Copy-Item -LiteralPath $primarySo['vulkan_layer'] -Destination (Join-Path $ApkOutDir 'VkLayer_perfcattle_capture.so') -Force
+    Copy-Item -LiteralPath $primarySo['vulkan_layer'] -Destination (Join-Path $ApkOutDir 'libVkLayer_perfcattle_capture.so') -Force
+    Copy-Item -LiteralPath $primarySo['vulkan_test'] -Destination (Join-Path $ApkOutDir 'libgputest.so') -Force
+    Copy-Item -LiteralPath $primarySo['gles_layer'] -Destination (Join-Path $ApkOutDir 'libGLESLayer_perfcattle_capture.so') -Force
+    Copy-Item -LiteralPath $primarySo['gles_test'] -Destination (Join-Path $ApkOutDir 'libgltest.so') -Force
+    Write-Host "Stable-name .so copies use ABI: $primaryAbi"
 
     # ------------------------------------------------------------ APK signing
     $keystore = Join-Path $ApkOutDir 'debug.keystore'
@@ -478,24 +534,52 @@ try {
     if (-not (Test-Path -LiteralPath $glesLayerManifest)) { Fail "missing GLES layer manifest: $glesLayerManifest" }
     if (-not (Test-Path -LiteralPath $glesTestManifest)) { Fail "missing GLES testapp manifest: $glesTestManifest" }
 
+    $layerEntries = @{}
+    $testEntries = @{}
+    $glesLayerEntries = @{}
+    $glesTestEntries = @{}
+    foreach ($abi in $abisToBuild) {
+        $so = $soByAbi[$abi]
+        $layerEntries["lib/$abi/libVkLayer_perfcattle_capture.so"] = $so['vulkan_layer']
+        $testEntries["lib/$abi/libgputest.so"] = $so['vulkan_test']
+        $glesLayerEntries["lib/$abi/libGLESLayer_perfcattle_capture.so"] = $so['gles_layer']
+        $glesTestEntries["lib/$abi/libgltest.so"] = $so['gles_test']
+    }
+
+    $layerApk = Join-Path $ApkOutDir 'perfcattle-gpulayer.apk'
+    $testApk = Join-Path $ApkOutDir 'perfcattle-vulkantest.apk'
+    $glesLayerApk = Join-Path $ApkOutDir 'perfcattle-gleslayer.apk'
+    $glesTestApk = Join-Path $ApkOutDir 'perfcattle-gltest.apk'
+
     Write-Host "`n-- Packaging Vulkan layer APK"
-    $layerEntries = @{ 'lib/arm64-v8a/libVkLayer_perfcattle_capture.so' = $layerSoStripped }
-    New-SignedApk -Manifest $layerManifest -OutputApk (Join-Path $ApkOutDir 'perfcattle-gpulayer.apk') -ZipEntries $layerEntries -KeystorePath $keystore
+    New-SignedApk -Manifest $layerManifest -OutputApk $layerApk -ZipEntries $layerEntries -KeystorePath $keystore
 
     Write-Host "`n-- Packaging Vulkan test app APK"
-    $testEntries = @{ 'lib/arm64-v8a/libgputest.so' = $testSoStripped }
-    New-SignedApk -Manifest $testManifest -OutputApk (Join-Path $ApkOutDir 'perfcattle-vulkantest.apk') -ZipEntries $testEntries -KeystorePath $keystore
+    New-SignedApk -Manifest $testManifest -OutputApk $testApk -ZipEntries $testEntries -KeystorePath $keystore
 
     Write-Host "`n-- Packaging GLES layer APK"
-    $glesLayerEntries = @{ 'lib/arm64-v8a/libGLESLayer_perfcattle_capture.so' = $glesLayerSoStripped }
-    New-SignedApk -Manifest $glesLayerManifest -OutputApk (Join-Path $ApkOutDir 'perfcattle-gleslayer.apk') -ZipEntries $glesLayerEntries -KeystorePath $keystore
+    New-SignedApk -Manifest $glesLayerManifest -OutputApk $glesLayerApk -ZipEntries $glesLayerEntries -KeystorePath $keystore
 
     Write-Host "`n-- Packaging GLES test app APK"
-    $glesTestEntries = @{ 'lib/arm64-v8a/libgltest.so' = $glesTestSoStripped }
-    New-SignedApk -Manifest $glesTestManifest -OutputApk (Join-Path $ApkOutDir 'perfcattle-gltest.apk') -ZipEntries $glesTestEntries -KeystorePath $keystore
+    New-SignedApk -Manifest $glesTestManifest -OutputApk $glesTestApk -ZipEntries $glesTestEntries -KeystorePath $keystore
 
-    # Keep a stable-name copy of the layer .so beside the APKs.
-    Copy-Item -LiteralPath $layerSoStripped -Destination (Join-Path $ApkOutDir 'VkLayer_perfcattle_capture.so') -Force
+    # Explicit multi-ABI packaging verification: every APK carries each built
+    # ABI's native library under lib/<abi>/.
+    $apkAbiChecks = @(
+        @{ Apk = $layerApk; Name = 'libVkLayer_perfcattle_capture.so' },
+        @{ Apk = $testApk; Name = 'libgputest.so' },
+        @{ Apk = $glesLayerApk; Name = 'libGLESLayer_perfcattle_capture.so' },
+        @{ Apk = $glesTestApk; Name = 'libgltest.so' }
+    )
+    foreach ($check in $apkAbiChecks) {
+        foreach ($abi in $abisToBuild) {
+            $entry = "lib/$abi/$($check.Name)"
+            if (-not (Test-ZipEntry -ZipPath $check.Apk -EntryPath $entry)) {
+                Fail "APK is missing ABI entry ${entry}: $($check.Apk)"
+            }
+        }
+    }
+    Write-Host "-- Verified ABI entries in all APKs: $($abisToBuild -join ', ')"
 
     # Clean package intermediates except keystore.
     $workDir = Join-Path $ApkOutDir '_work'
@@ -512,6 +596,11 @@ try {
         (Join-Path $ApkOutDir 'libGLESLayer_perfcattle_capture.so'),
         (Join-Path $ApkOutDir 'libgltest.so')
     )
+    foreach ($abi in $abisToBuild) {
+        foreach ($name in @('libVkLayer_perfcattle_capture.so', 'libgputest.so', 'libGLESLayer_perfcattle_capture.so', 'libgltest.so')) {
+            $required += (Join-Path $ApkOutDir "lib\$abi\$name")
+        }
+    }
     foreach ($artifact in $required) {
         if (-not (Test-Path -LiteralPath $artifact -PathType Leaf)) {
             Fail "Android artifact missing: $artifact"
@@ -522,7 +611,8 @@ try {
     Write-Host "Artifacts: $ApkOutDir"
     foreach ($artifact in $required) {
         $mb = [math]::Round(((Get-Item -LiteralPath $artifact).Length / 1MB), 2)
-        Write-Host ("  {0} ({1} MB)" -f (Split-Path -Leaf $artifact), $mb)
+        $label = $artifact.Substring($ApkOutDir.Length + 1)
+        Write-Host ("  {0} ({1} MB)" -f $label, $mb)
     }
     exit 0
 }

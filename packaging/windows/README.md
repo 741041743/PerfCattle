@@ -111,10 +111,12 @@ With `-BuildAndroidLayer`, the script additionally runs
 `perfcattle-gpulayer.apk`, `perfcattle-vulkantest.apk`,
 `VkLayer_perfcattle_capture.so`, `perfcattle-gleslayer.apk`,
 `perfcattle-gltest.apk` and `libGLESLayer_perfcattle_capture.so` into
-`dist/android/`. Android artifacts are not bundled inside the Windows zip; they
-are debug-signed, adb-deployed artifacts for the Android Vulkan and GLES/EGL
-capture backends (see `native/README.md`). A normal Windows build never
-requires the Android NDK/SDK.
+`dist/android/`. The APKs are multi-ABI (`arm64-v8a` + `armeabi-v7a` native
+libraries); the copied layer `.so` files are the `arm64-v8a` builds. Android
+artifacts are not bundled inside the Windows zip; they are debug-signed,
+adb-deployed artifacts for the Android Vulkan and GLES/EGL capture backends
+(see `native/README.md`). A normal Windows build never requires the Android
+NDK/SDK.
 
 The script exits non-zero on any failure and prints the final artifact paths.
 

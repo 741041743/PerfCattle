@@ -1,6 +1,7 @@
 #include "gles_capture_state.h"
 
 #include <chrono>
+#include <cstring>
 #include <utility>
 
 namespace perfcattle {
@@ -495,11 +496,17 @@ void GlesCaptureState::record_present(const char* name, uint32_t surface_id,
     return;
   }
   any_present_ = true;
+  const char* swap_name = name == nullptr ? "eglSwapBuffers" : name;
   nlohmann::json details = nlohmann::json::object();
   details["surface"] = surface_id;
   details["damage_rect_count"] = damage_rect_count;
-  const uint64_t ts = start_event_locked(
-      "present", name == nullptr ? "eglSwapBuffers" : name, std::move(details));
+  /* Records which entry point produced this present:
+   * "khr" for eglSwapBuffersWithDamageKHR, "core" for eglSwapBuffers. */
+  details["swap"] =
+      std::strcmp(swap_name, "eglSwapBuffersWithDamageKHR") == 0 ? "khr"
+                                                                 : "core";
+  const uint64_t ts = start_event_locked("present", swap_name,
+                                         std::move(details));
   if (ts == 0u || !writer_) {
     return;
   }

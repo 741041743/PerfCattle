@@ -180,8 +180,9 @@ native/**/*.lib
 native/**/*.a
 native/**/*.ilk
 
-# Android Vulkan layer build outputs and local temp artifacts
+# Android Vulkan/GLES layer build outputs and local temp artifacts
 native/build-android/
+native/build-android-*/
 native/tmp_android/
 native/**/*.apk
 native/**/*.so
