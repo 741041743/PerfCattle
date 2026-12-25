@@ -26,6 +26,12 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(MSVC)
+  # Keep the native binaries/portable package self-contained: no VC runtime
+  # redistributable DLLs are needed on the target machine.
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 include(CTest)
 enable_testing()
 
@@ -91,13 +97,30 @@ if(ANDROID)
 endif()
 
 # zig c++ does not receive -L from link_directories(), so resolve SDK import
-# libraries to absolute paths (see native/README.md).
-set(PC_WINSDK_LIB_DIR
-    "C:/Program Files (x86)/Windows Kits/10/Lib/10.0.22621.0/um/x64")
+# libraries to absolute paths (see native/README.md). Prefer the newest
+# installed Windows 10/11 SDK unless the caller pinned PC_WINSDK_LIB_DIR.
+if(NOT PC_WINSDK_LIB_DIR)
+  file(GLOB _pc_sdk_lib_dirs LIST_DIRECTORIES true
+       "C:/Program Files (x86)/Windows Kits/10/Lib/10.*/um/x64")
+  if(_pc_sdk_lib_dirs)
+    list(SORT _pc_sdk_lib_dirs COMPARE NATURAL ORDER DESCENDING)
+    list(GET _pc_sdk_lib_dirs 0 PC_WINSDK_LIB_DIR)
+  else()
+    set(PC_WINSDK_LIB_DIR
+        "C:/Program Files (x86)/Windows Kits/10/Lib/10.0.22621.0/um/x64")
+  endif()
+endif()
 find_library(D3D11_LIB NAMES d3d11 HINTS "${PC_WINSDK_LIB_DIR}" REQUIRED)
 find_library(D3D12_LIB NAMES d3d12 HINTS "${PC_WINSDK_LIB_DIR}" REQUIRED)
 find_library(DXGI_LIB NAMES dxgi HINTS "${PC_WINSDK_LIB_DIR}" REQUIRED)
 find_library(D3DCOMPILER_LIB NAMES d3dcompiler HINTS "${PC_WINSDK_LIB_DIR}" REQUIRED)
+# MSVC headers only declare IID_* symbols; their definitions come from
+# dxguid.lib (MinGW's headers inline them, so the GNU link stays unchanged).
+if(MSVC)
+  find_library(DXGUID_LIB NAMES dxguid HINTS "${PC_WINSDK_LIB_DIR}" REQUIRED)
+else()
+  set(DXGUID_LIB "")
+endif()
 
 add_library(perfcattle_gpu_common STATIC
   common/result.cpp
@@ -188,6 +211,7 @@ target_link_libraries(perfcattle_gpu PRIVATE
   ${D3D11_LIB}
   ${D3D12_LIB}
   ${DXGI_LIB}
+  ${DXGUID_LIB}
 )
 
 # Injected into the captured target process. Must not depend on the
@@ -223,6 +247,7 @@ target_link_libraries(perfcattle_gpu_hook PRIVATE
   ${D3D11_LIB}
   ${D3D12_LIB}
   ${DXGI_LIB}
+  ${DXGUID_LIB}
 )
 
 add_executable(gpu_capture
@@ -259,6 +284,7 @@ target_link_libraries(d3d11_triangle PRIVATE
   ${D3D11_LIB}
   ${DXGI_LIB}
   ${D3DCOMPILER_LIB}
+  ${DXGUID_LIB}
 )
 
 # Synthetic D3D12 target used by the capture end-to-end test; not registered
@@ -270,6 +296,7 @@ target_link_libraries(d3d12_triangle PRIVATE
   ${D3D12_LIB}
   ${DXGI_LIB}
   ${D3DCOMPILER_LIB}
+  ${DXGUID_LIB}
 )
 
 # Host-side Android adb control/deploy helpers (pure command plans plus an
@@ -467,6 +494,7 @@ if(BUILD_TESTING)
     perfcattle_gpu_capture
     ${D3D11_LIB}
     ${DXGI_LIB}
+    ${DXGUID_LIB}
     GTest::gtest_main
   )
   add_test(NAME test_d3d11_hooks COMMAND test_d3d11_hooks)
@@ -500,6 +528,7 @@ if(BUILD_TESTING)
     perfcattle_gpu_common
     ${D3D12_LIB}
     ${DXGI_LIB}
+    ${DXGUID_LIB}
     GTest::gtest_main
   )
   add_test(NAME test_d3d12_hooks COMMAND test_d3d12_hooks)
@@ -562,6 +591,7 @@ if(BUILD_TESTING)
   target_link_libraries(test_d3d11_e2e PRIVATE
     perfcattle_gpu_capture
     perfcattle_gpu_control
+    ${DXGUID_LIB}
     GTest::gtest_main
   )
   add_dependencies(test_d3d11_e2e
@@ -578,6 +608,7 @@ if(BUILD_TESTING)
   target_link_libraries(test_d3d12_e2e PRIVATE
     perfcattle_gpu_capture
     perfcattle_gpu_control
+    ${DXGUID_LIB}
     GTest::gtest_main
   )
   add_dependencies(test_d3d12_e2e

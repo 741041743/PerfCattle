@@ -112,6 +112,91 @@ function Find-Ninja {
     return $null
 }
 
+function Find-MsvcVcvars {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if ($env:PC_VCVARS) { [void]$candidates.Add($env:PC_VCVARS) }
+    if (${env:ProgramFiles(x86)}) {
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+            $previous = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $installations = @(& $vswhere -latest -products * -requires 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' -property installationPath 2>$null)
+            }
+            finally {
+                $ErrorActionPreference = $previous
+            }
+            foreach ($installation in $installations) {
+                $text = ([string]$installation).Trim()
+                if ([string]::IsNullOrWhiteSpace($text)) { continue }
+                [void]$candidates.Add((Join-Path $text 'VC\Auxiliary\Build\vcvars64.bat'))
+            }
+        }
+    }
+    foreach ($version in @('2022', '2019')) {
+        foreach ($edition in @('BuildTools', 'Community', 'Professional', 'Enterprise')) {
+            foreach ($root in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+                if ([string]::IsNullOrWhiteSpace($root)) { continue }
+                [void]$candidates.Add((Join-Path $root "Microsoft Visual Studio\$version\$edition\VC\Auxiliary\Build\vcvars64.bat"))
+            }
+        }
+    }
+    foreach ($candidate in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+    }
+    return $null
+}
+
+function Import-VcvarsEnvironment {
+    param([string]$VcvarsPath)
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $lines = @(& cmd.exe /c "`"$VcvarsPath`" >nul && set" 2>$null)
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($exitCode -ne 0) { return $false }
+    foreach ($line in $lines) {
+        $text = [string]$line
+        if ($text -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
+            [System.Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
+        }
+    }
+    return [bool](Get-Command -Name 'cl.exe' -CommandType Application -ErrorAction SilentlyContinue)
+}
+
+function Test-MsvcBuildCache {
+    param([string]$BuildDir)
+    $cacheFile = Join-Path $BuildDir 'CMakeCache.txt'
+    if (-not (Test-Path -LiteralPath $cacheFile -PathType Leaf)) { return $true }
+    try {
+        $cacheText = Get-Content -LiteralPath $cacheFile -Raw -ErrorAction Stop
+    }
+    catch {
+        return $false
+    }
+    return ($cacheText -match '(?m)^CMAKE_CXX_COMPILER:[^=]*=.*cl\.exe\s*$')
+}
+
+function Test-ZigBuildCache {
+    param([string]$BuildDir)
+    $cacheFile = Join-Path $BuildDir 'CMakeCache.txt'
+    if (-not (Test-Path -LiteralPath $cacheFile -PathType Leaf)) { return $true }
+    try {
+        $cacheText = Get-Content -LiteralPath $cacheFile -Raw -ErrorAction Stop
+    }
+    catch {
+        return $false
+    }
+    return ($cacheText -match '(?m)^CMAKE_CXX_COMPILER:[^=]*=.*zig-cxx')
+}
+
 function Find-Python {
     $candidates = New-Object System.Collections.Generic.List[string]
     if ($env:PC_PYTHON) { [void]$candidates.Add($env:PC_PYTHON) }
@@ -155,6 +240,26 @@ try {
         $zigCxx = Join-Path $RepoRoot 'scripts\zig-cxx.cmd'
         $nativeSource = Join-Path $RepoRoot 'native\gpu_engine'
 
+        $vcvars = Find-MsvcVcvars
+        $useMsvc = $false
+        if ($vcvars) {
+            $useMsvc = Import-VcvarsEnvironment -VcvarsPath $vcvars
+        }
+        if ($useMsvc) {
+            Write-Host "`n-- Native toolchain: MSVC (via $vcvars)"
+            if (-not (Test-MsvcBuildCache -BuildDir $NativeBuildDir)) {
+                Write-Host '   cleaning stale non-MSVC CMake cache'
+                Remove-Item -LiteralPath $NativeBuildDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        else {
+            Write-Host "`n-- Native toolchain: portable zig c++ fallback (MSVC unavailable)"
+            if (-not (Test-ZigBuildCache -BuildDir $NativeBuildDir)) {
+                Write-Host '   cleaning stale non-zig CMake cache'
+                Remove-Item -LiteralPath $NativeBuildDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
         New-Item -ItemType Directory -Force -Path $NativeBuildDir | Out-Null
         Write-Host "`n-- Configuring native GPU engine ($Configuration)"
         $configureArgs = @(
@@ -166,14 +271,15 @@ try {
             # clean/offline native builds independent of GoogleTest downloads.
             '-DBUILD_TESTING=OFF'
         )
-        $cacheFile = Join-Path $NativeBuildDir 'CMakeCache.txt'
-        if (-not (Test-Path -LiteralPath $cacheFile -PathType Leaf)) {
-            if (Test-Path -LiteralPath $zigCxx -PathType Leaf) {
-                $configureArgs += "-DCMAKE_CXX_COMPILER=$zigCxx"
-            }
-            if ($ninja) {
-                $configureArgs += "-DCMAKE_MAKE_PROGRAM=$ninja"
-            }
+        if ($useMsvc) {
+            $configureArgs += '-DCMAKE_CXX_COMPILER=cl'
+            $configureArgs += '-DCMAKE_C_COMPILER=cl'
+        }
+        elseif (Test-Path -LiteralPath $zigCxx -PathType Leaf) {
+            $configureArgs += "-DCMAKE_CXX_COMPILER=$zigCxx"
+        }
+        if ($ninja) {
+            $configureArgs += "-DCMAKE_MAKE_PROGRAM=$ninja"
         }
         $previous = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'

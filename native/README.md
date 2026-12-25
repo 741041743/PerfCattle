@@ -4,41 +4,69 @@ This directory contains the native C++ GPU engine (`native/gpu_engine/`) and its
 Windows toolchain documentation. The engine is built with CMake + Ninja and
 links against D3D11/D3D12/DXGI/D3DCompiler from the Windows SDK.
 
-## Verified installed toolchain (this development machine)
+## Toolchain (MSVC preferred, portable zig c++ fallback)
 
-The machine is **non-administrator** and does not have MSVC Build Tools
-installed. The Visual Studio Installer path from the original plan could not be
-used (UAC/admin rights are unavailable), so a portable toolchain under
-`D:\tools\pypi_tools` is used instead. This is the supported fallback on this
-machine; `scripts/check_native_toolchain.ps1` also detects and accepts a real
-MSVC installation (`cl.exe` + `link.exe` via PATH or vswhere) when present.
+MSVC Build Tools is installed on this development machine and is the preferred
+compiler. The portable toolchain under `D:\tools\pypi_tools` (CMake, Ninja,
+zig c++) remains available as a non-administrator fallback and is used
+automatically by `packaging/windows/build.ps1` when no MSVC installation is
+found. `scripts/check_native_toolchain.ps1` detects and prefers MSVC
+(`cl.exe` + `link.exe` via PATH or vswhere), and falls back to clang/g++/zig
+compilers when MSVC is absent.
 
 | Tool | Version | Absolute path |
 | --- | --- | --- |
+| MSVC Build Tools | VS 2022 17.14 / cl 14.44.35230 | `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools` (vcvars: `VC\Auxiliary\Build\vcvars64.bat`) |
 | CMake | 4.5.1 | `D:\tools\pypi_tools\cmake\data\bin\cmake.exe` |
 | Ninja | 1.13.2 | `D:\tools\pypi_tools\bin\ninja.exe` |
-| C++ compiler (zig c++) | zig 0.17.1 | `D:\tools\pypi_tools\ziglang\zig.exe` (invoked as `zig.exe c++`) |
-| Windows SDK | 10.0.22621.0 | Headers: `C:\Program Files (x86)\Windows Kits\10\Include\10.0.22621.0`; libs: `C:\Program Files (x86)\Windows Kits\10\Lib\10.0.22621.0\um\x64` |
+| C++ compiler fallback (zig c++) | zig 0.17.1 | `D:\tools\pypi_tools\ziglang\zig.exe` (invoked as `zig.exe c++`) |
+| Windows SDK | 10.0.26100.0 (also 10.0.22621.0) | Headers: `C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0`; libs: `...\Lib\10.0.26100.0\um\x64` |
 | Python (build environment) | 3.13.15 | `C:\Users\ASUS\AppData\Local\Programs\Python\Python313\python.exe` (minimum 3.10) |
 
 Notes:
 
+- CMake auto-detects the newest installed Windows SDK under
+  `C:/Program Files (x86)/Windows Kits/10/Lib/10.*/um/x64`; override with
+  `-DPC_WINSDK_LIB_DIR=<dir>` if needed.
+- With MSVC, `dxguid.lib` is linked into the D3D targets to supply `IID_*`
+  GUID definitions (MinGW headers inline them, so the GNU link is unchanged),
+  and the native binaries use the static CRT (`/MT`) so the portable package
+  needs no VC redistributable DLLs.
 - Do **not** use `D:\tools\pypi_tools\bin\cmake.exe`: it is a pip console-script
   stub that fails without `PYTHONPATH`. Always use
   `D:\tools\pypi_tools\cmake\data\bin\cmake.exe` (or add that directory to PATH).
-- `zig c++` can compile and link Windows C++ programs and consumes the Windows
-  SDK import libraries (`d3d11.lib`, `dxgi.lib`, `d3dcompiler.lib`) directly
-  from the SDK x64 lib directory.
+- `zig c++` (fallback) can compile and link Windows C++ programs and consumes
+  the Windows SDK import libraries (`d3d11.lib`, `dxgi.lib`, `d3dcompiler.lib`)
+  directly from the SDK x64 lib directory.
 - `native/toolchain/requirements.txt` records the same verified portable-tool
   versions as optional PyPI bootstrap documentation (`cmake==4.5.1`,
-  `ninja==1.13.2`, `ziglang==0.17.1`). It is not a required pip step and is not
-  needed on this machine because the tools are already on `D:`.
+  `ninja==1.13.2`, `ziglang==0.17.1`). It is not a required pip step.
 - Every CMake/Ninja/Python/compiler candidate is executed and version-checked
   before it is accepted; a candidate that exits non-zero, fails to run, has no
   recognized version banner, or is too old is skipped and the next candidate is
   tried. PATH candidates are tried first, then the known portable
   `D:\tools\pypi_tools` paths, so a broken earlier PATH entry (like the pip
   cmake stub) cannot shadow a working tool.
+
+## Build with MSVC
+
+`packaging/windows/build.ps1` imports `vcvars64.bat` automatically when MSVC
+is present. For a manual build from a **x64 Native Tools / Developer Command
+Prompt** (or after calling `vcvars64.bat`):
+
+```bat
+call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+cmake -S native/gpu_engine -B native/build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+      -DBUILD_TESTING=ON -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=D:/tools/third_party/googletest-1.15.2
+cmake --build native/build
+ctest --test-dir native/build --output-on-failure
+```
+
+With the Visual Studio generator instead of Ninja, binaries land in
+`native/build/<Config>/` (the Ninja layout above keeps `native/build/*.exe`).
+`build.ps1` removes a stale CMake cache automatically if the cached compiler
+does not match the selected toolchain. The zig fallback uses the same commands
+with `-DCMAKE_CXX_COMPILER=scripts/zig-cxx.cmd` (see `native/README.md`).
 
 ## Check the toolchain
 
@@ -49,13 +77,18 @@ powershell -ExecutionPolicy Bypass -File scripts/check_native_toolchain.ps1
 Expected output on this machine:
 
 ```text
-MSVC: unavailable (not found; fallback: zig c++ 0.17.1)
-Windows SDK: 10.0.22621.0
+MSVC: available (cl 14.44.35230)
+Windows SDK: 10.0.26100.0
 CMake: 4.5.1
 Ninja: 1.13.2
 Python: 3.13.15
+GoogleTest: D:\tools\third_party\googletest-1.15.2
 Toolchain: PASS
 ```
+
+On a non-administrator machine without MSVC the output instead shows
+`MSVC: unavailable (not found; fallback: zig c++ 0.17.1)` and still passes
+when the portable CMake/Ninja/zig toolchain is present.
 
 The script exits non-zero and prints `MISSING: ...` lines plus
 `Toolchain: FAIL` when CMake (< 3.25), Ninja (< 1.11), the Windows SDK D3D11

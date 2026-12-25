@@ -58,8 +58,10 @@ which is how the smoke test keeps artifacts out of the repository.
 * Python 3.13 with `PySide6-Essentials>=6.5` and `PyInstaller>=6`
   (`pip install -e ".[build]"`)
 * CMake >= 3.25, Ninja >= 1.11
-* A C++17 compiler: MSVC Build Tools **or** the portable zig wrapper
-  (`scripts/zig-cxx.cmd`, configured via `PC_ZIG`)
+* A C++17 compiler: **MSVC Build Tools preferred** (the script locates
+  `vcvars64.bat` via vswhere and builds with `cl` + Ninja + static CRT `/MT`),
+  with the portable zig wrapper (`scripts/zig-cxx.cmd`, configured via
+  `PC_ZIG`/`PC_VCVARS`) as the non-administrator fallback
 * Windows SDK 10 headers/libs for `d3d11`, `dxgi`, `d3dcompiler`
 * Optional: `scripts/check_native_toolchain.ps1` verifies all of the above
 * GoogleTest is only needed for native tests, not for packaging: `build.ps1`
@@ -88,12 +90,16 @@ Optional switches:
 | `-BuildAndroidLayer` | also build Android Vulkan + GLES/EGL layer/test APKs + layer `.so`s (requires NDK + SDK) and copy them to `dist/android/` |
 | `-Configuration <type>` | CMake build type (default `Release`) |
 
-Environment overrides used by the script: `PC_PYTHON`, `PC_CMAKE`, `PC_NINJA`.
+Environment overrides used by the script: `PC_PYTHON`, `PC_CMAKE`, `PC_NINJA`,
+`PC_VCVARS` (explicit `vcvars64.bat` path when MSVC is installed in a
+non-standard location).
 
 The script:
 
 1. runs `scripts/check_native_toolchain.ps1` (unless `-SkipNativeBuild`) and
-   configures/builds `native/gpu_engine` into `native/build`;
+   configures/builds `native/gpu_engine` into `native/build` using MSVC when
+   available (importing `vcvars64.bat`; a stale cache from the portable zig
+   toolchain is rebuilt automatically) or the zig fallback otherwise;
 2. runs `python -m PyInstaller packaging/windows/perfcattle.spec --noconfirm
    --clean --distpath dist --workpath packaging/windows/build`;
 3. verifies `dist/PerfCattle/PerfCattle.exe`, the five native engine artifacts

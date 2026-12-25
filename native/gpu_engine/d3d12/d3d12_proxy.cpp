@@ -385,7 +385,7 @@ void register_view_resource(D3D12_CPU_DESCRIPTOR_HANDLE handle,
   D3D12_RESOURCE_DESC desc{};
   bool have_desc = false;
   if (resource != nullptr) {
-    resource->GetDesc(&desc);
+    desc = resource->GetDesc();
     have_desc = true;
     if (format == DXGI_FORMAT_UNKNOWN) {
       format = desc.Format;
@@ -1066,8 +1066,7 @@ HRESULT STDMETHODCALLTYPE Hook_SwapChainGetBuffer(IDXGISwapChain* self,
                         ->QueryInterface(IID_ID3D12Resource,
                                          reinterpret_cast<void**>(&resource))) &&
           resource != nullptr) {
-        D3D12_RESOURCE_DESC desc{};
-        resource->GetDesc(&desc);
+        const D3D12_RESOURCE_DESC desc = resource->GetDesc();
         ResourceRecord record = make_resource_record_from_desc(desc);
         record.name = "backbuffer";
         record.details["swapchain"] = find_id_lockedless(self);
@@ -1364,8 +1363,7 @@ uint32_t d3d12_ensure_resource_for(ID3D12Resource* resource) {
   if (existing != 0u) {
     return existing;
   }
-  D3D12_RESOURCE_DESC desc{};
-  resource->GetDesc(&desc);
+  const D3D12_RESOURCE_DESC desc = resource->GetDesc();
   return global_d3d12_capture_state().register_resource(
       key, make_resource_record_from_desc(desc));
 }
