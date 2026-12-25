@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from perfcattle.desktop import icons
+from perfcattle.desktop import i18n, icons
 from perfcattle.desktop.model_utils import field as _field, format_size as _fmt_size
 from perfcattle.desktop.series_data import (
     METRIC_SPECS,
@@ -159,7 +159,12 @@ class AnalysisPage(QWidget):
         self.metric_combo.setObjectName("analysisMetricCombo")
         self.metric_combo.setMinimumWidth(190)
         for key, title, unit in METRIC_SPECS:
-            label = "{} ({})".format(title, unit) if unit else title
+            title_text = i18n.translate_text(title)
+            label = (
+                "{} ({})".format(title_text, unit)
+                if unit
+                else title_text
+            )
             self.metric_combo.addItem(label, key)
         toolbar.addWidget(self.metric_combo)
         toolbar_card.layout().addLayout(toolbar)
@@ -234,7 +239,7 @@ class AnalysisPage(QWidget):
         set_status_pill(self.status_label, text, status_state(text))
 
     def _log(self, message):
-        self.log_panel.append(message)
+        self.log_panel.append(i18n.translate_text(str(message)))
 
     def _pool(self):
         pool = getattr(self._service, "worker_pool", None)
@@ -497,7 +502,7 @@ class AnalysisPage(QWidget):
             events = item.get("events")
             values = [
                 str(item.get("name", "")),
-                _KIND_TITLES.get(kind, str(kind)),
+                i18n.translate_text(_KIND_TITLES.get(kind, str(kind))),
                 _fmt_size(item.get("size")),
                 str(events) if events is not None else "--",
             ]
@@ -535,6 +540,10 @@ class AnalysisPage(QWidget):
             suffix=suffix,
         )
 
+    def retranslate(self):
+        if self.current_report is not None:
+            self.render_metric()
+
     def render_metric(self):
         key = self.current_metric_key()
         _key, title, unit = metric_spec(key)
@@ -547,9 +556,12 @@ class AnalysisPage(QWidget):
         logs = _field(report, "logs", {}) or {}
         series = extract_metric(logs, key)
         scene = str(_field(report, "scene", "") or "")
-        self.chart.set_title("{} · {}".format(scene, title) if scene else title)
+        title_text = i18n.translate_text(title)
+        self.chart.set_title(
+            "{} · {}".format(scene, title_text) if scene else title_text
+        )
         self.chart.set_x_label("时间 (s)")
-        self.chart.set_y_label(unit or title)
+        self.chart.set_y_label(unit or title_text)
         self.chart.set_series(series)
         stats_map = {}
         for label, points in series:

@@ -22,6 +22,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
+from perfcattle.desktop import i18n
+
 #: Distinguishable series colours matched to the PerfCattle accent palette.
 SERIES_COLORS = (
     "#206bc4",
@@ -238,7 +240,9 @@ class LineChartWidget(QWidget):
                     title_rect,
                     Qt.AlignLeft | Qt.AlignVCenter,
                     QFontMetrics(title_font).elidedText(
-                        self._title, Qt.ElideRight, int(title_rect.width())
+                        i18n.translate_text(self._title),
+                        Qt.ElideRight,
+                        int(title_rect.width()),
                     ),
                 )
 
@@ -251,7 +255,9 @@ class LineChartWidget(QWidget):
                 legend_y = legend_bottom + 8.0
                 for index, (name, _points) in enumerate(self._series):
                     color = QColor(SERIES_COLORS[index % len(SERIES_COLORS)])
-                    label = name or "series {}".format(index + 1)
+                    label = i18n.translate_text(
+                        name or "series {}".format(index + 1)
+                    )
                     available = width - legend_x - 18
                     if available < 50:
                         break
@@ -285,7 +291,11 @@ class LineChartWidget(QWidget):
             if bounds is None:
                 painter.setPen(QColor("#8a94a6"))
                 painter.setFont(self.font())
-                painter.drawText(plot, Qt.AlignCenter, "暂无数据")
+                painter.drawText(
+                    plot,
+                    Qt.AlignCenter,
+                    i18n.translate_text("暂无数据"),
+                )
                 return
 
             xmin, xmax, ymin, ymax = bounds
@@ -347,7 +357,7 @@ class LineChartWidget(QWidget):
                 painter.drawText(
                     QRectF(plot.left(), height - 22, plot.width(), 18),
                     Qt.AlignHCenter | Qt.AlignVCenter,
-                    self._x_label,
+                    i18n.translate_text(self._x_label),
                 )
             if self._y_label:
                 painter.save()
@@ -357,7 +367,7 @@ class LineChartWidget(QWidget):
                 painter.drawText(
                     QRectF(-plot.height() / 2, -9, plot.height(), 18),
                     Qt.AlignCenter,
-                    self._y_label,
+                    i18n.translate_text(self._y_label),
                 )
                 painter.restore()
 

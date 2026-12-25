@@ -303,6 +303,16 @@ class DesktopService(QObject):
         self._require_open("ios_dependencies_install")
         return self._core.ios_dependencies_install(profile)
 
+    def logcat_command(self, platform, device, process=None, app_only=True, **kwargs):
+        self._require_open("logcat_command")
+        return self._core.logcat_command(
+            platform,
+            device,
+            process=process,
+            app_only=app_only,
+            **kwargs,
+        )
+
     def capture_unity_frame(self, frames=1, timeout=10):
         self._require_open("capture_unity_frame")
         return self._core.capture_unity_frame(frames=frames, timeout=timeout)

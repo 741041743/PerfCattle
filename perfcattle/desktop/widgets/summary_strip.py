@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from perfcattle.desktop import i18n
 from perfcattle.desktop.model_utils import field
 from perfcattle.desktop.series_data import (
     extract_metric,
@@ -80,6 +81,7 @@ class SummaryStrip(QWidget):
         self._layout.setSpacing(10)
         self.entries = []
         self._widgets = []
+        self._report = None
 
     def clear(self):
         while self._layout.count():
@@ -203,14 +205,26 @@ class SummaryStrip(QWidget):
 
     def set_report(self, report):
         self.clear()
+        self._report = report
         logs = field(report, "logs", {}) if report is not None else {}
         logs = logs if isinstance(logs, dict) else {}
-        self.entries = self._entries_for(logs)
+        raw_entries = self._entries_for(logs)
+        self.entries = [
+            (
+                glyph,
+                color,
+                i18n.translate_text(title),
+                value,
+                i18n.translate_text(subtitle),
+            )
+            for glyph, color, title, value, subtitle in raw_entries
+        ]
         if not self.entries:
             empty = QLabel("暂无指标数据", self)
             empty.setObjectName("summaryStripEmpty")
             empty.setAlignment(Qt.AlignCenter)
             empty.setMinimumHeight(54)
+            empty.setText(i18n.translate_text("暂无指标数据"))
             self._layout.addWidget(empty)
             self._widgets.append(empty)
             return
@@ -218,3 +232,7 @@ class SummaryStrip(QWidget):
             tile = self._tile(entry, self)
             self._layout.addWidget(tile, 1)
             self._widgets.append(tile)
+
+    def retranslate(self):
+        if self._report is not None:
+            self.set_report(self._report)

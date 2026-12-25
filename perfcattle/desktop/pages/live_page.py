@@ -30,7 +30,8 @@ from PySide6.QtWidgets import (
 
 from perfcattle.application.models import CaptureOptions, ReportData
 from perfcattle.core.settings_cache import ApmSettingsCache
-from perfcattle.desktop import icons
+from perfcattle.desktop import i18n
+from perfcattle.desktop import i18n, icons
 from perfcattle.desktop.theme import (
     COLORS,
     Card,
@@ -44,6 +45,7 @@ from perfcattle.desktop.theme import (
 from perfcattle.desktop.widgets.capture_detail import CaptureDetail
 from perfcattle.desktop.widgets.gpu_capture_detail import GpuCaptureDetail
 from perfcattle.desktop.widgets.log_panel import LogPanel
+from perfcattle.desktop.widgets.logcat_panel import LogcatController, LogcatPanel
 from perfcattle.desktop.widgets.metric_grid import METRIC_TITLES, MetricGrid
 from perfcattle.desktop.widgets.searchable_combo import SearchableComboBox
 from perfcattle.desktop.workers import ServiceWorker, format_exception
@@ -212,14 +214,22 @@ class LivePage(QWidget):
         self._ios_deps_poll_timer = QTimer(self)
         self._ios_deps_poll_timer.setInterval(1500)
         self._ios_deps_poll_timer.timeout.connect(self._poll_ios_deps_status)
+        self._logcat_command_in_flight = False
 
         self._build_ui()
+        self._logcat_controller = LogcatController(self)
+        self._logcat_controller.lineReceived.connect(self._on_logcat_line)
+        self._logcat_controller.errorOccurred.connect(
+            self._on_logcat_error
+        )
+        self._logcat_controller.finished.connect(self._on_logcat_finished)
         self._connect_controls()
         self._connect_service()
         self._apply_initial_platform()
         self._load_unity_settings()
         self._update_unity_controls()
         self._update_ios_deps_controls()
+        self._update_logcat_controls()
         self._set_running(False)
         self._set_status("就绪")
 
@@ -677,6 +687,11 @@ class LivePage(QWidget):
         self.log_panel.setMinimumHeight(190)
         root.addWidget(self.log_panel)
 
+        # --- Android logcat --------------------------------------------------
+        self.logcat_panel = LogcatPanel(content)
+        self.logcat_panel.setMinimumHeight(190)
+        root.addWidget(self.logcat_panel)
+
         scroll.setWidget(content)
 
     def _connect_controls(self):
@@ -694,6 +709,8 @@ class LivePage(QWidget):
         self.unity_capture_list.itemDoubleClicked.connect(
             self._open_unity_capture_item
         )
+        self.logcat_panel.startRequested.connect(self._start_logcat)
+        self.logcat_panel.stopRequested.connect(self._stop_logcat)
         self.gpu_browse_button.clicked.connect(self.browse_gpu_exe)
         self.gpu_capture_button.clicked.connect(self.gpu_capture)
         self.gpu_cancel_button.clicked.connect(self.cancel_gpu_capture)
@@ -854,6 +871,9 @@ class LivePage(QWidget):
     def _set_unity_status(self, text, state="idle"):
         set_status_pill(self.unity_status_label, text, state)
 
+    def _set_unity_hint(self, text):
+        self.unity_panel_hint.setText(i18n.translate_text(str(text or "")))
+
     def _load_thresholds(self, settings):
         result = {}
         for key, name in (
@@ -875,17 +895,18 @@ class LivePage(QWidget):
     def _update_metrics_summary(self, settings):
         toggles = _effective_metric_toggles(settings)
         titles = [
-            METRIC_TITLES.get(metric, metric)
+            i18n.translate_text(METRIC_TITLES.get(metric, metric))
             for metric, enabled in toggles.items()
             if enabled
         ]
         if _setting_enabled(settings, "collectUnity", False):
-            titles.append("Unity")
+            titles.append(i18n.tr("Unity", "Unity"))
         text = (
             "将采集: {}".format(" / ".join(titles))
             if titles
             else "未启用任何采集指标"
         )
+        text = i18n.translate_text(text)
         self.metrics_summary_label.setText(text)
         self.metrics_summary_label.setToolTip(text)
 
@@ -1097,6 +1118,9 @@ class LivePage(QWidget):
         else:
             self._update_unity_controls()
 
+    def retranslate(self):
+        self._update_metrics_summary(self._read_settings())
+
     def showEvent(self, event):  # noqa: N802 - Qt override
         super().showEvent(event)
         if not self._closed:
@@ -1188,7 +1212,7 @@ class LivePage(QWidget):
         set_status_pill(self.status_label, text, status_state(text))
 
     def _log(self, message):
-        self.log_panel.append(message)
+        self.log_panel.append(i18n.translate_text(str(message)))
 
     def _service_is_active(self):
         try:
@@ -1467,6 +1491,9 @@ class LivePage(QWidget):
         self._update_ios_deps_controls()
         if self.current_platform() == "iOS":
             self._maybe_check_ios_dependencies(force=True)
+        if self.current_platform() != "Android" and self._logcat_controller.is_running:
+            self._stop_logcat()
+        self._update_logcat_controls()
         self.refresh_devices()
 
     def refresh_packages(self):
@@ -1576,7 +1603,9 @@ class LivePage(QWidget):
     # ----------------------------------------------------- package/process UX
 
     def _set_process_status(self, text):
-        self.process_status_label.setText(str(text or ""))
+        self.process_status_label.setText(
+            i18n.translate_text(str(text or ""))
+        )
 
     def _cancel_process_poll(self):
         try:
@@ -2151,6 +2180,119 @@ class LivePage(QWidget):
         self._set_running(self._service_is_active())
         self._update_unity_controls()
 
+    # --------------------------------------------------------------- logcat
+
+    def _update_logcat_controls(self):
+        if not hasattr(self, "logcat_panel"):
+            return
+        android = self.current_platform() == "Android"
+        capable = self._service_supports("logcat_command")
+        running = self._logcat_controller.is_running
+        self.logcat_panel.setEnabled(android)
+        if not android:
+            self.logcat_panel.start_button.setEnabled(False)
+            self.logcat_panel.stop_button.setEnabled(False)
+            return
+        self.logcat_panel.start_button.setEnabled(
+            capable
+            and not running
+            and not self._logcat_command_in_flight
+        )
+        self.logcat_panel.stop_button.setEnabled(running)
+
+    def _start_logcat(self, app_only=True):
+        if self._reject_if_closed():
+            return
+        if self.current_platform() != "Android":
+            self._log("Logcat 仅支持 Android 平台")
+            self._set_status("Logcat 仅支持 Android 平台")
+            return
+        if self._logcat_command_in_flight:
+            return
+        if not self._service_supports("logcat_command"):
+            self._log("[错误] 当前服务不支持 Logcat")
+            self.logcat_panel.set_status("Logcat 不可用", "error")
+            return
+        device = self.current_device()
+        if not device:
+            self._log("请先选择设备")
+            self._set_status("请先选择设备")
+            return
+        process = self.selected_process() if app_only else None
+        self._logcat_command_in_flight = True
+        self.logcat_panel.start_button.setEnabled(False)
+        self.logcat_panel.set_status("正在启动 Logcat…", "busy")
+        service = self._service
+
+        def task():
+            return service.logcat_command(
+                "Android",
+                device,
+                process=process,
+                app_only=bool(app_only),
+            )
+
+        self._run_worker(
+            task,
+            on_result=self._on_logcat_command,
+            on_error=self._on_logcat_start_error,
+        )
+
+    def _on_logcat_command(self, command):
+        self._logcat_command_in_flight = False
+        if self._closed:
+            return
+        try:
+            self.logcat_panel.clear()
+            self._logcat_controller.start(command)
+            self.logcat_panel.set_running(True)
+            self._log("Logcat 已启动")
+        except Exception as exc:
+            self._logcat_controller.stop()
+            self.logcat_panel.set_running(False)
+            self.logcat_panel.set_status("Logcat 启动失败", "error")
+            self._log("[错误] Logcat 启动失败: {}".format(exc))
+        self._update_logcat_controls()
+
+    def _on_logcat_start_error(self, message):
+        self._logcat_command_in_flight = False
+        if self._closed:
+            return
+        self.logcat_panel.set_running(False)
+        self.logcat_panel.set_status("Logcat 启动失败", "error")
+        self._log("[错误] Logcat 启动失败: {}".format(message))
+        self._update_logcat_controls()
+
+    def _on_logcat_line(self, line):
+        if self._closed:
+            return
+        self.logcat_panel.append_line(line)
+
+    def _on_logcat_error(self, message):
+        if self._closed:
+            return
+        self.logcat_panel.append_error(message)
+        self.logcat_panel.set_status("Logcat 错误", "error")
+        self._log("[错误] Logcat: {}".format(message))
+
+    def _on_logcat_finished(self):
+        if self._closed:
+            return
+        if self.logcat_panel.is_running():
+            self.logcat_panel.set_running(False)
+            self.logcat_panel.set_status("Logcat 已停止", "idle")
+        self._update_logcat_controls()
+
+    def _stop_logcat(self):
+        if self._closed:
+            return
+        if self._logcat_controller.is_running:
+            self._log("停止 Logcat")
+        self._logcat_controller.stop()
+        self.logcat_panel.set_running(False)
+        self.logcat_panel.set_status("Logcat 已停止", "idle")
+        self._update_logcat_controls()
+
     # ------------------------------------------------------ unity session
 
     def _download_unity_helper(self):
@@ -2224,6 +2366,9 @@ class LivePage(QWidget):
         else:
             self.ios_deps_label.setText("尚未检查 iOS 采集依赖")
             self.ios_deps_button.setText("检查 iOS 依赖")
+        self.ios_deps_label.setText(
+            i18n.translate_text(self.ios_deps_label.text())
+        )
 
     def _maybe_check_ios_dependencies(self, force=False):
         ios = self.current_platform() == "iOS"
@@ -2427,7 +2572,7 @@ class LivePage(QWidget):
             device = self.current_device()
             package = self.selected_package()
             if not device or not package:
-                self.unity_panel_hint.setText(
+                self._set_unity_hint(
                     "请先选择设备和应用，Unity 连接会自动开始"
                 )
                 self.unity_stats_panel.setVisible(True)
@@ -2537,7 +2682,7 @@ class LivePage(QWidget):
             )
             self._set_unity_status("已连接 · {}".format(mode), "success")
             self.unity_stats_panel.setVisible(True)
-            self.unity_panel_hint.setText(
+            self._set_unity_hint(
                 "Unity 已连接，实时刷新游戏内指标；开始采集后写入报告"
             )
             self._start_unity_stats_timer()
@@ -2548,7 +2693,7 @@ class LivePage(QWidget):
         elif isinstance(result, dict) and result.get("arming"):
             self._set_unity_status("等待 Unity…", "busy")
             message = result.get("msg") or "游戏启动后会自动连接"
-            self.unity_panel_hint.setText("等待 Unity 连接：{}".format(message))
+            self._set_unity_hint("等待 Unity 连接：{}".format(message))
         else:
             message = (
                 result.get("msg")
@@ -2556,7 +2701,7 @@ class LivePage(QWidget):
                 else "Unity 连接失败"
             ) or "Unity 连接失败"
             self._set_unity_status("未连接", "idle")
-            self.unity_panel_hint.setText("Unity 未连接：{}".format(message))
+            self._set_unity_hint("Unity 未连接：{}".format(message))
             self._log("[提示] Unity 未连接: {}".format(message))
         self._update_unity_controls()
 
@@ -2569,7 +2714,7 @@ class LivePage(QWidget):
             self._update_unity_controls()
             return
         self._set_unity_status("连接失败", "error")
-        self.unity_panel_hint.setText("Unity 连接失败：{}".format(message))
+        self._set_unity_hint("Unity 连接失败：{}".format(message))
         self._log("[错误] Unity 连接失败: {}".format(message))
         self._update_unity_controls()
 
@@ -2646,7 +2791,7 @@ class LivePage(QWidget):
                 hint += " 未提供：{}".format(", ".join(str(m) for m in missing))
             if result.get("frame") is not None:
                 hint += " 当前帧：{}".format(result.get("frame"))
-            self.unity_panel_hint.setText(hint)
+            self._set_unity_hint(hint)
             if first:
                 self._log("Unity 面板已连接: {} {}".format(
                     mode, result.get("unity_version") or ""
@@ -2660,7 +2805,7 @@ class LivePage(QWidget):
                     self._set_unity_status("等待 Unity…", "busy")
                 reason = result.get("reason") if isinstance(result, dict) else ""
                 message = result.get("msg") if isinstance(result, dict) else ""
-                self.unity_panel_hint.setText(
+                self._set_unity_hint(
                     self._unity_stats_reason(reason, message or "")
                 )
             self._update_unity_controls()
@@ -2673,7 +2818,7 @@ class LivePage(QWidget):
             self._update_unity_controls()
             return
         if self.unity_switch.isChecked():
-            self.unity_panel_hint.setText(
+            self._set_unity_hint(
                 "Unity 状态读取失败：{}".format(message)
             )
 
@@ -2811,6 +2956,7 @@ class LivePage(QWidget):
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
+        i18n.apply_language(dialog)
         if dialog.exec() != QDialog.Accepted:
             return
         self._unity_deep_profiling = bool(deep.isChecked())
@@ -2988,6 +3134,7 @@ class LivePage(QWidget):
             if d in self._capture_dialogs:
                 self._capture_dialogs.remove(d)
 
+        i18n.apply_language(dialog)
         dialog.finished.connect(cleanup)
         dialog.show()
 
@@ -3399,6 +3546,10 @@ class LivePage(QWidget):
         except Exception:
             pass
         self._stop_unity_stats_timer()
+        try:
+            self._logcat_controller.stop()
+        except Exception:
+            pass
         event = self._gpu_cancel_event
         if event is not None:
             try:

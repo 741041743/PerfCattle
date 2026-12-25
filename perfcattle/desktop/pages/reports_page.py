@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from perfcattle.desktop import icons
+from perfcattle.desktop import i18n, icons
 from perfcattle.desktop.file_actions import open_in_file_manager
 from perfcattle.desktop.theme import (
     COLORS,
@@ -201,7 +201,7 @@ class ReportsPage(QWidget):
         set_status_pill(self.status_label, text, status_state(text))
 
     def _log(self, message):
-        self.log_panel.append(message)
+        self.log_panel.append(i18n.translate_text(str(message)))
 
     def _pool(self):
         pool = getattr(self._service, "worker_pool", None)

@@ -545,7 +545,7 @@ QLabel#logTitle {{
     font-weight: bold;
     color: {text_secondary};
 }}
-QPlainTextEdit#logText {{
+QPlainTextEdit#logText, QPlainTextEdit#logcatText {{
     background: #0f172a;
     color: #dbe4f0;
     border: none;
@@ -553,6 +553,20 @@ QPlainTextEdit#logText {{
     padding: 8px;
     selection-background-color: #334155;
     selection-color: #ffffff;
+}}
+QFrame#logcatCard {{
+    background: {surface};
+    border: 1px solid {border};
+    border-radius: 10px;
+}}
+QLabel#logcatTitle {{
+    font-size: 13px;
+    font-weight: bold;
+    color: {text_secondary};
+}}
+QLineEdit#logcatFilterEdit {{
+    padding: 4px 8px;
+    min-height: 16px;
 }}
 
 /* ---------- capture / report detail ---------- */
@@ -727,9 +741,11 @@ def set_variant(button, variant: str):
 
 
 def set_status_pill(label, text: str, state: str = "idle"):
+    from perfcattle.desktop import i18n
+
     label.setProperty("role", "statusPill")
     label.setProperty("state", state)
-    label.setText(str(text or ""))
+    label.setText(i18n.translate_text(str(text or "")))
     polish(label)
     return label
 

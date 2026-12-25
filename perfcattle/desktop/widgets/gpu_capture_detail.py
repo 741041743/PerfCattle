@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from perfcattle.desktop import i18n
 from perfcattle.desktop.model_utils import format_int as _fmt_int
 from perfcattle.gpu.schema import capture_thumbnail_info, summarize_capture
 from perfcattle.gpu.store import resolve_thumbnail_path
@@ -532,9 +533,11 @@ class GpuCaptureDetail(QWidget):
             resource_rows,
         )
         self.status_label.setText(
-            "GPU 抓帧 · {} · {} 事件 · {} 资源".format(
+            "{} · {} · {} · {}".format(
+                i18n.tr("GPU 抓帧", "GPU Capture"),
                 api if api not in (None, "") else _MISSING,
-                len(event_rows),
-                len(resource_rows),
+                i18n.tr("{} 事件", "{} events").format(len(event_rows)),
+                i18n.tr("{} 资源", "{} resources").format(len(resource_rows)),
             )
         )
+        i18n.apply_language(self)

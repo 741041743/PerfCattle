@@ -2457,6 +2457,45 @@ class PerfCattleService:
             logger.debug("iOS dependency install failed: %s", exc)
             return {"status": 0, "msg": str(exc)}
 
+    # ------------------------------------------------------------ logcat
+
+    def logcat_command(
+        self,
+        platform,
+        device,
+        process=None,
+        app_only=True,
+        *,
+        adb_path=None,
+        extra_args=(),
+    ):
+        """Build the ``adb logcat`` command for the selected Android target."""
+        platform = _validate_platform(platform)
+        if platform != Platform.Android:
+            raise ValueError("Logcat only supports Android")
+        device = _validate_device(device)
+        device_id = self._resolve_device_id(device, platform)
+        executable = str(adb_path or "").strip()
+        if not executable:
+            from perfcattle.core.adb_client import adb as adb_client
+
+            executable = str(getattr(adb_client, "adb_path", "") or "adb")
+        command = [
+            executable,
+            "-s",
+            str(device_id),
+            "logcat",
+            "-v",
+            "threadtime",
+        ]
+        pid = None
+        if app_only and process is not None and str(process).strip():
+            pid, _name = android_process(platform, str(process).strip())
+        if pid and str(pid).isdigit():
+            command.extend(["--pid", str(pid)])
+        command.extend(str(item) for item in (extra_args or ()))
+        return command
+
     # -------------------------------------------------------------- gpu
 
     def _bind_gpu_controller(self, controller):

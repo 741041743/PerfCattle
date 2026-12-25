@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from perfcattle.desktop import i18n
 from perfcattle.desktop.model_utils import format_int as _fmt_int
 from perfcattle.desktop.widgets.gpu_capture_detail import GpuCaptureDetail
 from perfcattle.gpu.schema import (
@@ -424,7 +425,7 @@ class CaptureDetail(QWidget):
         table.setObjectName("captureTable_{}".format(key))
         _fill_table(table, headers, rows)
         self.tables[key] = table
-        self.tabs.addTab(table, title)
+        self.tabs.addTab(table, i18n.translate_text(str(title)))
         return table
 
     def _set_loaded(self, kind, data, path=None):
@@ -446,10 +447,11 @@ class CaptureDetail(QWidget):
         labels = {"frame": "帧调试器", "memory": "内存快照", "gpu": "GPU 抓帧"}
         self.status_label.setText(
             "{} · {}".format(
-                labels.get(kind, kind),
-                self._name or "当前文档",
+                i18n.translate_text(labels.get(kind, kind)),
+                self._name or i18n.translate_text("当前文档"),
             )
         )
+        i18n.apply_language(self)
 
     # ------------------------------------------------------------------ frame
 

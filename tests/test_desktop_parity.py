@@ -935,3 +935,156 @@ def test_metric_grid_sparkline_history_and_reset():
     card.close()
     gpu_card.close()
     grid.close()
+
+
+class _LogcatCore(_Core):
+    def __init__(self):
+        super().__init__()
+        self.logcat_calls = []
+
+    def logcat_command(self, platform, device, process=None, app_only=True, **kwargs):
+        import sys
+
+        self.logcat_calls.append((platform, device, process, app_only))
+        return [
+            sys.executable,
+            "-u",
+            "-c",
+            "import time\n"
+            "print('hello-logcat', flush=True)\n"
+            "print('ERROR boom', flush=True)\n"
+            "time.sleep(20)",
+        ]
+
+
+def test_live_page_logcat_start_filter_clear_and_stop(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        ApmSettingsCache, "CACHE_PATH", str(tmp_path / "apm_settings.json")
+    )
+    ApmSettingsCache.save_all(_settings_values())
+    core = _LogcatCore()
+    page, service = _make_page(tmp_path, monkeypatch, core)
+    try:
+        panel = page.logcat_panel
+        assert panel.start_button.isEnabled()
+        panel.filter_edit.setText("ERROR")
+        panel.start_button.click()
+        assert _wait_until(
+            lambda: core.logcat_calls
+            and "ERROR boom" in panel.text()
+            and "hello-logcat" not in panel.text()
+        )
+        assert core.logcat_calls == [
+            ("Android", "serial-1", "100:com.demo.game:main", True)
+        ]
+        panel.filter_edit.clear()
+        assert _wait_until(
+            lambda: "hello-logcat" in panel.text()
+            and "ERROR boom" in panel.text()
+        )
+        panel.copy_button.click()
+        app = QApplication.instance()
+        assert "hello-logcat" in app.clipboard().text()
+        panel.clear_button.click()
+        assert panel.text() == ""
+        panel.stop_button.click()
+        assert _wait_until(lambda: not panel.stop_button.isEnabled())
+        assert "Logcat 已停止" in panel.status_label.text()
+        assert panel.start_button.isEnabled()
+    finally:
+        page.close()
+
+
+def test_i18n_roundtrip_widget_tree_and_status_pill():
+    from PySide6.QtWidgets import (
+        QComboBox,
+        QLabel,
+        QPushButton,
+        QTableWidget,
+        QTabWidget,
+    )
+
+    from perfcattle.desktop import i18n
+    from perfcattle.desktop.theme import set_status_pill
+
+    label = QLabel("实时采集")
+    button = QPushButton("开始采集")
+    tabs = QTabWidget()
+    tabs.addTab(QLabel("x"), "基础")
+    combo = QComboBox()
+    combo.addItems(["中文", "English"])
+    table = QTableWidget(1, 2)
+    table.setHorizontalHeaderLabels(["场景", "应用"])
+    status = QLabel("就绪")
+    try:
+        i18n.set_language("en")
+        for widget in (label, button, tabs, combo, table, status):
+            i18n.apply_language(widget)
+        set_status_pill(status, "就绪")
+        assert label.text() == "Live Capture"
+        assert button.text() == "Start Capture"
+        assert tabs.tabText(0) == "General"
+        assert combo.itemText(0) == "Chinese"
+        assert table.horizontalHeaderItem(0).text() == "Scene"
+        assert status.text() == "Ready"
+        assert i18n.translate_text("发现 2 个设备") == "Found 2 device(s)"
+        assert i18n.translate_text("时间范围: 0.00 – 6.00 秒") == (
+            "Range: 0.00 – 6.00 s"
+        )
+
+        i18n.set_language("cn")
+        for widget in (label, button, tabs, combo, table, status):
+            i18n.apply_language(widget)
+        set_status_pill(status, "就绪")
+        assert label.text() == "实时采集"
+        assert button.text() == "开始采集"
+        assert tabs.tabText(0) == "基础"
+        assert combo.itemText(0) == "中文"
+        assert table.horizontalHeaderItem(0).text() == "场景"
+        assert status.text() == "就绪"
+    finally:
+        i18n.set_language("cn")
+
+
+def test_main_window_switches_language_via_settings(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QLabel
+
+    from perfcattle.desktop import i18n
+    from perfcattle.desktop.main_window import MainWindow
+
+    settings_path = tmp_path / "apm_settings.json"
+    selection_path = tmp_path / "apm_selection.json"
+    monkeypatch.setattr(ApmSettingsCache, "CACHE_PATH", str(settings_path))
+    monkeypatch.setattr(
+        ApmSelectionCache, "CACHE_PATH", str(selection_path)
+    )
+    ApmSettingsCache.save_all(_settings_values(language="en"))
+    core = _Core()
+    window = MainWindow(_Service(core))
+    try:
+        i18n.set_language("en")
+        i18n.apply_language(window)
+        assert window.nav_list.item(0).text() == "Live Capture"
+        assert window.settings_page.tabs.tabText(0) == "General"
+        assert window.statusBar().currentMessage() == "Ready"
+        labels = [
+            label.text()
+            for label in window.live_page.findChildren(QLabel)
+        ]
+        assert "Live Capture" in labels
+        assert "采集目标" not in labels
+
+        window.settings_page.language_combo.setCurrentIndex(
+            window.settings_page.language_combo.findData("cn")
+        )
+        assert window.settings_page.save() is True
+        assert window.nav_list.item(0).text() == "实时采集"
+        assert window.settings_page.tabs.tabText(0) == "基础"
+        labels = [
+            label.text()
+            for label in window.live_page.findChildren(QLabel)
+        ]
+        assert "实时采集" in labels
+    finally:
+        window.close()
+        i18n.set_language("cn")

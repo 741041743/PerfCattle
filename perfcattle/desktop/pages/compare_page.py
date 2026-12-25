@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from perfcattle.desktop import icons
+from perfcattle.desktop import i18n, icons
 from perfcattle.desktop.model_utils import field as _field
 from perfcattle.desktop.series_data import (
     METRIC_SPECS,
@@ -106,7 +106,12 @@ class ComparePage(QWidget):
         self.metric_combo.setObjectName("compareMetricCombo")
         self.metric_combo.setMinimumWidth(200)
         for key, title, unit in METRIC_SPECS:
-            label = "{} ({})".format(title, unit) if unit else title
+            title_text = i18n.translate_text(title)
+            label = (
+                "{} ({})".format(title_text, unit)
+                if unit
+                else title_text
+            )
             self.metric_combo.addItem(label, key)
         toolbar.addWidget(self.metric_combo)
         self.compare_button = QPushButton(
@@ -240,7 +245,7 @@ class ComparePage(QWidget):
         set_status_pill(self.status_label, text, status_state(text))
 
     def _log(self, message):
-        self.log_panel.append(message)
+        self.log_panel.append(i18n.translate_text(str(message)))
 
     def _pool(self):
         pool = getattr(self._service, "worker_pool", None)
@@ -539,6 +544,10 @@ class ComparePage(QWidget):
         if self._reports:
             self._render_compare()
 
+    def retranslate(self):
+        if self._reports:
+            self._render_compare()
+
     def _render_compare(self):
         key = self.current_metric_key()
         _key, title, unit = metric_spec(key)
@@ -563,7 +572,7 @@ class ComparePage(QWidget):
                 rows.append(
                     [
                         scene,
-                        label,
+                        i18n.translate_text(label),
                         str(stats["count"]),
                         format_number(stats["min"]),
                         format_number(stats["max"]),
@@ -586,9 +595,12 @@ class ComparePage(QWidget):
                 return
 
         self.stats = stats_map
-        self.chart.set_title("对比 · {}".format(title))
+        title_text = i18n.translate_text(title)
+        self.chart.set_title(
+            i18n.translate_text("对比 · {}".format(title_text))
+        )
         self.chart.set_x_label("时间 (s)")
-        self.chart.set_y_label(unit or title)
+        self.chart.set_y_label(unit or title_text)
         self.chart.set_series(chart_series)
         self.table.setRowCount(len(rows))
         for row_index, row in enumerate(rows):

@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 
 from perfcattle.core.selection_cache import ApmSelectionCache
 from perfcattle.core.settings_cache import ApmSettingsCache
-from perfcattle.desktop import icons
+from perfcattle.desktop import i18n, icons
 from perfcattle.desktop.theme import (
     COLORS,
     PageHeader,
@@ -405,7 +405,9 @@ class SettingsPage(QWidget):
             from perfcattle.core.runtime_paths import report_dir as runtime_report_dir
 
             report_dir = str(runtime_report_dir())
-        self.report_dir_label.setText("报告目录: {}".format(report_dir))
+        self.report_dir_label.setText(
+            i18n.translate_text("报告目录: {}".format(report_dir))
+        )
 
     def _defaults(self):
         defaults = dict(ApmSettingsCache.DEFAULTS)
@@ -476,7 +478,9 @@ class SettingsPage(QWidget):
             logger.warning("load desktop selection cache failed: %s", exc)
         self.selections = data
         if not data:
-            self.selection_label.setText("暂无已保存选择")
+            self.selection_label.setText(
+                i18n.translate_text("暂无已保存选择")
+            )
             return
         lines = []
         for platform in sorted(data.keys()):

@@ -19,7 +19,8 @@ from PySide6.QtWidgets import (
 )
 
 from perfcattle import __version__
-from perfcattle.desktop import icons
+from perfcattle.core.settings_cache import ApmSettingsCache
+from perfcattle.desktop import i18n, icons
 from perfcattle.desktop.pages.analysis_page import AnalysisPage
 from perfcattle.desktop.pages.compare_page import ComparePage
 from perfcattle.desktop.pages.live_page import LivePage
@@ -48,6 +49,11 @@ class MainWindow(QMainWindow):
             apply_theme(app)
         self.service = service if service is not None else DesktopService()
         self._closed = False
+        try:
+            settings = ApmSettingsCache.load() or {}
+        except Exception:
+            settings = {}
+        i18n.set_language(settings.get("language", "cn"))
 
         self.setWindowTitle("性能牛 PerfCattle")
         self.setWindowIcon(QIcon(icons.brand_logo(64)))
@@ -101,7 +107,10 @@ class MainWindow(QMainWindow):
         top_layout.addWidget(self.nav_list)
         top_layout.addStretch(1)
 
-        version_pill = QLabel("桌面版  v{}".format(__version__), top_bar)
+        version_pill = QLabel(
+            i18n.tr("桌面版  v{}", "Desktop  v{}").format(__version__),
+            top_bar,
+        )
         version_pill.setProperty("role", "pill")
         top_layout.addWidget(version_pill)
 
@@ -141,8 +150,9 @@ class MainWindow(QMainWindow):
 
         self.nav_list.currentRowChanged.connect(self._on_nav_changed)
         self.nav_list.setCurrentRow(0)
-        self.statusBar().showMessage("就绪")
+        self.statusBar().showMessage(i18n.translate_text("就绪"))
         self.statusBar().setSizeGripEnabled(False)
+        i18n.apply_language(self)
         error_signal = getattr(self.service, "errorOccurred", None)
         if error_signal is not None:
             try:
@@ -162,9 +172,44 @@ class MainWindow(QMainWindow):
         self.live_page.openSettingsRequested.connect(
             lambda: self.nav_list.setCurrentRow(4)
         )
-        self.settings_page.settingsSaved.connect(
-            self.live_page.apply_saved_settings
-        )
+        self.settings_page.settingsSaved.connect(self._on_settings_saved)
+
+    def _on_settings_saved(self, values=None):
+        self.live_page.apply_saved_settings(values)
+        language = values.get("language") if isinstance(values, dict) else None
+        if not language:
+            try:
+                settings = ApmSettingsCache.load() or {}
+                language = settings.get("language")
+            except Exception:
+                language = None
+        old_language = i18n.current_language()
+        new_language = i18n.set_language(language)
+        if new_language != old_language:
+            i18n.apply_language(self)
+            self.statusBar().showMessage(
+                i18n.translate_text("界面语言已切换"), 5000
+            )
+
+    def retranslate(self):
+        self.setWindowTitle(i18n.translate_text("性能牛 PerfCattle"))
+        widths = []
+        for index in range(self.nav_list.count()):
+            item = self.nav_list.item(index)
+            if item is None:
+                continue
+            text = item.text()
+            width = max(
+                120,
+                self.nav_list.fontMetrics().horizontalAdvance(text) + 88,
+            )
+            item.setSizeHint(QSize(width, 36))
+            widths.append(width)
+        if widths:
+            self.nav_list.setFixedWidth(sum(widths) + 5 * 4 + 12)
+        message = self.statusBar().currentMessage()
+        if message:
+            self.statusBar().showMessage(i18n.translate_text(message))
 
     def _open_analysis_for_scene(self, scene):
         # Queue the scene before switching so the initial report list load

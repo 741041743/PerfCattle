@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from perfcattle.application.models import ReportData
-from perfcattle.desktop import icons
+from perfcattle.desktop import i18n, icons
 from perfcattle.desktop.model_utils import field as _field, format_size as _fmt_size
 from perfcattle.desktop.file_actions import open_in_file_manager
 from perfcattle.desktop.series_data import log_point_counts
@@ -224,8 +224,15 @@ class ReportDetailPage(QWidget):
         text = str(text)
         set_status_pill(self.status_label, text, status_state(text))
 
+    def retranslate(self):
+        if self.log_counts:
+            for row, (title, _count) in enumerate(self.log_counts):
+                item = self.log_table.item(row, 0)
+                if item is not None:
+                    item.setText(i18n.translate_text(str(title)))
+
     def _log(self, message):
-        self.log_panel.append(message)
+        self.log_panel.append(i18n.translate_text(str(message)))
 
     def _pool(self):
         pool = getattr(self._service, "worker_pool", None)
@@ -333,7 +340,9 @@ class ReportDetailPage(QWidget):
             for label, value in fields
         ]
         parts.append("时间范围: {}".format(range_text))
-        self.meta_label.setText("  |  ".join(parts))
+        self.meta_label.setText(
+            i18n.translate_text("  |  ".join(parts))
+        )
         self.summary_strip.set_report(report)
         self.analyze_button.setEnabled(bool(str(_field(report, "scene", "") or "").strip()))
 
@@ -347,7 +356,9 @@ class ReportDetailPage(QWidget):
         self.log_table.clearContents()
         self.log_table.setRowCount(len(counts))
         for row, (title, count) in enumerate(counts):
-            self.log_table.setItem(row, 0, QTableWidgetItem(str(title)))
+            self.log_table.setItem(
+                row, 0, QTableWidgetItem(i18n.translate_text(str(title)))
+            )
             self.log_table.setItem(row, 1, QTableWidgetItem(str(count)))
         self.log_table.resizeColumnToContents(0)
 
@@ -364,8 +375,11 @@ class ReportDetailPage(QWidget):
                     continue
                 kind = str(_field(entry, "kind", "") or "other")
                 size = _field(entry, "size", None)
+                kind_title = i18n.translate_text(
+                    _CAPTURE_KIND_TITLES.get(kind, kind)
+                )
                 label = "{} · {} · {}".format(
-                    name, _CAPTURE_KIND_TITLES.get(kind, kind), _fmt_size(size)
+                    name, kind_title, _fmt_size(size)
                 )
                 item = QListWidgetItem(label)
                 item.setData(Qt.UserRole, name)

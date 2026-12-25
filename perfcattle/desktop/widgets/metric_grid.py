@@ -6,6 +6,7 @@ import math
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QGridLayout, QLabel, QSizePolicy, QWidget
 
+from perfcattle.desktop import i18n
 from perfcattle.desktop.theme import COLORS, METRIC_BADGES
 
 from .metric_card import MetricCard
@@ -471,7 +472,9 @@ class MetricGrid(QWidget):
         card = self.cards.get(name)
         if card is None:
             columns = self._columns or self.COLUMNS
-            card = MetricCard(METRIC_TITLES.get(name, str(name)), self)
+            card = MetricCard(
+                i18n.translate_text(METRIC_TITLES.get(name, str(name))), self
+            )
             glyph, color = METRIC_BADGES.get(
                 name, ("".join(ch for ch in str(name)[:3]).upper() or "M", COLORS["primary"])
             )
@@ -481,7 +484,11 @@ class MetricGrid(QWidget):
             self._layout_cards(columns)
             self.placeholder.hide()
         value, unit, subtitle = format_metric(name, values)
-        card.set_value(value, unit, subtitle=subtitle)
+        card.set_value(
+            i18n.translate_text(value),
+            unit,
+            subtitle=i18n.translate_text(subtitle),
+        )
         number = _trend_value(name, values)
         if number is not None:
             history = self._history.setdefault(name, [])
