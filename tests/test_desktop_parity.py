@@ -1,0 +1,656 @@
+# -*- coding: utf-8 -*-
+"""Desktop parity tests: settings-driven capture, Unity Profiler flow, thresholds."""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import time
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QObject, QThreadPool, Signal
+from PySide6.QtWidgets import QApplication
+
+from perfcattle.application import DeviceInfo, ReportInfo, SessionInfo, TargetInfo
+from perfcattle.core.settings_cache import ApmSettingsCache
+from perfcattle.desktop.pages.live_page import LivePage
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _qapp():
+    app = QApplication.instance() or QApplication([])
+    yield app
+
+
+def _wait_until(predicate, timeout=3.0):
+    app = QApplication.instance()
+    deadline = time.monotonic() + timeout
+    while True:
+        app.processEvents()
+        if predicate():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.002)
+
+
+class _Core:
+    def __init__(self):
+        self.is_running = False
+        self.is_stopping = False
+        self.start_options = []
+        self.stop_calls = 0
+        self.select_calls = []
+        self.save_calls = []
+        self.selection_cache = {}
+        self.devices = [
+            DeviceInfo(
+                device_id="serial-1",
+                platform="Android",
+                name="Pixel 7",
+                display_name="serial-1(Pixel 7)",
+            )
+        ]
+        self.packages = ["com.demo.game"]
+        self.processes = ["100:com.demo.game:main"]
+        self.is_closed = False
+
+    def subscribe(self, callback):
+        return lambda: None
+
+    def list_devices(self, platform):
+        return list(self.devices)
+
+    def list_packages(self, platform, device):
+        return list(self.packages)
+
+    def list_processes(self, platform, device, package, **kwargs):
+        return list(self.processes)
+
+    def load_selection(self):
+        return copy.deepcopy(self.selection_cache)
+
+    def save_selection(
+        self,
+        platform,
+        device,
+        package_name=None,
+        process_name=None,
+        ios_targets=None,
+    ):
+        self.save_calls.append(
+            {
+                "platform": platform,
+                "device": device,
+                "package_name": package_name,
+                "process_name": process_name,
+                "ios_targets": ios_targets,
+            }
+        )
+        platform_cache = self.selection_cache.setdefault(platform, {})
+        devices = platform_cache.setdefault("devices", {})
+        entry = devices.setdefault(device, {})
+        if package_name is not None:
+            entry["packageName"] = str(package_name).strip()
+        if process_name is not None:
+            entry["processName"] = str(process_name).strip()
+        if ios_targets is not None:
+            entry["iosTargets"] = dict(ios_targets)
+        platform_cache["lastDevice"] = device
+        return self.selection_cache
+
+    def select_target(self, platform, device, package, process=None, **kwargs):
+        self.select_calls.append(
+            {
+                "platform": platform,
+                "device": device,
+                "package": package,
+                "process": process,
+            }
+        )
+        return TargetInfo(
+            platform=platform,
+            device=device,
+            device_id=device,
+            package=package,
+            process=process,
+        )
+
+    def start_apm(self, options):
+        self.start_options.append(options)
+        self.is_running = True
+        return SessionInfo(
+            platform=options.platform,
+            device=options.device,
+            package=options.package,
+            process=options.process,
+            running=True,
+        )
+
+    def stop_apm(self):
+        self.stop_calls += 1
+        self.is_running = False
+        return ReportInfo(scene="scene-1")
+
+
+class _UnityCore(_Core):
+    def __init__(self, report_dir=""):
+        super().__init__()
+        self.report_dir = report_dir
+        self.unity_calls = []
+        self.arm_result = {
+            "status": 1,
+            "available": True,
+            "arming": False,
+            "mode": "protocol",
+            "unity_version": "2022.3.62f2",
+            "recording": False,
+        }
+        self.wait_result = dict(self.arm_result)
+        self.start_result = dict(self.arm_result, recording=True)
+        self.stats_result = {
+            "status": 1,
+            "available": True,
+            "recording": True,
+            "mode": "protocol",
+            "unity_version": "2022.3.62f2",
+            "values": {"cpu_frame_ms": 16.2, "draw_calls": 300},
+            "frame": 42,
+        }
+        self.snapshot_result = {
+            "status": 1,
+            "name": "memory_1.snap",
+            "size": 2 * 1024 * 1024,
+        }
+        self.frame_result = {
+            "status": 1,
+            "name": "frame_debugger_1.frame-debugger.json",
+            "frames": 1,
+            "event_count": 12,
+        }
+        self.capture_rows = {
+            "memory": [
+                {
+                    "scene": "unity_1",
+                    "name": "memory_1.snap",
+                    "kind": "memory",
+                    "captured_at": "2026-12-25 10:00:00",
+                    "app": "com.demo.game",
+                    "size": 2048,
+                }
+            ],
+            "frame": [],
+        }
+
+    def unity_arm(
+        self,
+        platform,
+        device,
+        package,
+        process=None,
+        deep_profiling=False,
+        areas=None,
+        record=False,
+        fresh=False,
+    ):
+        self.unity_calls.append(
+            (
+                "arm",
+                platform,
+                device,
+                package,
+                process,
+                deep_profiling,
+                areas,
+                record,
+                fresh,
+            )
+        )
+        return dict(self.arm_result, recording=bool(record))
+
+    def unity_wait(
+        self,
+        platform,
+        device,
+        package,
+        process=None,
+        deep_profiling=False,
+        areas=None,
+        record=False,
+        fresh=False,
+        timeout=15.0,
+    ):
+        self.unity_calls.append(
+            ("wait", platform, device, package, process, record, fresh, timeout)
+        )
+        return dict(self.wait_result)
+
+    def unity_start(
+        self,
+        platform,
+        device,
+        package,
+        process=None,
+        deep_profiling=False,
+        areas=None,
+        record=True,
+    ):
+        self.unity_calls.append(
+            ("start", platform, device, package, process, record)
+        )
+        return dict(self.start_result)
+
+    def unity_stop(self):
+        self.unity_calls.append(("stop",))
+        return {"status": 1}
+
+    def unity_disarm(self, stop=False, discard=False, idle_only=False):
+        self.unity_calls.append(("disarm", stop, discard, idle_only))
+        return {"status": 1, "available": False}
+
+    def unity_options(self, deep_profiling=None, areas=None):
+        self.unity_calls.append(("options", deep_profiling, areas))
+        return {"status": 1}
+
+    def unity_stats(self):
+        self.unity_calls.append(("stats",))
+        return dict(self.stats_result)
+
+    def unity_snapshot(self, flags=None):
+        self.unity_calls.append(("snapshot", flags))
+        return dict(self.snapshot_result)
+
+    def unity_versions(self):
+        return {
+            "status": 1,
+            "areas": [
+                {"name": "CPU", "label": "CPU Usage", "default_enabled": True},
+                {"name": "GPU", "label": "GPU Usage", "default_enabled": True},
+            ],
+            "default_areas": ["CPU", "GPU"],
+        }
+
+    def list_unity_captures(self, kind):
+        self.unity_calls.append(("list_captures", kind))
+        return list(self.capture_rows.get(kind, []))
+
+    def load_unity_capture(self, scene, name):
+        self.unity_calls.append(("load_capture", scene, name))
+        return {
+            "scene": scene,
+            "name": name,
+            "kind": "memory",
+            "data": {"memory_stats": {}, "captures": []},
+            "report_dir": self.report_dir,
+        }
+
+    def capture_unity_frame(self, frames=1, timeout=10):
+        self.unity_calls.append(("frame", frames, timeout))
+        return dict(self.frame_result)
+
+
+class _Service(QObject):
+    eventReceived = Signal(object)
+    errorOccurred = Signal(str)
+
+    def __init__(self, core):
+        super().__init__()
+        self.core = core
+        self.worker_pool = QThreadPool()
+        self.worker_pool.setMaxThreadCount(4)
+        self.is_closed = False
+
+    @property
+    def is_active(self):
+        return bool(self.core.is_running or self.core.is_stopping)
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        core = self.__dict__.get("core")
+        if core is not None and hasattr(core, name):
+            return getattr(core, name)
+        raise AttributeError(name)
+
+    def close(self):
+        self.is_closed = True
+
+
+def _settings_values(**overrides):
+    values = {
+        "collectCpu": "1",
+        "collectMemory": "1",
+        "collectNetwork": "1",
+        "collectNetworkWifi": "1",
+        "collectFileIO": "1",
+        "collectFps": "1",
+        "collectFpsSurfaceView": "1",
+        "collectRecordScreen": "0",
+        "collectGpu": "1",
+        "collectGpuStats": "0",
+        "collectBattery": "0",
+        "collectMemoryDetail": "0",
+        "collectThermal": "0",
+        "collectCpuCore": "0",
+        "collectDisk": "0",
+        "collectEnergy": "0",
+        "collectUnity": "0",
+        "duration": 0,
+        "recordMaxSize": "720",
+        "recordMaxFps": "60",
+        "recordVideoBitRate": "4M",
+        "recordNoAudio": "1",
+        "cpuWarning": 0,
+        "memWarning": 0,
+        "fpsWarning": 0,
+        "gpuWarning": 0,
+        "unityDeepProfiling": "0",
+        "unityAreas": "",
+    }
+    values.update(overrides)
+    return values
+
+
+def _make_page(tmp_path, monkeypatch, core):
+    monkeypatch.setattr(
+        ApmSettingsCache, "CACHE_PATH", str(tmp_path / "apm_settings.json")
+    )
+    service = _Service(core)
+    page = LivePage(service)
+    page.refresh_devices()
+    assert _wait_until(
+        lambda: page.device_combo.count() > 0 and page.package_combo.count() > 0
+    )
+    if page.package_combo.currentText() != "com.demo.game":
+        page.package_combo.setEditText("com.demo.game")
+        page._on_package_editing_finished()
+    assert _wait_until(lambda: page.process_combo.count() > 0)
+    return page, service
+
+
+def test_live_page_settings_drive_capture_options_duration_and_thresholds(
+    tmp_path, monkeypatch
+):
+    values = _settings_values(
+        collectCpu="1",
+        collectMemory="1",
+        collectFps="1",
+        collectGpu="0",
+        collectNetwork="0",
+        collectFileIO="0",
+        collectGpuStats="1",
+        collectBattery="1",
+        collectDisk="1",
+        collectMemoryDetail="1",
+        collectThermal="1",
+        collectCpuCore="1",
+        collectNetworkWifi="0",
+        collectFpsSurfaceView="0",
+        collectRecordScreen="1",
+        duration=5,
+        recordMaxSize="1080",
+        recordMaxFps="30",
+        recordVideoBitRate="6M",
+        recordNoAudio="0",
+        cpuWarning=80,
+        memWarning=900,
+        fpsWarning=30,
+        gpuWarning=70,
+    )
+    monkeypatch.setattr(
+        ApmSettingsCache, "CACHE_PATH", str(tmp_path / "apm_settings.json")
+    )
+    ApmSettingsCache.save_all(values)
+    core = _Core()
+    page, service = _make_page(tmp_path, monkeypatch, core)
+    try:
+        summary = page.metrics_summary_label.text()
+        assert "CPU" in summary and "GPU 状态" in summary
+        assert "网络" not in summary
+        assert page._thresholds == {"cpu": 80, "memory": 900, "fps": 30, "gpu": 70}
+
+        page._on_event(
+            {
+                "kind": "metric",
+                "payload": {
+                    "metric": "cpu",
+                    "values": {"appCpuRate": 85.0, "systemCpuRate": 95.0},
+                },
+            }
+        )
+        card = page.metric_grid.card("cpu")
+        assert card is not None and card.warning is True
+        assert "超过告警阈值 80%" in card.toolTip()
+        page._on_event(
+            {
+                "kind": "metric",
+                "payload": {
+                    "metric": "cpu",
+                    "values": {"appCpuRate": 25.0, "systemCpuRate": 40.0},
+                },
+            }
+        )
+        assert card.warning is False
+        page._on_event(
+            {
+                "kind": "metric",
+                "payload": {"metric": "fps", "values": {"fps": 25.0, "jank": 0}},
+            }
+        )
+        assert page.metric_grid.card("fps").warning is True
+
+        page.start_capture()
+        assert _wait_until(lambda: len(core.start_options) == 1)
+        options = core.start_options[0]
+        assert options.metrics["cpu"] is True
+        assert options.metrics["gpu"] is False
+        assert options.metrics["network"] is False
+        assert options.metrics["file_io"] is False
+        assert options.metrics["gpu_stats"] is True
+        assert options.metrics["battery"] is True
+        assert options.metrics["cpu_core"] is True
+        assert options.metrics["memory_detail"] is True
+        assert options.metrics["thermal"] is True
+        assert options.wifi is False
+        assert options.surfaceview is False
+        assert options.record is True
+        assert options.thermal is True
+        assert options.record_options == {
+            "record_max_size": "1080",
+            "record_max_fps": "30",
+            "record_video_bit_rate": "6M",
+            "record_no_audio": "0",
+        }
+        assert _wait_until(page._duration_timer.isActive)
+        assert page._duration_timer.interval() == 5 * 60 * 1000
+
+        page.stop_capture()
+        assert _wait_until(lambda: core.stop_calls == 1)
+        assert not page._duration_timer.isActive()
+    finally:
+        page.close()
+
+
+def test_live_page_unity_connect_start_snapshot_frame_and_stop(tmp_path, monkeypatch):
+    core = _UnityCore(str(tmp_path))
+    monkeypatch.setattr(
+        ApmSettingsCache, "CACHE_PATH", str(tmp_path / "apm_settings.json")
+    )
+    ApmSettingsCache.save_all(_settings_values(duration=0))
+    page, service = _make_page(tmp_path, monkeypatch, core)
+    try:
+        # FrameDebugger is gated on a live Unity connection in the real flow.
+        assert not page.unity_button.isEnabled()
+        page.capture_unity_frame()
+        assert core.unity_calls == []
+        assert "请先连接 Unity" in page.log_panel.text()
+        assert "Unity 未连接" in page.status_label.text()
+
+        page.unity_switch.setChecked(True)
+        assert _wait_until(
+            lambda: any(call[0] == "arm" for call in core.unity_calls)
+            and page._unity_connected
+        )
+        assert "已连接" in page.unity_status_label.text()
+
+        page.start_capture()
+        assert _wait_until(
+            lambda: len(core.start_options) == 1
+            and any(call[0] == "start" for call in core.unity_calls)
+            and "Unity 采集已开始" in page.log_panel.text()
+        )
+        kinds = [call[0] for call in core.unity_calls]
+        assert kinds.index("wait") < kinds.index("start")
+        wait_call = next(c for c in core.unity_calls if c[0] == "wait")
+        assert wait_call[1:5] == (
+            "Android",
+            "serial-1",
+            "com.demo.game",
+            "100:com.demo.game:main",
+        )
+        assert wait_call[5:8] == (False, True, 15.0)
+        start_call = next(c for c in core.unity_calls if c[0] == "start")
+        assert start_call[-1] is True
+        assert page._unity_connected is True
+        assert "Unity 采集已开始" in page.log_panel.text()
+
+        page._poll_unity_stats()
+        assert _wait_until(
+            lambda: page.unity_tile_labels["cpu_frame_ms"].text() == "16.2 ms"
+            and page.unity_tile_labels["draw_calls"].text() == "300"
+        )
+        assert "已录制" in page.unity_status_label.text()
+
+        assert page.unity_snapshot_button.isEnabled()
+        page.unity_snapshot_button.click()
+        assert _wait_until(
+            lambda: any(call[0] == "snapshot" for call in core.unity_calls)
+            and "MemoryProfiler 快照已保存" in page.log_panel.text()
+        )
+        assert "memory_1.snap" in page.log_panel.text()
+        assert _wait_until(lambda: page.unity_capture_list.count() == 1)
+        assert "内存" in page.unity_capture_list.item(0).text()
+
+        page.unity_frames_spin.setValue(3)
+        core.frame_result = {
+            "status": 1,
+            "name": "frame_debugger_1.frame-debugger.json",
+            "frames": 3,
+            "event_count": 12,
+        }
+        page.unity_button.click()
+        assert _wait_until(
+            lambda: ("frame", 3, 10) in core.unity_calls
+            and "FrameDebugger 抓帧完成" in page.log_panel.text()
+        )
+        assert "12 个事件" in page.log_panel.text()
+        assert "3 帧" in page.log_panel.text()
+
+        # A status=0 capture result must be reported as failure, not success.
+        page.log_panel.clear()
+        core.frame_result = {"status": 0, "msg": "helper mode unsupported"}
+        page.unity_button.click()
+        assert _wait_until(
+            lambda: "FrameDebugger 抓帧失败: helper mode unsupported"
+            in page.log_panel.text()
+        )
+        assert "FrameDebugger 抓帧完成" not in page.log_panel.text()
+        assert "抓帧失败" in page.status_label.text()
+
+        page.stop_capture()
+        assert _wait_until(
+            lambda: core.stop_calls == 1
+            and "采集已停止" in page.status_label.text()
+        )
+        disarm_calls = [call for call in core.unity_calls if call[0] == "disarm"]
+        assert disarm_calls and disarm_calls[-1][1] is False
+        assert page._unity_connected is False
+        assert "采集已停止" in page.status_label.text()
+    finally:
+        page.close()
+
+
+def test_unity_switch_persists_setting_and_requires_allowed_platform(
+    tmp_path, monkeypatch
+):
+    core = _UnityCore(str(tmp_path))
+    monkeypatch.setattr(
+        ApmSettingsCache, "CACHE_PATH", str(tmp_path / "apm_settings.json")
+    )
+    ApmSettingsCache.save_all(_settings_values(collectUnity="0"))
+    page, service = _make_page(tmp_path, monkeypatch, core)
+    try:
+        page.unity_switch.setChecked(True)
+        assert _wait_until(
+            lambda: any(call[0] == "arm" for call in core.unity_calls)
+        )
+        stored = json.loads(
+            (tmp_path / "apm_settings.json").read_text(encoding="utf-8")
+        )
+        assert stored["collectUnity"] == "1"
+        assert stored["unityDeepProfiling"] == "0"
+
+        page.unity_switch.setChecked(False)
+        assert _wait_until(
+            lambda: any(call[0] == "disarm" for call in core.unity_calls)
+        )
+        disarm = [call for call in core.unity_calls if call[0] == "disarm"][-1]
+        assert disarm[1] is True
+        assert page._unity_connected is False
+    finally:
+        page.close()
+
+
+class _IOSCore(_Core):
+    def __init__(self):
+        super().__init__()
+        self.packages = ["com.demo.ios"]
+        self.processes = ["7:com.demo.ios"]
+
+    def list_ios_processes(self, device, package):
+        return [
+            {
+                "pid": 7,
+                "name": "com.demo.ios",
+                "process": "7:com.demo.ios",
+                "start": "start-1",
+                "kind": "app",
+            }
+        ]
+
+
+def test_live_page_ios_selection_persists_targets_and_passes_process_start(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        ApmSettingsCache, "CACHE_PATH", str(tmp_path / "apm_settings.json")
+    )
+    ApmSettingsCache.save_all(_settings_values())
+    core = _IOSCore()
+    page, service = _make_page(tmp_path, monkeypatch, core)
+    try:
+        page.platform_combo.setCurrentText("iOS")
+        assert _wait_until(lambda: page.device_combo.count() > 0)
+        page.package_combo.setEditText("com.demo.ios")
+        page._on_package_editing_finished()
+        assert _wait_until(
+            lambda: page.process_combo.currentText() == "7:com.demo.ios"
+        )
+        saves = [call for call in core.save_calls if call["platform"] == "iOS"]
+        assert any(
+            call["package_name"] == "com.demo.ios"
+            and call["process_name"] == "com.demo.ios"
+            and call["ios_targets"]
+            == {"process": "com.demo.ios", "network_process": ""}
+            for call in saves
+        )
+
+        page.start_capture()
+        assert _wait_until(lambda: len(core.start_options) == 1)
+        assert core.start_options[0].process_start == "start-1"
+        assert core.start_options[0].process == "7:com.demo.ios"
+    finally:
+        page.close()

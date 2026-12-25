@@ -120,6 +120,10 @@ class DesktopService(QObject):
         self._require_open("list_processes")
         return self._core.list_processes(platform, device, package, **kwargs)
 
+    def list_ios_processes(self, device, package):
+        self._require_open("list_ios_processes")
+        return self._core.list_ios_processes(device, package)
+
     def launch_app(self, platform, device, package):
         self._require_open("launch_app")
         return self._core.launch_app(platform, device, package)
@@ -177,6 +181,111 @@ class DesktopService(QObject):
     def unity_status(self):
         self._require_open("unity_status")
         return self._core.unity_status()
+
+    def unity_versions(self):
+        self._require_open("unity_versions")
+        return self._core.unity_versions()
+
+    def unity_arm(
+        self,
+        platform,
+        device,
+        package,
+        process=None,
+        deep_profiling=False,
+        areas=None,
+        record=False,
+        fresh=False,
+    ):
+        self._require_open("unity_arm")
+        return self._core.unity_arm(
+            platform,
+            device,
+            package,
+            process=process,
+            deep_profiling=deep_profiling,
+            areas=areas,
+            record=record,
+            fresh=fresh,
+        )
+
+    def unity_wait(
+        self,
+        platform,
+        device,
+        package,
+        process=None,
+        deep_profiling=False,
+        areas=None,
+        record=False,
+        fresh=False,
+        timeout=15.0,
+    ):
+        self._require_open("unity_wait")
+        return self._core.unity_wait(
+            platform,
+            device,
+            package,
+            process=process,
+            deep_profiling=deep_profiling,
+            areas=areas,
+            record=record,
+            fresh=fresh,
+            timeout=timeout,
+        )
+
+    def unity_start(
+        self,
+        platform,
+        device,
+        package,
+        process=None,
+        deep_profiling=False,
+        areas=None,
+        record=True,
+    ):
+        self._require_open("unity_start")
+        return self._core.unity_start(
+            platform,
+            device,
+            package,
+            process=process,
+            deep_profiling=deep_profiling,
+            areas=areas,
+            record=record,
+        )
+
+    def unity_stop(self):
+        self._require_open("unity_stop")
+        return self._core.unity_stop()
+
+    def unity_disarm(self, stop=False, discard=False, idle_only=False):
+        self._require_open("unity_disarm")
+        return self._core.unity_disarm(
+            stop=stop, discard=discard, idle_only=idle_only
+        )
+
+    def unity_options(self, deep_profiling=None, areas=None):
+        self._require_open("unity_options")
+        return self._core.unity_options(
+            deep_profiling=deep_profiling, areas=areas
+        )
+
+    def unity_stats(self):
+        self._require_open("unity_stats")
+        return self._core.unity_stats()
+
+    def unity_snapshot(self, flags=None):
+        self._require_open("unity_snapshot")
+        return self._core.unity_snapshot(flags=flags)
+
+    def list_unity_captures(self, kind):
+        self._require_open("list_unity_captures")
+        return self._core.list_unity_captures(kind)
+
+    def load_unity_capture(self, scene, name):
+        self._require_open("load_unity_capture")
+        return self._core.load_unity_capture(scene, name)
 
     def capture_unity_frame(self, frames=1, timeout=10):
         self._require_open("capture_unity_frame")
@@ -310,6 +419,26 @@ class DesktopService(QObject):
         except Exception:
             logger.exception("failed to schedule GPU shutdown on close")
 
+    def _schedule_unity_disarm(self):
+        core = self._core
+        disarm = getattr(core, "unity_disarm", None)
+        if not callable(disarm):
+            return
+
+        def run():
+            try:
+                # Free an idle Unity connection (the PlayerConnection socket
+                # only has one slot); an active recording is left to stop_apm.
+                disarm(stop=True, discard=True, idle_only=True)
+            except Exception:
+                logger.debug("failed to disarm idle Unity session", exc_info=True)
+
+        worker = ServiceWorker(run)
+        try:
+            self._pool.start(worker)
+        except Exception:
+            logger.debug("failed to schedule Unity disarm on close", exc_info=True)
+
     def close(self):
         """Make the bridge inert, unsubscribe and stop an active capture.
 
@@ -334,6 +463,7 @@ class DesktopService(QObject):
             logger.exception("failed to clear desktop worker pool")
         self._schedule_shutdown_stop()
         self._schedule_gpu_shutdown()
+        self._schedule_unity_disarm()
 
     def shutdown(self):
         """Alias for :meth:`close`."""

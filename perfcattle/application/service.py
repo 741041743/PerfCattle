@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shutil
 import threading
 import time
@@ -65,13 +66,46 @@ from perfcattle.gpu.store import (
     merge_gpu_captures,
 )
 from perfcattle.device.manager import Devices
-from perfcattle.report.captures import SUFFIXES, capture_folder
+from perfcattle.report.captures import (
+    SUFFIXES,
+    capture_data,
+    capture_folder,
+    capture_path,
+    list_captures,
+)
 from perfcattle.report.manager import ReportStore
 from perfcattle.service.unity_capture import unity_capture
 from perfcattle.tools.recording import Scrcpy
+from perfcattle.unity.profiles import (
+    default_areas as unity_default_areas,
+)
+from perfcattle.unity.profiles import (
+    supported_areas as unity_supported_areas,
+)
+from perfcattle.unity.profiles import (
+    supported_versions as unity_supported_versions,
+)
 
-_ANDROID_ONLY_METRICS = {"memory_detail", "cpu_core", "gpu_stats", "file_io"}
+_ANDROID_ONLY_METRICS = {
+    "memory_detail",
+    "cpu_core",
+    "gpu_stats",
+    "file_io",
+    "thermal",
+}
 _IOS_ONLY_METRICS = {"energy"}
+
+#: Per-metric sampling cadence relative to ``CaptureOptions.interval``.
+#: Mirrors the original web UI timers so slow/expensive collectors are not
+#: polled every second.
+_METRIC_INTERVAL_MULTIPLIERS = {
+    "memory_detail": 3.0,
+    "gpu_stats": 2.0,
+    "disk": 3.0,
+    "energy": 2.0,
+}
+_GPU_UNAVAILABLE_MULTIPLIER = 5.0
+_SAMPLE_ERROR_REPEAT_SECONDS = 300.0
 
 _STOP_JOIN_MIN_SECONDS = 2.0
 _STATE_IDLE = "IDLE"
@@ -915,6 +949,53 @@ class PerfCattleService:
                 result.append(value)
         return result
 
+    def list_ios_processes(self, device, package):
+        """Return normalized iOS process rows including their start time."""
+        device = _validate_device(device)
+        package = _validate_package(package, Platform.iOS)
+        device_id = self._resolve_device_id(device, Platform.iOS)
+        rows = self.devices.getProcessesByiOS(device_id, package) or []
+        result = []
+        seen = set()
+        for row in rows:
+            if isinstance(row, str):
+                value = row.strip()
+                if not value or value in seen:
+                    continue
+                pid, separator, name = value.partition(":")
+                if not separator:
+                    pid, name = "", value
+                entry = {
+                    "pid": pid,
+                    "name": name,
+                    "process": value,
+                    "start": "",
+                    "kind": "app" if name == package else "system",
+                }
+            elif isinstance(row, dict):
+                pid = row.get("pid")
+                name = row.get("name") or row.get("bundleIdentifier")
+                if not pid or not name:
+                    continue
+                value = "{}:{}".format(pid, name)
+                if value in seen:
+                    continue
+                entry = {
+                    "pid": pid,
+                    "name": str(name),
+                    "process": value,
+                    "start": str(row.get("start") or ""),
+                    "kind": str(
+                        row.get("kind")
+                        or ("app" if name == package else "system")
+                    ),
+                }
+            else:
+                continue
+            seen.add(entry["process"])
+            result.append(entry)
+        return result
+
     def launch_app(self, platform, device, package):
         """Launch (or foreground) the selected app on the target device."""
         platform = _validate_platform(platform)
@@ -1070,6 +1151,11 @@ class PerfCattleService:
             "process": process,
             "pid": pid,
             "process_name": process_name,
+            "process_start": str(getattr(options, "process_start", "") or "").strip(),
+            "network_process": str(getattr(options, "network_process", "") or "").strip(),
+            "network_process_start": str(
+                getattr(options, "network_process_start", "") or ""
+            ).strip(),
             "interval": interval,
             "cores": cores,
         }
@@ -1133,7 +1219,36 @@ class PerfCattleService:
             self._target = target
             self._session_seq += 1
             self._state = _STATE_RUNNING
+            recording_started = False
             try:
+                if options.record and target["platform"] == Platform.Android:
+                    try:
+                        result = Scrcpy.start_record(
+                            target["device_id"], options.record_options or {}
+                        )
+                        recording_started = result == 0
+                        if not recording_started:
+                            self._publish(
+                                "error",
+                                {
+                                    "scope": "record",
+                                    "message": "record screen failed",
+                                    "error": "record screen failed",
+                                    "timestamp": time.time(),
+                                },
+                            )
+                    except Exception as exc:
+                        logger.warning("start screen recording failed: %s", exc)
+                        self._publish(
+                            "error",
+                            {
+                                "scope": "record",
+                                "message": str(exc),
+                                "error": str(exc),
+                                "exception": type(exc).__name__,
+                                "timestamp": time.time(),
+                            },
+                        )
                 # Baselines mirror the UI's set/network, set/file_io, set/disk
                 # and set/thermal calls before polling starts. Failures are
                 # logged but must not prevent collection.
@@ -1141,6 +1256,11 @@ class PerfCattleService:
                     self._run_baselines(options, target, metrics)
                 thread.start()
             except BaseException:
+                if recording_started:
+                    try:
+                        Scrcpy.stop_record()
+                    except Exception:
+                        pass
                 # Never leave a phantom session for stop_apm to finalize.
                 session.running = False
                 self._clear_session_locked()
@@ -1196,39 +1316,101 @@ class PerfCattleService:
                 lambda: FileIO.getObject(**kwargs).setAndroidFileIO(),
             )
 
+    @staticmethod
+    def _metric_delay(options, target, name, values=None):
+        base = float(target["interval"])
+        multiplier = _METRIC_INTERVAL_MULTIPLIERS.get(name, 1.0)
+        if name == "gpu" and isinstance(values, dict):
+            status = str(values.get("status") or "").strip().lower()
+            unavailable = (
+                values.get("gpu") is None
+                or bool(values.get("error"))
+                or status not in ("", "ok")
+            )
+            if unavailable:
+                multiplier = _GPU_UNAVAILABLE_MULTIPLIER
+        return base * multiplier
+
     def _sample_loop(self, options, target, metrics, stop_event, session):
-        interval = target["interval"]
+        """Sample each metric on its own cadence without blocking the others.
+
+        The original web UI scheduled each metric independently (1s for most,
+        2-3s for expensive metrics). Keep per-metric due times here so a slow
+        collector neither delays the whole loop nor causes repeated cached
+        samples and log spam.
+        """
+        base_interval = float(target["interval"])
+        ios = target["platform"] == Platform.iOS
+        due = {name: time.monotonic() for name in metrics}
+        error_state = {}
         while not stop_event.is_set():
-            started = time.monotonic()
             for name in metrics:
                 if stop_event.is_set():
                     break
                 sampler = getattr(self, "_sample_" + name, None)
                 if sampler is None:
+                    due[name] = time.monotonic() + base_interval
+                    continue
+                if time.monotonic() < due.get(name, 0.0):
                     continue
                 try:
-                    values = sampler(options, target)
+                    if ios:
+                        IOSPerformance.begin_request(
+                            target.get("process") or "",
+                            target.get("process_start") or "",
+                            target.get("network_process") or "",
+                            target.get("network_process_start") or "",
+                        )
+                    try:
+                        values = sampler(options, target)
+                    finally:
+                        if ios:
+                            IOSPerformance.end_request()
                     if values is None or stop_event.is_set():
+                        due[name] = time.monotonic() + self._metric_delay(
+                            options, target, name, values
+                        )
                         continue
                     self._publish_metric(name, values, options)
-                except Exception as exc:
-                    logger.warning("sampling %s failed: %s", name, exc)
-                    self._publish(
-                        "error",
-                        {
-                            "scope": "metric",
-                            "metric": name,
-                            "message": str(exc),
-                            "error": str(exc),
-                            "exception": type(exc).__name__,
-                            "timestamp": time.time(),
-                            "platform": options.platform,
-                            "device": options.device,
-                            "package": options.package,
-                        },
+                    error_state.pop(name, None)
+                    due[name] = time.monotonic() + self._metric_delay(
+                        options, target, name, values
                     )
-            elapsed = time.monotonic() - started
-            stop_event.wait(max(0.0, interval - elapsed))
+                except Exception as exc:
+                    message = str(exc)
+                    stamp = time.time()
+                    previous = error_state.get(name)
+                    if (
+                        previous is None
+                        or previous[0] != message
+                        or stamp - previous[1] >= _SAMPLE_ERROR_REPEAT_SECONDS
+                    ):
+                        error_state[name] = (message, stamp)
+                        logger.warning("sampling %s failed: %s", name, message)
+                        self._publish(
+                            "error",
+                            {
+                                "scope": "metric",
+                                "metric": name,
+                                "message": message,
+                                "error": message,
+                                "exception": type(exc).__name__,
+                                "timestamp": stamp,
+                                "platform": options.platform,
+                                "device": options.device,
+                                "package": options.package,
+                            },
+                        )
+                    due[name] = time.monotonic() + self._metric_delay(
+                        options, target, name
+                    )
+            upcoming = [due[name] for name in metrics if name in due]
+            wait = (
+                min(upcoming) - time.monotonic()
+                if upcoming
+                else base_interval
+            )
+            stop_event.wait(max(0.0, wait))
 
     def _publish_metric(self, name, values, options):
         self._publish(
@@ -1389,6 +1571,9 @@ class PerfCattleService:
                 device=target["device"],
                 package=target["package"],
                 process=target["process"] or "",
+                process_start=target.get("process_start", ""),
+                network_process=target.get("network_process", ""),
+                network_process_start=target.get("network_process_start", ""),
                 model=options.model,
                 cores=target.get("cores", 0),
                 wifi=options.wifi,
@@ -1933,6 +2118,245 @@ class PerfCattleService:
         )
         return result
 
+    # ------------------------------------------------ unity profiler
+
+    def unity_versions(self):
+        """Return supported Unity versions, profiler areas and defaults."""
+        return {
+            "status": 1,
+            "versions": unity_supported_versions(),
+            "areas": unity_supported_areas(),
+            "default_areas": unity_default_areas(),
+            "default_deep_profiling": False,
+        }
+
+    @staticmethod
+    def _raw_device_identifier(device):
+        return re.sub(
+            r"\(.*?\)|\{.*?\}|\[.*?\]", "", str(device or "")
+        ).strip()
+
+    def _unity_target(
+        self, platform, device, package, process=None, *, fallback_device=False
+    ):
+        if platform != Platform.Android:
+            return None, {
+                "status": 1,
+                "available": False,
+                "arming": False,
+                "msg": "unity capture supports android only",
+            }
+        device_text = str(device or "").strip()
+        package_text = str(package or "").strip()
+        if not device_text or not package_text:
+            return None, {
+                "status": 0,
+                "available": False,
+                "arming": False,
+                "msg": "select a device and app first",
+            }
+        try:
+            package_text = _validate_package(package_text, platform)
+        except ValueError as exc:
+            return None, {
+                "status": 0,
+                "available": False,
+                "arming": False,
+                "msg": str(exc),
+            }
+        try:
+            device_id = self._resolve_device_id(device_text, platform)
+        except Exception as exc:
+            raw = self._raw_device_identifier(device_text)
+            if not fallback_device or not raw:
+                logger.debug("Unity device lookup failed: %s", exc)
+                return None, {
+                    "status": 0,
+                    "available": False,
+                    "arming": False,
+                    "msg": str(exc) or "device lookup failed",
+                }
+            device_id = raw
+        process_text = (
+            str(process).strip()
+            if process is not None and str(process).strip()
+            else ""
+        )
+        pid = None
+        if process_text:
+            pid = (
+                process_text.split(":", 1)[0]
+                if ":" in process_text
+                else process_text
+            )
+        return {
+            "deviceId": str(device_id),
+            "pkgName": package_text,
+            "pid": pid,
+        }, None
+
+    def unity_arm(
+        self,
+        platform,
+        device,
+        package,
+        process=None,
+        deep_profiling=False,
+        areas=None,
+        record=False,
+        fresh=False,
+    ):
+        params, error = self._unity_target(
+            platform, device, package, process, fallback_device=True
+        )
+        if error:
+            return error
+        try:
+            return self.unity.arm(
+                params["deviceId"],
+                params["pkgName"],
+                pid=params["pid"],
+                deep_profiling=bool(deep_profiling),
+                areas=areas,
+                record=bool(record),
+                fresh=bool(fresh),
+            )
+        except Exception as exc:
+            logger.exception("Unity arm failed")
+            return {"status": 0, "available": False, "arming": False, "msg": str(exc)}
+
+    def unity_wait(
+        self,
+        platform,
+        device,
+        package,
+        process=None,
+        deep_profiling=False,
+        areas=None,
+        record=False,
+        fresh=False,
+        timeout=15.0,
+    ):
+        params, error = self._unity_target(
+            platform, device, package, process, fallback_device=True
+        )
+        if error:
+            return error
+        try:
+            self.unity.arm(
+                params["deviceId"],
+                params["pkgName"],
+                pid=params["pid"],
+                deep_profiling=bool(deep_profiling),
+                areas=areas,
+                record=bool(record),
+                fresh=bool(fresh),
+            )
+            try:
+                timeout_value = float(timeout)
+            except (TypeError, ValueError):
+                timeout_value = 15.0
+            return self.unity.wait_connected(timeout_value)
+        except Exception as exc:
+            logger.exception("Unity wait failed")
+            return {"status": 0, "available": False, "msg": str(exc)}
+
+    def unity_start(
+        self,
+        platform,
+        device,
+        package,
+        process=None,
+        deep_profiling=False,
+        areas=None,
+        record=True,
+    ):
+        params, error = self._unity_target(
+            platform, device, package, process, fallback_device=False
+        )
+        if error:
+            return error
+        try:
+            return self.unity.start(
+                params["deviceId"],
+                params["pkgName"],
+                pid=params["pid"],
+                deep_profiling=bool(deep_profiling),
+                areas=areas,
+                record=bool(record),
+            )
+        except Exception as exc:
+            logger.exception("Unity start failed")
+            return {"status": 0, "available": False, "msg": str(exc)}
+
+    def unity_stop(self):
+        try:
+            return self.unity.stop()
+        except Exception as exc:
+            logger.exception("Unity stop failed")
+            return {"status": 0, "msg": str(exc)}
+
+    def unity_disarm(self, stop=False, discard=False, idle_only=False):
+        try:
+            return self.unity.disarm(
+                stop=bool(stop),
+                discard=bool(discard),
+                idle_only=bool(idle_only),
+            )
+        except Exception as exc:
+            logger.exception("Unity disarm failed")
+            return {"status": 0, "available": False, "msg": str(exc)}
+
+    def unity_options(self, deep_profiling=None, areas=None):
+        try:
+            return self.unity.apply_options(
+                deep_profiling=deep_profiling, areas=areas
+            )
+        except Exception as exc:
+            logger.exception("Unity apply options failed")
+            return {"status": 0, "msg": str(exc)}
+
+    def unity_stats(self):
+        try:
+            return self.unity.stats()
+        except Exception as exc:
+            logger.exception("Unity stats failed")
+            return {
+                "status": 0,
+                "available": False,
+                "reason": "stats_failed",
+                "msg": str(exc),
+            }
+
+    def unity_snapshot(self, flags=None):
+        kwargs = {}
+        if flags is not None:
+            kwargs["flags"] = flags
+        try:
+            return self.unity.snapshot(**kwargs)
+        except Exception as exc:
+            logger.exception("Unity snapshot failed")
+            return {"status": 0, "msg": str(exc)}
+
+    def list_unity_captures(self, kind):
+        if kind not in SUFFIXES:
+            raise ValueError("invalid capture kind")
+        return list_captures(self._report_dir(), kind)
+
+    def load_unity_capture(self, scene, name):
+        path = capture_path(self._report_dir(), scene, name)
+        if path is None:
+            raise ValueError("capture not found")
+        kind, data = capture_data(path)
+        return {
+            "scene": str(scene),
+            "name": path.name,
+            "path": str(path),
+            "kind": kind,
+            "data": data,
+            "report_dir": self._report_dir(),
+        }
+
     # -------------------------------------------------------------- gpu
 
     def _bind_gpu_controller(self, controller):
@@ -2308,7 +2732,11 @@ class PerfCattleService:
                 else:
                     candidate = None
                     last_report = self._last_report
-                    if last_report is not None and getattr(last_report, "scene", None):
+                    if (
+                        last_report is not None
+                        and getattr(last_report, "scene", None)
+                        and options.get("attach_last_report", True)
+                    ):
                         candidate = last_report.scene
                     if candidate is None:
                         session_info = self._session_info

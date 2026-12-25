@@ -617,6 +617,42 @@ QLabel#reportEmptyState {{
     font-size: 13px;
     line-height: 1.5;
 }}
+QFrame#unityTile {{
+    background: {surface_alt};
+    border: 1px solid {border};
+    border-radius: 8px;
+}}
+QLabel#unityTileTitle {{
+    color: {muted};
+    font-size: 11px;
+}}
+QLabel#unityTileValue {{
+    color: {text};
+    font-size: 17px;
+    font-weight: bold;
+}}
+QListWidget#unityCaptureList {{
+    border: 1px solid {border};
+    border-radius: 8px;
+    padding: 4px;
+}}
+QListWidget#unityCaptureList::item {{
+    border-bottom: none;
+    border-radius: 6px;
+    padding: 7px 10px;
+}}
+QListWidget#unityCaptureList::item:hover {{
+    background: #f2f6fb;
+}}
+QListWidget#unityCaptureList::item:selected {{
+    background: {primary_light};
+    color: {primary_hover};
+}}
+QLabel#unityCaptureEmpty {{
+    color: {subtle};
+    font-size: 12px;
+    padding: 8px 2px;
+}}
 """.format(**c, chevron=_asset("chevron-down.png"), check=_asset("check-white.png"))
 
 

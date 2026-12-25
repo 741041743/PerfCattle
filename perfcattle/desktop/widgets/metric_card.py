@@ -43,6 +43,7 @@ class MetricCard(QFrame):
         self._title = str(title or "")
         self._value = "--"
         self._badge_explicit = False
+        self._warning = False
         self.raw_value = None
         self.unit = None
 
@@ -130,11 +131,28 @@ class MetricCard(QFrame):
             text = "{} {}".format(text, unit)
         self._value = text
         self.value_label.setText(text)
+        if self._warning:
+            self.set_warning(False)
         if subtitle is not None:
             subtitle_text = str(subtitle)
             self.subtitle_label.setText(subtitle_text)
             self.subtitle_label.setToolTip(subtitle_text)
             self.subtitle_label.setVisible(bool(subtitle_text))
+
+    @property
+    def warning(self):
+        return self._warning
+
+    def set_warning(self, active, text=""):
+        """Highlight the value when a configured warning threshold is hit."""
+        self._warning = bool(active)
+        color = COLORS["danger"] if self._warning else COLORS["text"]
+        self.value_label.setStyleSheet(
+            "color: {}; font-size: 22px; font-weight: bold;".format(color)
+        )
+        tip = str(text or "") if self._warning else ""
+        self.setToolTip(tip)
+        self.value_label.setToolTip(tip)
 
     def set_metric(self, payload):
         """Update from a small dict payload (``value``/``unit``/``subtitle``)."""

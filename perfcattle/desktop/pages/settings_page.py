@@ -53,7 +53,7 @@ COLLECT_LABELS = {
     "collectCpuCore": "CPU 核心",
     "collectDisk": "磁盘",
     "collectEnergy": "能耗 (iOS)",
-    "collectUnity": "Unity 统计",
+    "collectUnity": "Unity Profiler",
 }
 
 
@@ -216,7 +216,7 @@ class SettingsPage(QWidget):
         threshold_form.addRow("内存告警阈值", self.mem_warning_spin)
         threshold_form.addRow("FPS 告警阈值", self.fps_warning_spin)
         threshold_form.addRow("GPU 告警阈值", self.gpu_warning_spin)
-        threshold_form.addRow("采集时长 (秒)", self.duration_spin)
+        threshold_form.addRow("采集时长 (分钟)", self.duration_spin)
         self.tabs.addTab(thresholds, "告警与时长")
 
         # --- persisted selections tab

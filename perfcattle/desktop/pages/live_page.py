@@ -1,18 +1,25 @@
 """Live capture page: device selection, APM start/stop, metric cards and logs."""
 from __future__ import annotations
 
+import json
 import threading
 
 from logzero import logger
 from PySide6.QtCore import QThreadPool, QTimer, Qt
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -20,7 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from perfcattle.application.models import CaptureOptions
+from perfcattle.application.models import CaptureOptions, ReportData
 from perfcattle.core.settings_cache import ApmSettingsCache
 from perfcattle.desktop import icons
 from perfcattle.desktop.theme import (
@@ -33,13 +40,84 @@ from perfcattle.desktop.theme import (
     set_variant,
     status_state,
 )
+from perfcattle.desktop.widgets.capture_detail import CaptureDetail
 from perfcattle.desktop.widgets.gpu_capture_detail import GpuCaptureDetail
 from perfcattle.desktop.widgets.log_panel import LogPanel
-from perfcattle.desktop.widgets.metric_grid import MetricGrid
+from perfcattle.desktop.widgets.metric_grid import METRIC_TITLES, MetricGrid
 from perfcattle.desktop.widgets.searchable_combo import SearchableComboBox
 from perfcattle.desktop.workers import ServiceWorker, format_exception
+from perfcattle.unity.profiles import (
+    default_areas as unity_default_areas,
+)
+from perfcattle.unity.profiles import (
+    supported_areas as unity_supported_areas,
+)
 
 PLATFORMS = ("Android", "iOS")
+
+#: (metric key, display title, unit, decimals, optional scale)
+UNITY_TILES = (
+    ("cpu_frame_ms", "CPU 帧耗时", "ms", 2),
+    ("gpu_frame_ms", "GPU 帧耗时", "ms", 2),
+    ("render_frame_ms", "渲染线程", "ms", 2),
+    ("draw_calls", "Draw Calls", "", 0),
+    ("setpass_calls", "SetPass Calls", "", 0),
+    ("batches", "Batches", "", 0),
+    ("triangles", "三角面", "k", 1, 0.001),
+    ("vertices", "顶点数", "k", 1, 0.001),
+    ("gc_alloc_kb", "GC Alloc/帧", "KB", 1),
+    ("used_memory_mb", "Unity 已用内存", "MB", 1),
+    ("gc_used_memory_mb", "Mono / GC 内存", "MB", 1),
+    ("render_textures", "Render Textures", "", 0),
+)
+
+#: Settings key -> CaptureOptions metric name.
+METRIC_SETTING_KEYS = (
+    ("cpu", "collectCpu"),
+    ("cpu_core", "collectCpuCore"),
+    ("memory", "collectMemory"),
+    ("memory_detail", "collectMemoryDetail"),
+    ("fps", "collectFps"),
+    ("gpu", "collectGpu"),
+    ("gpu_stats", "collectGpuStats"),
+    ("network", "collectNetwork"),
+    ("battery", "collectBattery"),
+    ("disk", "collectDisk"),
+    ("file_io", "collectFileIO"),
+    ("thermal", "collectThermal"),
+    ("energy", "collectEnergy"),
+)
+
+UNITY_CONNECT_TIMEOUT_SECONDS = 15.0
+
+
+def _setting_enabled(settings, key, default=False):
+    value = settings.get(key) if isinstance(settings, dict) else None
+    if value is None or value == "":
+        return bool(default)
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _format_unity_tile(defn, value):
+    if value is None or isinstance(value, bool):
+        return "--"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "--"
+    if number != number or number in (float("inf"), float("-inf")):
+        return "--"
+    scale = defn[4] if len(defn) > 4 else 1.0
+    number *= scale
+    decimals = defn[3]
+    if decimals <= 0:
+        text = str(int(round(number)))
+    else:
+        text = ("{:.%df}" % decimals).format(number).rstrip("0").rstrip(".")
+    unit = defn[2]
+    return "{} {}".format(text, unit) if unit else text
 
 
 class LivePage(QWidget):
@@ -82,10 +160,31 @@ class LivePage(QWidget):
         self._gpu_in_flight = False
         self._gpu_failure_logged = False
         self._gpu_cancel_event = None
+        self._unity_connected = False
+        self._unity_target_key = None
+        self._unity_recording = False
+        self._unity_snapshot_running = False
+        self._unity_arm_in_flight = False
+        self._unity_stats_in_flight = False
+        self._unity_deep_profiling = False
+        self._unity_areas = None
+        self._thresholds = {}
+        self._pending_unity_request = False
+        self._ios_process_rows = {}
+        self._active_duration_ms = 0
+        self._capture_dialogs = []
+        self._duration_timer = QTimer(self)
+        self._duration_timer.setSingleShot(True)
+        self._duration_timer.timeout.connect(self._on_duration_elapsed)
+        self._unity_stats_timer = QTimer(self)
+        self._unity_stats_timer.setInterval(1000)
+        self._unity_stats_timer.timeout.connect(self._poll_unity_stats)
 
         self._build_ui()
         self._connect_controls()
         self._connect_service()
+        self._load_unity_settings()
+        self._update_unity_controls()
         self._set_running(False)
         self._set_status("就绪")
 
@@ -211,11 +310,15 @@ class LivePage(QWidget):
         row2.addWidget(self.process_refresh_button)
         card_layout.addLayout(row2)
 
+        self.metrics_summary_label = QLabel("", target_card)
+        self.metrics_summary_label.setObjectName("metricsSummaryLabel")
+        self.metrics_summary_label.setProperty("role", "sectionSubtitle")
         status_row = QHBoxLayout()
         status_row.setContentsMargins(0, 0, 0, 0)
         status_row.setSpacing(8)
         status_row.addWidget(self.process_status_label)
         status_row.addStretch(1)
+        status_row.addWidget(self.metrics_summary_label)
         card_layout.addLayout(status_row)
 
         card_layout.addWidget(hline(target_card))
@@ -235,17 +338,16 @@ class LivePage(QWidget):
         self.unity_button = QPushButton(
             icons.icon("unity", COLORS["text_secondary"], 15),
             "FrameDebugger 抓帧",
-            target_card,
+            content,
         )
         self.unity_button.setObjectName("unityFrameButton")
-        self.unity_button.setMinimumHeight(34)
+        self.unity_button.setMinimumHeight(30)
 
         action_row = QHBoxLayout()
         action_row.setContentsMargins(0, 0, 0, 0)
         action_row.setSpacing(8)
         action_row.addWidget(self.start_button)
         action_row.addWidget(self.stop_button)
-        action_row.addWidget(self.unity_button)
         action_row.addStretch(1)
         hint = QLabel("停止采集后会自动归档报告", target_card)
         hint.setProperty("role", "sectionSubtitle")
@@ -264,14 +366,160 @@ class LivePage(QWidget):
         self.metric_grid = MetricGrid(content)
         root.addWidget(self.metric_grid)
 
+        # --- Unity Profiler / MemoryProfiler / FrameDebugger -----------------
+        self.unity_card = Card(content)
+        self.unity_card.setObjectName("liveUnityPanel")
+        unity_layout = self.unity_card.layout()
+        self.unity_status_label = QLabel("未连接", self.unity_card)
+        self.unity_status_label.setObjectName("unityStatusLabel")
+        set_status_pill(self.unity_status_label, "未连接", "idle")
+        unity_layout.addWidget(
+            section_header(
+                "Unity Profiler",
+                "Android Development Build · Protocol / Helper",
+                right_widget=self.unity_status_label,
+                parent=self.unity_card,
+            )
+        )
+
+        self.unity_switch = QCheckBox("启用 Unity Profiler", self.unity_card)
+        self.unity_switch.setObjectName("unityProfilerSwitch")
+        self.unity_versions_label = QLabel(
+            "支持 Unity 2022.2+（Protocol）/ 2019.3+（Helper）",
+            self.unity_card,
+        )
+        self.unity_versions_label.setProperty("role", "sectionSubtitle")
+        self.unity_options_button = QPushButton(
+            icons.icon("settings", COLORS["text_secondary"], 15),
+            "Profiler 模块",
+            self.unity_card,
+        )
+        self.unity_options_button.setObjectName("unityOptionsButton")
+        self.unity_snapshot_button = QPushButton(
+            icons.icon("monitor", COLORS["text_secondary"], 15),
+            "MemoryProfiler 抓取",
+            self.unity_card,
+        )
+        self.unity_snapshot_button.setObjectName("unitySnapshotButton")
+        unity_row1 = QHBoxLayout()
+        unity_row1.setContentsMargins(0, 0, 0, 0)
+        unity_row1.setSpacing(8)
+        unity_row1.addWidget(self.unity_switch)
+        unity_row1.addWidget(self.unity_versions_label)
+        unity_row1.addStretch(1)
+        unity_row1.addWidget(self.unity_options_button)
+        unity_row1.addWidget(self.unity_snapshot_button)
+        unity_layout.addLayout(unity_row1)
+
+        def unity_label(text):
+            label = QLabel(text, self.unity_card)
+            label.setProperty("role", "fieldLabel")
+            return label
+
+        self.unity_frames_spin = QSpinBox(self.unity_card)
+        self.unity_frames_spin.setObjectName("unityFramesSpin")
+        self.unity_frames_spin.setRange(1, 10)
+        self.unity_frames_spin.setValue(1)
+        self.unity_frames_spin.setToolTip("FrameDebugger 抓取帧数（1-10）")
+        unity_row2 = QHBoxLayout()
+        unity_row2.setContentsMargins(0, 0, 0, 0)
+        unity_row2.setSpacing(8)
+        unity_row2.addWidget(unity_label("FrameDebugger 帧数"))
+        unity_row2.addWidget(self.unity_frames_spin)
+        unity_row2.addWidget(self.unity_button)
+        unity_hint = QLabel(
+            "抓取前请先连接 Unity；每帧可能需要 1-3 分钟，多帧连续抓取需 Protocol 模式",
+            self.unity_card,
+        )
+        unity_hint.setProperty("role", "sectionSubtitle")
+        unity_row2.addWidget(unity_hint, 1)
+        unity_layout.addLayout(unity_row2)
+
+        self.unity_stats_panel = QWidget(self.unity_card)
+        self.unity_stats_panel.setObjectName("unityStatsPanel")
+        stats_layout = QVBoxLayout(self.unity_stats_panel)
+        stats_layout.setContentsMargins(0, 0, 0, 0)
+        stats_layout.setSpacing(6)
+        self.unity_panel_hint = QLabel(
+            "打开开关连接 Unity 后显示实时游戏指标", self.unity_stats_panel
+        )
+        self.unity_panel_hint.setProperty("role", "sectionSubtitle")
+        self.unity_panel_hint.setWordWrap(True)
+        stats_layout.addWidget(self.unity_panel_hint)
+        tiles_widget = QWidget(self.unity_stats_panel)
+        tiles_grid = QGridLayout(tiles_widget)
+        tiles_grid.setContentsMargins(0, 0, 0, 0)
+        tiles_grid.setHorizontalSpacing(8)
+        tiles_grid.setVerticalSpacing(8)
+        self.unity_tile_labels = {}
+        for index, defn in enumerate(UNITY_TILES):
+            tile = QFrame(tiles_widget)
+            tile.setObjectName("unityTile")
+            tile_layout = QVBoxLayout(tile)
+            tile_layout.setContentsMargins(10, 7, 10, 7)
+            tile_layout.setSpacing(2)
+            title = QLabel(defn[1], tile)
+            title.setObjectName("unityTileTitle")
+            value = QLabel("--", tile)
+            value.setObjectName("unityTileValue")
+            tile_layout.addWidget(title)
+            tile_layout.addWidget(value)
+            tiles_grid.addWidget(tile, index // 4, index % 4)
+            self.unity_tile_labels[defn[0]] = value
+        stats_layout.addWidget(tiles_widget)
+        self.unity_stats_panel.setVisible(False)
+        unity_layout.addWidget(self.unity_stats_panel)
+
+        unity_layout.addWidget(hline(self.unity_card))
+        self.unity_captures_refresh_button = QPushButton(
+            icons.icon("refresh", COLORS["text_secondary"], 15),
+            "刷新",
+            self.unity_card,
+        )
+        self.unity_captures_refresh_button.setObjectName(
+            "unityCapturesRefreshButton"
+        )
+        unity_layout.addWidget(
+            section_header(
+                "抓取记录",
+                "MemoryProfiler 快照与 FrameDebugger 渲染帧，双击查看详情",
+                right_widget=self.unity_captures_refresh_button,
+                parent=self.unity_card,
+            )
+        )
+        self.unity_capture_list = QListWidget(self.unity_card)
+        self.unity_capture_list.setObjectName("unityCaptureList")
+        self.unity_capture_list.setMaximumHeight(120)
+        self.unity_capture_list.setWordWrap(True)
+        self.unity_capture_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarAlwaysOff
+        )
+        self.unity_capture_empty_label = QLabel(
+            "暂无抓取记录；连接 Unity 后可抓取内存快照或渲染帧",
+            self.unity_card,
+        )
+        self.unity_capture_empty_label.setObjectName("unityCaptureEmpty")
+        unity_layout.addWidget(self.unity_capture_list)
+        unity_layout.addWidget(self.unity_capture_empty_label)
+        root.addWidget(self.unity_card)
+
         # --- desktop GPU capture card ---------------------------------------
         gpu_panel = Card(content)
         gpu_panel.setObjectName("liveGpuPanel")
         gpu_layout = gpu_panel.layout()
+        self.gpu_attach_last_check = QCheckBox(
+            "空闲时归入最近报告", gpu_panel
+        )
+        self.gpu_attach_last_check.setObjectName("gpuAttachLastCheck")
+        self.gpu_attach_last_check.setChecked(True)
+        self.gpu_attach_last_check.setToolTip(
+            "APM 采集运行时 GPU 抓帧会合并入当前报告；空闲时勾选则归入最近一次报告，取消勾选则创建独立的 GPU 报告"
+        )
         gpu_layout.addWidget(
             section_header(
                 "GPU 抓帧",
-                "捕获本地 D3D11 / D3D12 程序帧数据并导出回放文件",
+                "捕获本地 D3D11 / D3D12 程序帧数据",
+                right_widget=self.gpu_attach_last_check,
                 parent=gpu_panel,
             )
         )
@@ -355,6 +603,15 @@ class LivePage(QWidget):
         self.start_button.clicked.connect(self.start_capture)
         self.stop_button.clicked.connect(self.stop_capture)
         self.unity_button.clicked.connect(self.capture_unity_frame)
+        self.unity_switch.toggled.connect(self._on_unity_switch_toggled)
+        self.unity_options_button.clicked.connect(self._open_unity_options)
+        self.unity_snapshot_button.clicked.connect(self._unity_snapshot)
+        self.unity_captures_refresh_button.clicked.connect(
+            self._refresh_unity_captures
+        )
+        self.unity_capture_list.itemDoubleClicked.connect(
+            self._open_unity_capture_item
+        )
         self.gpu_browse_button.clicked.connect(self.browse_gpu_exe)
         self.gpu_capture_button.clicked.connect(self.gpu_capture)
         self.gpu_cancel_button.clicked.connect(self.cancel_gpu_capture)
@@ -404,6 +661,290 @@ class LivePage(QWidget):
             self._service.eventReceived.disconnect(self._on_event)
         except (RuntimeError, TypeError, AttributeError):
             pass
+
+    # ------------------------------------------------------ settings / unity
+
+    def _service_supports(self, method):
+        """True when the bridge (and its real core) exposes ``method``."""
+        fn = getattr(self._service, method, None)
+        if not callable(fn):
+            return False
+        core = getattr(self._service, "core", None)
+        if core is None:
+            return True
+        return callable(getattr(core, method, None))
+
+    def _unity_capable(self):
+        return self._service_supports(
+            "unity_arm"
+        ) or self._service_supports("unity_start")
+
+    def _read_settings(self):
+        try:
+            settings = ApmSettingsCache.load() or {}
+        except Exception:
+            logger.debug("failed to load APM settings", exc_info=True)
+            settings = {}
+        return settings if isinstance(settings, dict) else {}
+
+    def _capture_options_from_settings(
+        self, settings, platform, device, package, process
+    ):
+        defaults = {
+            "collectCpu",
+            "collectMemory",
+            "collectNetwork",
+            "collectNetworkWifi",
+            "collectFileIO",
+            "collectFps",
+            "collectFpsSurfaceView",
+            "collectGpu",
+        }
+        metrics = {
+            metric: _setting_enabled(
+                settings, key, key in defaults
+            )
+            for metric, key in METRIC_SETTING_KEYS
+        }
+        options = CaptureOptions(
+            platform=platform,
+            device=device,
+            package=package,
+            process=process,
+            metrics=metrics,
+            wifi=_setting_enabled(settings, "collectNetworkWifi", True),
+            surfaceview=_setting_enabled(
+                settings, "collectFpsSurfaceView", True
+            ),
+            record=_setting_enabled(settings, "collectRecordScreen", False),
+            thermal=_setting_enabled(settings, "collectThermal", False),
+            record_options={
+                "record_max_size": settings.get("recordMaxSize") or "720",
+                "record_max_fps": settings.get("recordMaxFps") or "60",
+                "record_video_bit_rate": settings.get("recordVideoBitRate")
+                or "4M",
+                "record_no_audio": settings.get("recordNoAudio", "1"),
+            },
+        )
+        if platform == "iOS":
+            options.process_start = str(
+                (self._ios_process_rows.get(process) or {}).get("start") or ""
+            )
+        return options
+
+    @staticmethod
+    def _duration_ms_from_settings(settings):
+        try:
+            minutes = float(settings.get("duration") or 0)
+        except (TypeError, ValueError):
+            minutes = 0.0
+        if minutes <= 0 or minutes != minutes:
+            return 0
+        return int(minutes * 60 * 1000)
+
+    def _load_unity_settings(self):
+        settings = self._read_settings()
+        self._load_thresholds(settings)
+        self._update_metrics_summary(settings)
+        self._unity_deep_profiling = _setting_enabled(
+            settings, "unityDeepProfiling", False
+        )
+        raw_areas = settings.get("unityAreas")
+        areas = None
+        if isinstance(raw_areas, str) and raw_areas.strip():
+            try:
+                parsed = json.loads(raw_areas)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, list):
+                areas = [str(item) for item in parsed if str(item).strip()]
+        elif isinstance(raw_areas, list):
+            areas = [str(item) for item in raw_areas if str(item).strip()]
+        self._unity_areas = areas
+        enabled = _setting_enabled(settings, "collectUnity", False)
+        blocked = self.unity_switch.blockSignals(True)
+        try:
+            self.unity_switch.setChecked(enabled)
+        finally:
+            self.unity_switch.blockSignals(blocked)
+
+    def _save_unity_settings(self, enabled=None):
+        values = {
+            "unityDeepProfiling": "1" if self._unity_deep_profiling else "0",
+            "unityAreas": json.dumps(
+                self._unity_areas, ensure_ascii=False
+            )
+            if self._unity_areas is not None
+            else "",
+        }
+        if enabled is not None:
+            values["collectUnity"] = "1" if enabled else "0"
+        try:
+            ApmSettingsCache.save(values)
+        except Exception:
+            logger.debug("failed to save Unity settings", exc_info=True)
+
+    def _set_unity_status(self, text, state="idle"):
+        set_status_pill(self.unity_status_label, text, state)
+
+    def _load_thresholds(self, settings):
+        result = {}
+        for key, name in (
+            ("cpuWarning", "cpu"),
+            ("memWarning", "memory"),
+            ("fpsWarning", "fps"),
+            ("gpuWarning", "gpu"),
+        ):
+            try:
+                value = int(float(settings.get(key) or 0))
+            except (TypeError, ValueError):
+                value = 0
+            result[name] = max(0, value)
+        self._thresholds = result
+
+    def _update_metrics_summary(self, settings):
+        defaults = {
+            "collectCpu",
+            "collectMemory",
+            "collectNetwork",
+            "collectNetworkWifi",
+            "collectFileIO",
+            "collectFps",
+            "collectFpsSurfaceView",
+            "collectGpu",
+        }
+        titles = []
+        for metric, key in METRIC_SETTING_KEYS:
+            if _setting_enabled(settings, key, key in defaults):
+                titles.append(METRIC_TITLES.get(metric, metric))
+        if _setting_enabled(settings, "collectUnity", False):
+            titles.append("Unity")
+        text = (
+            "将采集: {}".format(" / ".join(titles))
+            if titles
+            else "未启用任何采集指标"
+        )
+        self.metrics_summary_label.setText(text)
+        self.metrics_summary_label.setToolTip(text)
+
+    @staticmethod
+    def _value_number(value):
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        if number != number or number in (float("inf"), float("-inf")):
+            return None
+        return number
+
+    def _apply_metric_threshold(self, name, payload):
+        card = self.metric_grid.card(name)
+        if card is None:
+            return
+        values = payload.get("values") if isinstance(payload, dict) else None
+        values = values if isinstance(values, dict) else (
+            payload if isinstance(payload, dict) else {}
+        )
+        limits = self._thresholds or {}
+        warning = False
+        text = ""
+        if name == "cpu":
+            limit = limits.get("cpu", 0)
+            value = self._value_number(values.get("appCpuRate"))
+            if limit > 0 and value is not None and value >= limit:
+                warning = True
+                text = "CPU 使用率 {}% 超过告警阈值 {}%".format(
+                    self._format_threshold(value), limit
+                )
+        elif name == "memory":
+            limit = limits.get("memory", 0)
+            value = self._value_number(values.get("totalPass"))
+            if limit > 0 and value is not None and value >= limit:
+                warning = True
+                text = "内存 {} MB 超过告警阈值 {} MB".format(
+                    self._format_threshold(value), limit
+                )
+        elif name == "fps":
+            limit = limits.get("fps", 0)
+            value = self._value_number(values.get("fps"))
+            if limit > 0 and value is not None and value > 0 and value <= limit:
+                warning = True
+                text = "FPS {} 低于告警阈值 {}".format(
+                    self._format_threshold(value), limit
+                )
+        elif name == "gpu":
+            limit = limits.get("gpu", 0)
+            value = self._value_number(values.get("gpu"))
+            if limit > 0 and value is not None and value >= limit:
+                warning = True
+                text = "GPU 使用率 {}% 超过告警阈值 {}%".format(
+                    self._format_threshold(value), limit
+                )
+        card.set_warning(warning, text)
+
+    @staticmethod
+    def _format_threshold(value):
+        if abs(value - round(value)) < 1e-9:
+            return str(int(round(value)))
+        return "{:.1f}".format(value)
+
+    def _update_unity_controls(self):
+        android = self.current_platform() == "Android"
+        if hasattr(self, "unity_card"):
+            self.unity_card.setVisible(android)
+        capable = self._unity_capable()
+        connected = bool(self._unity_connected)
+        self.unity_switch.setEnabled(android)
+        self.unity_options_button.setEnabled(android)
+        self.unity_snapshot_button.setEnabled(
+            android
+            and self._service_supports("unity_snapshot")
+            and connected
+            and not self._unity_snapshot_running
+        )
+        self.unity_button.setEnabled(
+            android
+            and (connected if capable else True)
+            and not self._unity_in_flight
+        )
+        self.unity_captures_refresh_button.setEnabled(
+            android and self._service_supports("list_unity_captures")
+        )
+        if not android:
+            self.unity_stats_panel.setVisible(False)
+
+    def _update_unity_capture_empty(self):
+        empty = self.unity_capture_list.count() == 0
+        self.unity_capture_list.setVisible(not empty)
+        self.unity_capture_empty_label.setVisible(empty)
+
+    def _start_unity_stats_timer(self):
+        if (
+            self.current_platform() != "Android"
+            or not self._service_supports("unity_stats")
+        ):
+            return
+        if not self._unity_stats_timer.isActive():
+            self._unity_stats_timer.start()
+
+    def _stop_unity_stats_timer(self):
+        try:
+            self._unity_stats_timer.stop()
+        except Exception:
+            pass
+        self._unity_stats_in_flight = False
+
+    def showEvent(self, event):  # noqa: N802 - Qt override
+        super().showEvent(event)
+        if not self._closed:
+            self._load_unity_settings()
+            self._update_unity_controls()
+            if self.unity_switch.isChecked() and self._unity_capable():
+                self._start_unity_stats_timer()
+                self._maybe_arm_unity()
+            self._refresh_unity_captures()
 
     # ------------------------------------------------------------- selection
 
@@ -574,6 +1115,10 @@ class LivePage(QWidget):
         if isinstance(entry, dict):
             package = str(entry.get("packageName") or "").strip()
             process = str(entry.get("processName") or "").strip()
+            if platform == "iOS":
+                ios_targets = entry.get("iosTargets")
+                if isinstance(ios_targets, dict) and ios_targets.get("process"):
+                    process = str(ios_targets.get("process") or "").strip()
         if not package:
             defaults = self._default_selection()
             package = str(defaults.get("defaultPackageName") or "").strip()
@@ -595,13 +1140,24 @@ class LivePage(QWidget):
         device = self.current_device()
         if not platform or not device:
             return
-        try:
-            self._service.save_selection(
-                platform,
-                device,
-                package_name=package,
-                process_name=process,
+        process_value = process
+        ios_targets = None
+        if platform == "iOS" and process not in (None, ""):
+            text = str(process).strip()
+            prefix, separator, name = text.partition(":")
+            process_value = (
+                name if separator and prefix.isascii() and prefix.isdecimal()
+                else text
             )
+            ios_targets = {"process": process_value, "network_process": ""}
+        try:
+            kwargs = {
+                "package_name": package,
+                "process_name": process_value,
+            }
+            if ios_targets is not None:
+                kwargs["ios_targets"] = ios_targets
+            self._service.save_selection(platform, device, **kwargs)
         except Exception:
             logger.debug("failed to save APM selection", exc_info=True)
 
@@ -719,6 +1275,23 @@ class LivePage(QWidget):
             self._packages_token = None
         finally:
             self._syncing = False
+        self._update_unity_controls()
+        if self.current_platform() != "Android":
+            self._stop_unity_stats_timer()
+            if self._unity_connected and self._service_supports("unity_disarm"):
+                self._run_worker(
+                    self._service.unity_disarm,
+                    kwargs={
+                        "stop": True,
+                        "discard": not self._service_is_active(),
+                    },
+                )
+            self._unity_connected = False
+            self._unity_target_key = None
+            self._set_unity_status("仅 Android 支持", "idle")
+        elif self.unity_switch.isChecked():
+            self._start_unity_stats_timer()
+            self._maybe_arm_unity()
         self.refresh_devices()
 
     def refresh_packages(self):
@@ -880,6 +1453,7 @@ class LivePage(QWidget):
         finally:
             self.process_combo.blockSignals(blocked)
         self._active_process = ""
+        self._ios_process_rows = {}
 
     def refresh_processes(self, *args, silent=False):
         """Read the candidate process list for the selected package."""
@@ -899,9 +1473,28 @@ class LivePage(QWidget):
         self._processes_token = token
         if not silent:
             self._set_process_status("正在读取进程…")
+        use_ios_rows = (
+            platform == "iOS"
+            and self._service_supports("list_ios_processes")
+        )
 
         def task():
             try:
+                if use_ios_rows:
+                    rows = self._service.list_ios_processes(device, package)
+                    processes = []
+                    for row in rows or []:
+                        if isinstance(row, dict):
+                            value = row.get("process") or ""
+                            if not value and row.get("pid") and row.get("name"):
+                                value = "{}:{}".format(
+                                    row.get("pid"), row.get("name")
+                                )
+                        else:
+                            value = str(row or "").strip()
+                        if value and value not in processes:
+                            processes.append(value)
+                    return token, True, (processes, list(rows or []))
                 return token, True, loader(platform, device, package)
             except Exception as exc:
                 return token, False, format_exception(exc)
@@ -922,6 +1515,19 @@ class LivePage(QWidget):
             self._log("[错误] 读取进程失败: {}".format(payload))
 
     def _on_processes_loaded(self, processes):
+        ios_rows = None
+        if (
+            isinstance(processes, tuple)
+            and len(processes) == 2
+            and isinstance(processes[1], (list, type(None)))
+        ):
+            processes, ios_rows = processes
+        if ios_rows is not None:
+            self._ios_process_rows = {
+                str(row.get("process")): row
+                for row in ios_rows
+                if isinstance(row, dict) and row.get("process")
+            }
         items = []
         for entry in processes or []:
             value = str(entry).strip()
@@ -941,12 +1547,23 @@ class LivePage(QWidget):
         package = self.selected_package()
         _saved_package, preferred_process = self._saved_target(platform, device)
         selected = ""
+
+        def process_name(candidate):
+            prefix, separator, name = str(candidate).partition(":")
+            if separator and prefix.isascii() and prefix.isdecimal():
+                return name
+            return str(candidate)
+
         if preferred_process and preferred_process in items:
             selected = preferred_process
-        else:
+        elif preferred_process:
             for candidate in items:
-                name = candidate.split(":", 1)[1] if ":" in candidate else candidate
-                if name == package:
+                if process_name(candidate) == preferred_process:
+                    selected = candidate
+                    break
+        if not selected:
+            for candidate in items:
+                if process_name(candidate) == package:
                     selected = candidate
                     break
         if not selected:
@@ -962,6 +1579,7 @@ class LivePage(QWidget):
         self._active_process = selected
         self._remember_selection(package=package, process=selected)
         self._set_process_status("{} 个进程".format(len(items)))
+        self._maybe_arm_unity()
 
     def _poll_processes(self):
         if self._closed or self._service_closed():
@@ -1003,6 +1621,7 @@ class LivePage(QWidget):
             self._remember_selection(package=package, process=process)
         if process:
             self._set_process_status("已选择进程")
+            self._maybe_arm_unity(fresh=True)
         elif self.process_combo.count() == 0:
             self._set_process_status("未发现进程，可点击“启动应用”等待应用启动")
 
@@ -1082,6 +1701,23 @@ class LivePage(QWidget):
 
         self._cancel_process_poll()
         self._remember_selection(package=package, process=process or "")
+        settings = self._read_settings()
+        self._load_thresholds(settings)
+        self._update_metrics_summary(settings)
+        options = self._capture_options_from_settings(
+            settings, platform, device, package, process
+        )
+        duration_ms = self._duration_ms_from_settings(settings)
+        self._active_duration_ms = duration_ms
+        self._pending_unity_request = bool(
+            platform == "Android"
+            and self.unity_switch.isChecked()
+            and self._unity_capable()
+        )
+        unity_deep = bool(self._unity_deep_profiling)
+        unity_areas = (
+            list(self._unity_areas) if self._unity_areas is not None else None
+        )
         self._start_in_flight = True
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(False)
@@ -1089,18 +1725,37 @@ class LivePage(QWidget):
         self._log(
             "开始采集: {} @ {} ({})".format(package, device, platform)
         )
-
-        options = CaptureOptions(
-            platform=platform,
-            device=device,
-            package=package,
-            process=process,
-        )
+        if self._pending_unity_request:
+            self._log("正在等待 Unity 连接（最长 {:.0f} 秒）…".format(
+                UNITY_CONNECT_TIMEOUT_SECONDS
+            ))
         service = self._service
 
         def task():
             if getattr(service, "is_closed", False):
                 raise RuntimeError("DesktopService is closed")
+            unity_wait_result = None
+            if self._pending_unity_request:
+                try:
+                    wait = getattr(service, "unity_wait", None)
+                    if callable(wait):
+                        unity_wait_result = wait(
+                            platform,
+                            device,
+                            package,
+                            process=process,
+                            deep_profiling=unity_deep,
+                            areas=unity_areas,
+                            record=False,
+                            fresh=True,
+                            timeout=UNITY_CONNECT_TIMEOUT_SECONDS,
+                        )
+                except Exception as exc:
+                    unity_wait_result = {
+                        "status": 0,
+                        "available": False,
+                        "msg": str(exc),
+                    }
             target = service.select_target(
                 platform=platform,
                 device=device,
@@ -1109,8 +1764,49 @@ class LivePage(QWidget):
             )
             if getattr(service, "is_closed", False):
                 raise RuntimeError("DesktopService is closed")
-            session = service.start_apm(options)
-            return target, session
+            try:
+                session = service.start_apm(options)
+            except Exception:
+                if (
+                    self._pending_unity_request
+                    and isinstance(unity_wait_result, dict)
+                    and unity_wait_result.get("available")
+                ):
+                    disarm = getattr(service, "unity_disarm", None)
+                    if callable(disarm):
+                        try:
+                            disarm(stop=True, discard=True)
+                        except Exception:
+                            logger.debug(
+                                "failed to release Unity after start error",
+                                exc_info=True,
+                            )
+                raise
+            unity_start_result = unity_wait_result
+            if (
+                self._pending_unity_request
+                and isinstance(unity_wait_result, dict)
+                and unity_wait_result.get("available")
+            ):
+                try:
+                    starter = getattr(service, "unity_start", None)
+                    if callable(starter):
+                        unity_start_result = starter(
+                            platform,
+                            device,
+                            package,
+                            process=process,
+                            deep_profiling=unity_deep,
+                            areas=unity_areas,
+                            record=True,
+                        )
+                except Exception as exc:
+                    unity_start_result = {
+                        "status": 0,
+                        "available": False,
+                        "msg": str(exc),
+                    }
+            return target, session, unity_start_result
 
         worker = self._run_worker(
             task,
@@ -1119,6 +1815,7 @@ class LivePage(QWidget):
         )
         if worker is None:
             self._start_in_flight = False
+            self._pending_unity_request = False
             self._set_running(self._service_is_active())
 
     def _on_capture_started(self, result):
@@ -1127,8 +1824,11 @@ class LivePage(QWidget):
         self._start_in_flight = False
         target = None
         session = result
-        if isinstance(result, (tuple, list)) and len(result) == 2:
-            target, session = result
+        unity_result = None
+        if isinstance(result, (tuple, list)) and len(result) >= 2:
+            target, session = result[0], result[1]
+            if len(result) >= 3:
+                unity_result = result[2]
         package = (
             self._field(session, "package", "")
             or self._field(target, "package", "")
@@ -1144,16 +1844,61 @@ class LivePage(QWidget):
         if pid:
             detail += " (pid {})".format(pid)
         self._log("采集已开始: {}".format(detail))
+        if self._pending_unity_request:
+            if isinstance(unity_result, dict) and unity_result.get("available"):
+                self._unity_connected = True
+                self._unity_recording = True
+                mode = (
+                    "Protocol"
+                    if unity_result.get("mode") == "protocol"
+                    else "Helper"
+                )
+                version = unity_result.get("unity_version") or ""
+                self._set_unity_status("已连接 · {}".format(mode), "success")
+                self._log(
+                    "Unity 采集已开始: {} {}".format(
+                        mode, version
+                    ).strip()
+                )
+                self._start_unity_stats_timer()
+            else:
+                message = (
+                    unity_result.get("msg")
+                    if isinstance(unity_result, dict)
+                    else "Unity 不可用"
+                ) or "Unity 不可用"
+                self._unity_connected = False
+                self._unity_recording = False
+                self._set_unity_status("未连接", "idle")
+                self._log(
+                    "[提示] Unity 未连接，本次采集不含 Unity 数据: {}".format(
+                        message
+                    )
+                )
+        self._pending_unity_request = False
         self._set_status("采集中")
         self._set_running(True)
+        if self._active_duration_ms > 0:
+            self._duration_timer.start(int(self._active_duration_ms))
+        self._update_unity_controls()
 
     def _on_start_error(self, message):
         if self._closed:
             return
         self._start_in_flight = False
+        self._pending_unity_request = False
+        self._duration_timer.stop()
         self._log("[错误] 开始采集失败: {}".format(message))
         self._set_status("开始采集失败")
         self._set_running(self._service_is_active())
+        self._update_unity_controls()
+
+    def _on_duration_elapsed(self):
+        if self._closed:
+            return
+        if self._service_is_active() or self._start_in_flight:
+            self._log("已达到设定采集时长，自动停止采集")
+            self.stop_capture()
 
     def stop_capture(self):
         """Stop the active APM capture in a worker and archive the report."""
@@ -1161,12 +1906,24 @@ class LivePage(QWidget):
             return
         if self._stop_in_flight:
             return
+        self._duration_timer.stop()
         self._stop_in_flight = True
         self.stop_button.setEnabled(False)
         self._set_status("正在停止采集…")
         self._log("停止采集…")
+        service = self._service
+
+        def task():
+            disarm = getattr(service, "unity_disarm", None)
+            if callable(disarm):
+                try:
+                    disarm(stop=False, idle_only=False)
+                except Exception:
+                    logger.debug("failed to disarm Unity auto connect", exc_info=True)
+            return service.stop_apm()
+
         worker = self._run_worker(
-            self._service.stop_apm,
+            task,
             on_result=self._on_capture_stopped,
             on_error=self._on_stop_error,
         )
@@ -1178,6 +1935,14 @@ class LivePage(QWidget):
         if self._closed:
             return
         self._stop_in_flight = False
+        self._duration_timer.stop()
+        self._stop_unity_stats_timer()
+        if self._unity_recording or self._unity_connected:
+            self._unity_recording = False
+            self._unity_connected = False
+            self._unity_target_key = None
+            self._unity_recording = False
+            self._set_unity_status("未连接", "idle")
         scene = self._field(report, "scene", "")
         if scene:
             self._log("采集已停止，报告: {}".format(scene))
@@ -1186,6 +1951,8 @@ class LivePage(QWidget):
             self._log("采集已停止")
             self._set_status("采集已停止")
         self._set_running(self._service_is_active())
+        self._update_unity_controls()
+        self._refresh_unity_captures()
 
     def _on_stop_error(self, message):
         if self._closed:
@@ -1194,6 +1961,589 @@ class LivePage(QWidget):
         self._log("[错误] 停止采集失败: {}".format(message))
         self._set_status("停止采集失败")
         self._set_running(self._service_is_active())
+        self._update_unity_controls()
+
+    # ------------------------------------------------------ unity session
+
+    def _on_unity_switch_toggled(self, checked):
+        if self._closed:
+            return
+        self._save_unity_settings(enabled=bool(checked))
+        if not self._unity_capable():
+            self._update_unity_controls()
+            return
+        if checked:
+            if self.current_platform() != "Android":
+                self._log("Unity Profiler 仅支持 Android 平台")
+                self._set_unity_status("仅 Android 支持", "idle")
+                self._update_unity_controls()
+                return
+            device = self.current_device()
+            package = self.selected_package()
+            if not device or not package:
+                self.unity_panel_hint.setText(
+                    "请先选择设备和应用，Unity 连接会自动开始"
+                )
+                self.unity_stats_panel.setVisible(True)
+                self._set_unity_status("等待目标", "busy")
+                self._update_unity_controls()
+                return
+            self.unity_stats_panel.setVisible(True)
+            self._set_unity_status("正在连接…", "busy")
+            self._start_unity_stats_timer()
+            self._maybe_arm_unity(fresh=True, allow_active=True)
+        else:
+            self._stop_unity_stats_timer()
+            self._unity_connected = False
+            self._unity_target_key = None
+            self._unity_recording = False
+            self._set_unity_status("未连接", "idle")
+            self.unity_stats_panel.setVisible(False)
+            if self._service_supports("unity_disarm"):
+                self._run_worker(
+                    self._service.unity_disarm,
+                    kwargs={
+                        "stop": True,
+                        "discard": not self._service_is_active(),
+                    },
+                )
+        self._update_unity_controls()
+
+    def _maybe_arm_unity(self, fresh=False, allow_active=False):
+        if self._closed or not self.unity_switch.isChecked():
+            return
+        if self.current_platform() != "Android" or not self._unity_capable():
+            return
+        active = self._service_is_active()
+        if active and not allow_active:
+            return
+        if self._unity_arm_in_flight:
+            return
+        device = self.current_device()
+        package = self.selected_package()
+        if not device or not package:
+            return
+        if not self._service_supports("unity_arm"):
+            return
+        process = self.selected_process()
+        target_key = (device, package, process)
+        if (
+            self._unity_connected
+            and not fresh
+            and target_key == self._unity_target_key
+        ):
+            return
+        self._unity_target_key = target_key
+        platform = self.current_platform()
+        deep = bool(self._unity_deep_profiling)
+        areas = (
+            list(self._unity_areas) if self._unity_areas is not None else None
+        )
+        self._unity_arm_in_flight = True
+        self._set_unity_status("正在连接…", "busy")
+        service = self._service
+
+        def task():
+            try:
+                return service.unity_arm(
+                    platform,
+                    device,
+                    package,
+                    process=process,
+                    deep_profiling=deep,
+                    areas=areas,
+                    record=bool(active),
+                    fresh=bool(fresh),
+                )
+            except Exception as exc:
+                return {"status": 0, "available": False, "msg": str(exc)}
+
+        worker = self._run_worker(
+            task,
+            on_result=self._on_unity_arm_result,
+            on_error=self._on_unity_arm_error,
+        )
+        if worker is None:
+            self._unity_arm_in_flight = False
+
+    def _on_unity_arm_result(self, result):
+        self._unity_arm_in_flight = False
+        if self._closed:
+            return
+        if (
+            not self.unity_switch.isChecked()
+            or self.current_platform() != "Android"
+        ):
+            self._unity_connected = False
+            self._set_unity_status("未连接", "idle")
+            self._update_unity_controls()
+            return
+        self._start_unity_stats_timer()
+        available = isinstance(result, dict) and bool(result.get("available"))
+        if available:
+            self._unity_connected = True
+            if result.get("recording") is not None:
+                self._unity_recording = bool(result.get("recording"))
+            mode = (
+                "Protocol"
+                if result.get("mode") == "protocol"
+                else "Helper"
+            )
+            self._set_unity_status("已连接 · {}".format(mode), "success")
+            self.unity_stats_panel.setVisible(True)
+            self.unity_panel_hint.setText(
+                "Unity 已连接，实时刷新游戏内指标；开始采集后写入报告"
+            )
+            self._start_unity_stats_timer()
+            self._log("Unity 已连接: {} {}".format(
+                mode, result.get("unity_version") or ""
+            ).strip())
+            self._refresh_unity_captures()
+        elif isinstance(result, dict) and result.get("arming"):
+            self._set_unity_status("等待 Unity…", "busy")
+            message = result.get("msg") or "游戏启动后会自动连接"
+            self.unity_panel_hint.setText("等待 Unity 连接：{}".format(message))
+        else:
+            message = (
+                result.get("msg")
+                if isinstance(result, dict)
+                else "Unity 连接失败"
+            ) or "Unity 连接失败"
+            self._set_unity_status("未连接", "idle")
+            self.unity_panel_hint.setText("Unity 未连接：{}".format(message))
+            self._log("[提示] Unity 未连接: {}".format(message))
+        self._update_unity_controls()
+
+    def _on_unity_arm_error(self, message):
+        self._unity_arm_in_flight = False
+        if self._closed:
+            return
+        if not self.unity_switch.isChecked():
+            self._unity_connected = False
+            self._update_unity_controls()
+            return
+        self._set_unity_status("连接失败", "error")
+        self.unity_panel_hint.setText("Unity 连接失败：{}".format(message))
+        self._log("[错误] Unity 连接失败: {}".format(message))
+        self._update_unity_controls()
+
+    @staticmethod
+    def _unity_stats_reason(reason, msg=""):
+        texts = {
+            "protocol_mode": "Protocol 模式正在解析原始 Profiler 流，等待计数器…",
+            "parse_error": "原始 Profiler 流解析失败，请确认 Unity 版本为 2022.2+",
+            "unsupported_version": "当前 Unity Profiler 流版本暂不支持解析",
+            "helper_outdated": "游戏内采集脚本版本过旧，请更新 Helper 脚本",
+            "no_markers": "已连接 Unity，等待 Profiler 计数器上报…",
+            "unsupported_unity_version": "当前 Unity 版本不支持 ProfilerRecorder",
+            "not_running": "等待 Unity 连接；游戏启动后会自动连接",
+        }
+        text = texts.get(reason, "Unity 指标暂不可用")
+        return "{}：{}".format(text, msg) if msg else text
+
+    def _poll_unity_stats(self):
+        if self._closed or not self.unity_switch.isChecked():
+            return
+        if self.current_platform() != "Android":
+            return
+        if not self._service_supports("unity_stats"):
+            return
+        if self._unity_stats_in_flight or self._unity_snapshot_running:
+            return
+        self._unity_stats_in_flight = True
+        worker = self._run_worker(
+            self._service.unity_stats,
+            on_result=self._on_unity_stats_result,
+            on_error=self._on_unity_stats_error,
+        )
+        if worker is None:
+            self._unity_stats_in_flight = False
+
+    def _on_unity_stats_result(self, result):
+        self._unity_stats_in_flight = False
+        if self._closed:
+            return
+        if (
+            not self.unity_switch.isChecked()
+            or self.current_platform() != "Android"
+        ):
+            self._unity_connected = False
+            self._update_unity_controls()
+            return
+        if isinstance(result, dict) and result.get("available"):
+            first = not self._unity_connected
+            self._unity_connected = True
+            self.unity_stats_panel.setVisible(True)
+            mode = (
+                "Protocol"
+                if result.get("mode") == "protocol"
+                else "Helper"
+            )
+            recording = bool(result.get("recording"))
+            self._set_unity_status(
+                "{} · {}".format("已录制" if recording else "已连接", mode),
+                "success",
+            )
+            values = result.get("values")
+            values = values if isinstance(values, dict) else {}
+            for defn in UNITY_TILES:
+                label = self.unity_tile_labels.get(defn[0])
+                if label is not None:
+                    label.setText(_format_unity_tile(defn, values.get(defn[0])))
+            hint = (
+                "来自游戏内 ProfilerRecorder，每 0.5 秒采样、1 秒刷新。"
+                if mode == "Helper"
+                else "由 Protocol 模式实时解析 Unity Profiler 原始流，1 秒刷新。"
+            )
+            missing = result.get("missing") or []
+            if isinstance(missing, list) and missing:
+                hint += " 未提供：{}".format(", ".join(str(m) for m in missing))
+            if result.get("frame") is not None:
+                hint += " 当前帧：{}".format(result.get("frame"))
+            self.unity_panel_hint.setText(hint)
+            if first:
+                self._log("Unity 面板已连接: {} {}".format(
+                    mode, result.get("unity_version") or ""
+                ).strip())
+            self._update_unity_controls()
+        else:
+            self._unity_connected = False
+            if self.unity_switch.isChecked():
+                self.unity_stats_panel.setVisible(True)
+                if not self._unity_arm_in_flight:
+                    self._set_unity_status("等待 Unity…", "busy")
+                reason = result.get("reason") if isinstance(result, dict) else ""
+                message = result.get("msg") if isinstance(result, dict) else ""
+                self.unity_panel_hint.setText(
+                    self._unity_stats_reason(reason, message or "")
+                )
+            self._update_unity_controls()
+
+    def _on_unity_stats_error(self, message):
+        self._unity_stats_in_flight = False
+        if self._closed:
+            return
+        if not self.unity_switch.isChecked():
+            self._update_unity_controls()
+            return
+        if self.unity_switch.isChecked():
+            self.unity_panel_hint.setText(
+                "Unity 状态读取失败：{}".format(message)
+            )
+
+    def _unity_snapshot(self):
+        if self._reject_if_closed():
+            return
+        if self._unity_snapshot_running:
+            return
+        if (
+            self._unity_capable()
+            and not self._unity_connected
+        ):
+            self._log("请先连接 Unity（打开 Unity Profiler 开关并等待连接成功）")
+            self._set_status("Unity 未连接")
+            return
+        loader = getattr(self._service, "unity_snapshot", None)
+        if not callable(loader) or not self._service_supports("unity_snapshot"):
+            self._log("[错误] MemoryProfiler 抓取不可用")
+            return
+        self._unity_snapshot_running = True
+        self._update_unity_controls()
+        self._set_status("正在抓取 MemoryProfiler 快照…")
+        self._log("MemoryProfiler 快照抓取开始")
+        worker = self._run_worker(
+            loader,
+            on_result=self._on_unity_snapshot_result,
+            on_error=self._on_unity_snapshot_error,
+        )
+        if worker is None:
+            self._unity_snapshot_running = False
+            self._update_unity_controls()
+
+    def _on_unity_snapshot_result(self, result):
+        self._unity_snapshot_running = False
+        if self._closed:
+            return
+        self._update_unity_controls()
+        if isinstance(result, dict) and result.get("status") == 1:
+            name = result.get("name") or result.get("file") or "snapshot"
+            size = result.get("size") or 0
+            try:
+                size_text = "{:.2f} MB".format(float(size) / 1024 / 1024)
+            except (TypeError, ValueError):
+                size_text = ""
+            text = "MemoryProfiler 快照已保存: {} {}".format(
+                name, size_text
+            ).strip()
+            warning = result.get("warning")
+            if warning:
+                text += "（{}）".format(warning)
+            self._log(text)
+            self._set_status("内存快照已保存")
+            self._refresh_unity_captures()
+        else:
+            message = (
+                result.get("msg") if isinstance(result, dict) else str(result)
+            ) or "snapshot failed"
+            self._log("[错误] MemoryProfiler 抓取失败: {}".format(message))
+            self._set_status("内存快照抓取失败")
+
+    def _on_unity_snapshot_error(self, message):
+        self._unity_snapshot_running = False
+        if self._closed:
+            return
+        self._update_unity_controls()
+        self._log("[错误] MemoryProfiler 抓取失败: {}".format(message))
+        self._set_status("内存快照抓取失败")
+
+    def _unity_area_catalog(self):
+        versions = None
+        getter = getattr(self._service, "unity_versions", None)
+        if callable(getter) and self._service_supports("unity_versions"):
+            try:
+                versions = getter()
+            except Exception:
+                versions = None
+        if isinstance(versions, dict):
+            areas = versions.get("areas")
+            defaults = versions.get("default_areas")
+            if isinstance(areas, list) and areas:
+                if not isinstance(defaults, list):
+                    defaults = [
+                        item.get("name")
+                        for item in areas
+                        if isinstance(item, dict)
+                        and item.get("default_enabled", True)
+                    ]
+                return areas, list(defaults)
+        areas = unity_supported_areas()
+        defaults = unity_default_areas()
+        return areas, list(defaults)
+
+    def _open_unity_options(self):
+        if self._reject_if_closed():
+            return
+        areas, defaults = self._unity_area_catalog()
+        selected = set(
+            self._unity_areas if self._unity_areas is not None else defaults
+        )
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Unity Profiler 模块")
+        dialog.setMinimumWidth(560)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
+        deep = QCheckBox("Deep Profiling（仅影响后续帧，需要构建支持）", dialog)
+        deep.setChecked(bool(self._unity_deep_profiling))
+        layout.addWidget(deep)
+        hint = QLabel(
+            "Profiler Modules 会立即发送给 Player；Helper 模式不支持这两项设置。",
+            dialog,
+        )
+        hint.setProperty("role", "sectionSubtitle")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(8)
+        checks = {}
+        for index, area in enumerate(areas or []):
+            if not isinstance(area, dict):
+                continue
+            name = str(area.get("name") or "")
+            if not name:
+                continue
+            label = str(area.get("label") or name)
+            check = QCheckBox(label, dialog)
+            check.setChecked(name in selected)
+            grid.addWidget(check, index // 3, index % 3)
+            checks[name] = check
+        layout.addLayout(grid)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dialog
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        self._unity_deep_profiling = bool(deep.isChecked())
+        if checks:
+            self._unity_areas = [
+                name for name, check in checks.items() if check.isChecked()
+            ]
+        else:
+            self._unity_areas = None
+        self._save_unity_settings()
+        self._log(
+            "Unity Profiler 设置已更新: 模块 {}/{} · Deep {}".format(
+                len(self._unity_areas or []),
+                len(checks) if checks else 0,
+                "ON" if self._unity_deep_profiling else "OFF",
+            )
+        )
+        if self._unity_connected and self._service_supports("unity_options"):
+            areas_value = (
+                list(self._unity_areas)
+                if self._unity_areas is not None
+                else None
+            )
+            deep_value = bool(self._unity_deep_profiling)
+            service = self._service
+
+            def task():
+                return service.unity_options(
+                    deep_profiling=deep_value, areas=areas_value
+                )
+
+            self._run_worker(
+                task,
+                on_result=self._on_unity_options_result,
+                on_error=lambda msg: self._log(
+                    "[错误] Unity 设置应用失败: {}".format(msg)
+                ),
+            )
+        else:
+            self._log("Unity 设置已保存，下次连接时生效")
+
+    def _on_unity_options_result(self, result):
+        if self._closed:
+            return
+        if isinstance(result, dict) and result.get("status") == 1:
+            ignored = result.get("ignored_options") or []
+            if ignored:
+                self._log(
+                    "Unity 设置已应用；Helper 模式忽略: {}".format(
+                        ", ".join(str(item) for item in ignored)
+                    )
+                )
+            else:
+                self._log("Unity 设置已应用")
+        else:
+            message = (
+                result.get("msg") if isinstance(result, dict) else str(result)
+            ) or "apply options failed"
+            self._log("[错误] Unity 设置应用失败: {}".format(message))
+
+    def _refresh_unity_captures(self):
+        if self._closed or not self._service_supports("list_unity_captures"):
+            return
+        service = self._service
+
+        def task():
+            items = []
+            for kind in ("memory", "frame"):
+                try:
+                    rows = service.list_unity_captures(kind) or []
+                except Exception:
+                    rows = []
+                for row in rows:
+                    if isinstance(row, dict):
+                        entry = dict(row)
+                        entry["kind"] = row.get("kind") or kind
+                        items.append(entry)
+            items.sort(
+                key=lambda entry: (
+                    str(entry.get("captured_at") or ""),
+                    str(entry.get("name") or ""),
+                ),
+                reverse=True,
+            )
+            return items
+
+        self._run_worker(task, on_result=self._on_unity_captures_result)
+
+    def _on_unity_captures_result(self, items):
+        if self._closed:
+            return
+        self.unity_capture_list.clear()
+        for row in (items or [])[:50]:
+            if not isinstance(row, dict):
+                continue
+            kind = str(row.get("kind") or "")
+            kind_label = "内存" if kind == "memory" else "渲染帧"
+            parts = [kind_label]
+            captured_at = str(row.get("captured_at") or "").strip()
+            if captured_at:
+                parts.append(captured_at)
+            app = str(row.get("app") or row.get("scene") or "").strip()
+            if app:
+                parts.append(app)
+            name = str(row.get("name") or "").strip()
+            if name:
+                parts.append(name)
+            item = QListWidgetItem(" · ".join(parts))
+            item.setData(Qt.UserRole, row)
+            item.setToolTip("双击查看 {}".format(name))
+            self.unity_capture_list.addItem(item)
+        self._update_unity_capture_empty()
+
+    def _open_unity_capture_item(self, item):
+        if item is None or self._closed:
+            return
+        row = item.data(Qt.UserRole)
+        if not isinstance(row, dict):
+            return
+        scene = str(row.get("scene") or "")
+        name = str(row.get("name") or "")
+        loader = getattr(self._service, "load_unity_capture", None)
+        if not callable(loader) or not self._service_supports(
+            "load_unity_capture"
+        ):
+            self._log("[错误] 抓取详情不可用")
+            return
+        if not scene or not name:
+            return
+        self._run_worker(
+            loader,
+            args=(scene, name),
+            on_result=self._on_unity_capture_loaded,
+            on_error=lambda msg: self._log(
+                "[错误] 加载抓取失败: {}".format(msg)
+            ),
+        )
+
+    def _on_unity_capture_loaded(self, payload):
+        if self._closed:
+            return
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("data"), dict
+        ):
+            self._log("[错误] 抓取数据无效")
+            return
+        dialog = QDialog(self)
+        dialog.setAttribute(Qt.WA_DeleteOnClose, True)
+        kind = str(payload.get("kind") or "")
+        kind_label = "内存快照" if kind == "memory" else "渲染帧"
+        dialog.setWindowTitle(
+            "{} · {}".format(kind_label, payload.get("name") or "")
+        )
+        dialog.resize(1040, 740)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(12, 10, 12, 10)
+        detail = CaptureDetail(dialog)
+        layout.addWidget(detail, 1)
+        report = ReportData(
+            scene=str(payload.get("scene") or ""),
+            path=str(payload.get("report_dir") or ""),
+        )
+        try:
+            detail.set_document(
+                payload.get("data"),
+                kind=payload.get("kind"),
+                report=report,
+                name=str(payload.get("name") or ""),
+            )
+        except Exception:
+            logger.exception("failed to render Unity capture detail")
+        self._capture_dialogs.append(dialog)
+
+        def cleanup(_result=None, d=dialog):
+            if d in self._capture_dialogs:
+                self._capture_dialogs.remove(d)
+
+        dialog.finished.connect(cleanup)
+        dialog.show()
 
     def capture_unity_frame(self):
         """Trigger Unity FrameDebugger capture through the application facade."""
@@ -1201,29 +2551,63 @@ class LivePage(QWidget):
             return
         if self._unity_in_flight:
             return
+        if self._unity_capable() and not self._unity_connected:
+            self._log("请先连接 Unity（打开 Unity Profiler 开关并等待连接成功）")
+            self._set_status("Unity 未连接")
+            return
+        frames = (
+            int(self.unity_frames_spin.value())
+            if hasattr(self, "unity_frames_spin")
+            else 1
+        )
+        timeout = 10
         self._unity_in_flight = True
         self._unity_started_logged = True
         self._unity_terminal = False
         self._unity_failure_logged = False
-        self.unity_button.setEnabled(False)
+        self._update_unity_controls()
         self._set_status("正在抓取 Unity 帧…")
         self._log("FrameDebugger 抓帧开始")
         worker = self._run_worker(
             self._service.capture_unity_frame,
-            kwargs={"frames": 1, "timeout": 10},
+            kwargs={"frames": frames, "timeout": timeout},
             on_result=self._on_unity_frame_result,
             on_error=self._on_unity_error,
         )
         if worker is None:
             self._unity_in_flight = False
-            self.unity_button.setEnabled(True)
+            self._update_unity_controls()
 
     def _on_unity_frame_result(self, result):
         if self._closed:
             return
         self._unity_in_flight = False
-        self.unity_button.setEnabled(True)
-        if not self._unity_terminal:
+        self._update_unity_controls()
+        if self._unity_terminal:
+            return
+        if isinstance(result, dict):
+            if result.get("status") == 1:
+                parts = ["FrameDebugger 抓帧完成"]
+                name = result.get("name") or result.get("msg") or ""
+                if name:
+                    parts.append(str(name))
+                frames = result.get("frames")
+                if frames and int(frames) > 1:
+                    parts.append("{} 帧".format(frames))
+                events = result.get("event_count")
+                if events is not None:
+                    parts.append("{} 个事件".format(events))
+                warning = result.get("warning")
+                if warning:
+                    parts.append("警告: {}".format(warning))
+                self._log(" · ".join(parts))
+                self._set_status("抓帧完成")
+                self._refresh_unity_captures()
+            else:
+                message = result.get("msg") or "capture failed"
+                self._log("[错误] FrameDebugger 抓帧失败: {}".format(message))
+                self._set_status("抓帧失败")
+        else:
             self._log("FrameDebugger 抓帧结果: {}".format(result))
             self._set_status("抓帧完成")
 
@@ -1231,7 +2615,7 @@ class LivePage(QWidget):
         if self._closed:
             return
         self._unity_in_flight = False
-        self.unity_button.setEnabled(True)
+        self._update_unity_controls()
         if not self._unity_terminal:
             self._log("[错误] FrameDebugger 抓帧失败: {}".format(message))
             self._set_status("抓帧失败")
@@ -1275,6 +2659,9 @@ class LivePage(QWidget):
         self._set_status("正在执行 GPU 抓帧…")
         self._log("GPU 抓帧开始: {}".format(exe))
         service = self._service
+        gpu_options = {
+            "attach_last_report": bool(self.gpu_attach_last_check.isChecked())
+        }
 
         def task():
             if self._closed or getattr(service, "is_closed", False):
@@ -1286,6 +2673,7 @@ class LivePage(QWidget):
                     args=args,
                     frames=frames,
                     timeout=timeout,
+                    options=dict(gpu_options),
                     cancel_event=cancel_event,
                 )
             core = getattr(service, "core", None)
@@ -1297,6 +2685,7 @@ class LivePage(QWidget):
                 args=args,
                 frames=frames,
                 timeout=timeout,
+                options=dict(gpu_options),
                 cancel_event=cancel_event,
             )
 
@@ -1410,6 +2799,7 @@ class LivePage(QWidget):
             name = payload.get("metric")
             if name:
                 self.metric_grid.update_metric(name, payload)
+                self._apply_metric_threshold(name, payload)
         elif kind == "error":
             if (
                 payload.get("scope") == "unity"
@@ -1498,13 +2888,38 @@ class LivePage(QWidget):
             self._set_status("{}中…".format(label))
         elif phase == "completed":
             self._unity_terminal = True
+            result = payload.get("result")
             if payload.get("success", True):
-                self._log("{}完成".format(label))
+                detail = ""
+                if isinstance(result, dict):
+                    pieces = []
+                    name = result.get("name") or result.get("msg")
+                    if name:
+                        pieces.append(str(name))
+                    frames = result.get("frames") or payload.get("frames")
+                    if frames and int(frames) > 1:
+                        pieces.append("{} 帧".format(frames))
+                    events = result.get("event_count")
+                    if events is not None:
+                        pieces.append("{} 个事件".format(events))
+                    warning = result.get("warning")
+                    if warning:
+                        pieces.append("警告: {}".format(warning))
+                    detail = " · " + " · ".join(pieces) if pieces else ""
+                self._log("{}完成{}".format(label, detail))
                 self._set_status("抓帧完成")
+                self._refresh_unity_captures()
             else:
                 self._unity_failure_logged = True
-                error = payload.get("error") or payload.get("result")
-                self._log("{}失败: {}".format(label, error))
+                if isinstance(result, dict):
+                    message = result.get("msg") or result.get("error") or result
+                    frames = result.get("frames") or payload.get("frames") or 1
+                    self._log(
+                        "{}失败 ({} 帧): {}".format(label, frames, message)
+                    )
+                else:
+                    error = payload.get("error") or result
+                    self._log("{}失败: {}".format(label, error))
                 self._set_status("抓帧失败")
         elif phase == "failed":
             self._unity_terminal = True
@@ -1529,6 +2944,11 @@ class LivePage(QWidget):
         """
         self._closed = True
         self._cancel_process_poll()
+        try:
+            self._duration_timer.stop()
+        except Exception:
+            pass
+        self._stop_unity_stats_timer()
         event = self._gpu_cancel_event
         if event is not None:
             try:

@@ -57,6 +57,8 @@ class ApmSettingsCache:
         "collectDisk": "0",
         "collectEnergy": "0",
         "collectUnity": "0",
+        "unityDeepProfiling": "0",
+        "unityAreas": "",
     }
 
     @classmethod

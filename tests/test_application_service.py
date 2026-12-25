@@ -2094,6 +2094,294 @@ def test_export_report_validates_destination_and_handles_exporter_failure(tmp_pa
         service.export_report("scene_a", str(tmp_path / "out.zip"))
 
 
+class _FullUnity(FakeUnity):
+    def __init__(self):
+        super().__init__()
+        self.arm_result = {
+            "status": 1,
+            "available": True,
+            "arming": False,
+            "mode": "protocol",
+            "unity_version": "2022.3",
+        }
+        self.stats_result = {
+            "status": 1,
+            "available": True,
+            "mode": "protocol",
+            "values": {"cpu_frame_ms": 16.0},
+        }
+        self.snapshot_result = {"status": 1, "name": "memory_1.snap", "size": 100}
+
+    def arm(self, device_id, pkg, pid=None, **kwargs):
+        self.calls.append(("arm", device_id, pkg, pid, kwargs))
+        return dict(self.arm_result)
+
+    def wait_connected(self, timeout):
+        self.calls.append(("wait_connected", timeout))
+        return dict(self.arm_result)
+
+    def start(self, device_id, pkg, pid=None, **kwargs):
+        self.calls.append(("start", device_id, pkg, pid, kwargs))
+        return dict(self.arm_result)
+
+    def disarm(self, **kwargs):
+        self.calls.append(("disarm", kwargs))
+        return {"status": 1, "available": False}
+
+    def apply_options(self, **kwargs):
+        self.calls.append(("apply_options", kwargs))
+        return {"status": 1, **kwargs}
+
+    def stats(self):
+        self.calls.append(("stats",))
+        return dict(self.stats_result)
+
+    def snapshot(self, **kwargs):
+        self.calls.append(("snapshot", kwargs))
+        return dict(self.snapshot_result)
+
+
+def test_unity_facade_profiler_and_snapshot_delegates(tmp_path):
+    unity = _FullUnity()
+    service, _, _, _ = make_service(tmp_path, unity=unity)
+
+    unsupported = service.unity_arm("iOS", "udid", "com.app")
+    assert unsupported["available"] is False
+    assert "android" in unsupported["msg"]
+    unsupported = service.unity_arm("Android", "", "")
+    assert unsupported["status"] == 0
+
+    armed = service.unity_arm(
+        "Android",
+        "serial-1(Pixel)",
+        "com.demo.game",
+        process="123:com.demo.game:main",
+        deep_profiling=True,
+        areas=["CPU", "GPU"],
+        fresh=True,
+    )
+    assert armed["available"] is True
+    assert unity.calls[-1] == (
+        "arm",
+        "device-1",
+        "com.demo.game",
+        "123",
+        {
+            "deep_profiling": True,
+            "areas": ["CPU", "GPU"],
+            "record": False,
+            "fresh": True,
+        },
+    )
+
+    waited = service.unity_wait(
+        "Android", "serial-1(Pixel)", "com.demo.game", timeout=3
+    )
+    assert waited["available"] is True
+    assert unity.calls[-2][0] == "arm"
+    assert unity.calls[-1] == ("wait_connected", 3.0)
+
+    started = service.unity_start(
+        "Android", "serial-1(Pixel)", "com.demo.game", record=True
+    )
+    assert started["available"] is True
+    assert unity.calls[-1][0] == "start"
+    assert unity.calls[-1][4]["record"] is True
+
+    assert service.unity_disarm(stop=True, discard=True)["status"] == 1
+    assert unity.calls[-1] == (
+        "disarm",
+        {"stop": True, "discard": True, "idle_only": False},
+    )
+    assert service.unity_options(deep_profiling=False, areas=[])["status"] == 1
+    assert unity.calls[-1] == (
+        "apply_options",
+        {"deep_profiling": False, "areas": []},
+    )
+    assert service.unity_stats()["available"] is True
+    assert unity.calls[-1] == ("stats",)
+    snap = service.unity_snapshot(flags=15)
+    assert snap["status"] == 1
+    assert unity.calls[-1] == ("snapshot", {"flags": 15})
+    versions = service.unity_versions()
+    assert versions["status"] == 1
+    assert versions["areas"]
+
+
+def test_unity_capture_list_and_load(tmp_path):
+    report_dir = tmp_path / "report"
+    unity_dir = report_dir / "scene_a" / "unity"
+    unity_dir.mkdir(parents=True)
+    (unity_dir / "frame.frame-debugger.json").write_text(
+        json.dumps({"format": "perfcattle-frame-debugger", "events": []}),
+        encoding="utf-8",
+    )
+    service, _, _, _ = make_service(
+        tmp_path, store=_real_store(report_dir)
+    )
+    items = service.list_unity_captures("frame")
+    assert len(items) == 1
+    assert items[0]["scene"] == "scene_a"
+    assert items[0]["name"] == "frame.frame-debugger.json"
+    loaded = service.load_unity_capture("scene_a", "frame.frame-debugger.json")
+    assert loaded["kind"] == "frame"
+    assert loaded["report_dir"] == str(report_dir)
+    assert loaded["data"]["summary"]["event_count"] == 0
+    with pytest.raises(ValueError):
+        service.list_unity_captures("bogus")
+    with pytest.raises(ValueError):
+        service.load_unity_capture("scene_a", "../frame.frame-debugger.json")
+
+
+def test_start_apm_recording_and_cadence_and_error_throttle(
+    tmp_path, fake_collectors, monkeypatch
+):
+    recording = []
+
+    class RecordingScrcpy:
+        @classmethod
+        def start_record(cls, device, options=None):
+            recording.append(("start", device, dict(options or {})))
+            return 0
+
+        @classmethod
+        def stop_record(cls):
+            recording.append(("stop",))
+            return True
+
+    monkeypatch.setattr(service_module, "Scrcpy", RecordingScrcpy)
+    service, _, store, _ = make_service(tmp_path)
+    options = CaptureOptions(
+        platform="Android",
+        device="Pixel(Pixel 8)",
+        package="com.example.app",
+        interval=1.0,
+        metrics={"cpu": True},
+        baselines=False,
+        record=True,
+        record_options={"record_max_size": "1080"},
+    )
+    target = {"interval": 1.0}
+    assert service._metric_delay(options, target, "cpu") == 1.0
+    assert service._metric_delay(options, target, "memory_detail") == 3.0
+    assert service._metric_delay(options, target, "gpu_stats") == 2.0
+    assert service._metric_delay(options, target, "disk") == 3.0
+    assert service._metric_delay(options, target, "energy") == 2.0
+    assert service._metric_delay(
+        options, target, "gpu", {"gpu": None, "status": "unavailable"}
+    ) == 5.0
+    assert service._metric_delay(
+        options, target, "gpu", {"gpu": 40.0, "status": "ok"}
+    ) == 1.0
+
+    options.interval = 0.02
+    service.start_apm(options)
+    try:
+        assert wait_for(
+            lambda: any(call[0] == "start" for call in recording)
+        )
+        assert recording[0] == (
+            "start",
+            "device-1",
+            {"record_max_size": "1080"},
+        )
+        error_events = []
+
+        def collect_error(event):
+            if (
+                event.kind == "error"
+                and event.payload.get("metric") == "cpu"
+            ):
+                error_events.append(event)
+
+        service.subscribe(collect_error)
+        FakeCPU.error = RuntimeError("cpu sampler exploded")
+        assert wait_for(lambda: len(error_events) >= 1)
+        count = len(error_events)
+        time.sleep(0.12)
+        # Repeated identical failures inside the throttle window are suppressed.
+        assert len(error_events) == count == 1
+    finally:
+        FakeCPU.error = None
+        report = service.stop_apm()
+    assert recording[-1] == ("stop",)
+    make_calls = [c for c in store.calls if c[0] == "make_report"]
+    assert make_calls and make_calls[-1][1]["video"] == 1
+    assert report.scene == "apm_test_scene"
+
+
+def test_start_apm_ios_sets_request_target_context(
+    tmp_path, fake_collectors, monkeypatch
+):
+    calls = []
+    monkeypatch.setattr(
+        service_module.IOSPerformance,
+        "begin_request",
+        classmethod(lambda cls, *args: calls.append(("begin", args))),
+    )
+    monkeypatch.setattr(
+        service_module.IOSPerformance,
+        "end_request",
+        classmethod(lambda cls: calls.append(("end",))),
+    )
+    service, _, _, _ = make_service(tmp_path)
+    options = CaptureOptions(
+        platform="iOS",
+        device="udid-1",
+        package="com.example.ios",
+        process="123:com.example.ios",
+        interval=0.02,
+        metrics={"cpu": True},
+        baselines=False,
+        process_start="start-1",
+        network_process="456:net",
+        network_process_start="start-2",
+    )
+    service.start_apm(options)
+    try:
+        assert wait_for(lambda: ("end",) in calls)
+    finally:
+        service.stop_apm()
+    begins = [entry[1] for entry in calls if entry[0] == "begin"]
+    assert begins
+    assert begins[0] == (
+        "123:com.example.ios",
+        "start-1",
+        "456:net",
+        "start-2",
+    )
+
+
+def test_list_ios_processes_includes_start_times(tmp_path):
+    devices = FakeDevices()
+    devices.device_id = "udid-1"
+    devices.ios_processes = {
+        ("udid-1", "com.example.ios"): [
+            {"pid": 7, "name": "com.example.ios", "start": "now", "kind": "app"},
+            "9:plain",
+            {"pid": None, "name": "ignored"},
+        ]
+    }
+    service, _, _, _ = make_service(tmp_path, devices=devices)
+    rows = service.list_ios_processes("udid-1", "com.example.ios")
+    assert rows == [
+        {
+            "pid": 7,
+            "name": "com.example.ios",
+            "process": "7:com.example.ios",
+            "start": "now",
+            "kind": "app",
+        },
+        {
+            "pid": "9",
+            "name": "plain",
+            "process": "9:plain",
+            "start": "",
+            "kind": "system",
+        },
+    ]
+
+
 def test_import_application_without_flask():
     code = (
         "import sys; import perfcattle.application.service; "

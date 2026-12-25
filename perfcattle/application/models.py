@@ -91,6 +91,10 @@ class CaptureOptions:
     thermal: bool = False
     baselines: bool = True
     cores: int = 0
+    record_options: dict = field(default_factory=dict)
+    process_start: str = ""
+    network_process: str = ""
+    network_process_start: str = ""
 
     def enabled_metrics(self) -> dict[str, bool]:
         if self.metrics is None:
