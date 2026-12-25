@@ -11,6 +11,7 @@ from logzero import logger
 from perfcattle.core.adb_client import adb
 from perfcattle.collector.base import adb_read_optional, adb_shell
 from perfcattle.core.platform import Platform
+from perfcattle.core.subprocess_utils import run_hidden
 
 
 class AndroidDevice:
@@ -37,7 +38,7 @@ class AndroidDevice:
     def execCmd(self, cmd, timeout=30):
         """执行终端命令，获取输出结果"""
         try:
-            result = subprocess.run(
+            result = run_hidden(
                 cmd, shell=True, capture_output=True, timeout=timeout
             )
             # 先尝试 GBK（Windows 中文环境），再尝试 UTF-8
@@ -78,7 +79,7 @@ class AndroidDevice:
     def getDeviceStates(self):
         """获取所有 adb 已知设备的状态。"""
         try:
-            result = subprocess.run(
+            result = run_hidden(
                 [self.adb, "devices"], capture_output=True, text=True, timeout=10
             )
             return self._parse_device_states(result.stdout)
@@ -135,7 +136,7 @@ class AndroidDevice:
 
     def _reconnect_wireless_device(self, deviceId):
         try:
-            subprocess.run(
+            run_hidden(
                 [self.adb, "disconnect", deviceId],
                 capture_output=True,
                 text=True,
@@ -147,7 +148,7 @@ class AndroidDevice:
             logger.warning("adb disconnect failed for %s: %s", deviceId, e)
 
         try:
-            result = subprocess.run(
+            result = run_hidden(
                 [self.adb, "connect", deviceId],
                 capture_output=True,
                 text=True,
@@ -204,7 +205,7 @@ class AndroidDevice:
     def getDevicesName(self, deviceId):
         """获取 Android 设备名称"""
         try:
-            result = subprocess.run(
+            result = run_hidden(
                 [self.adb, "-s", deviceId, "shell", "getprop", "ro.product.model"],
                 capture_output=True,
                 timeout=10,
@@ -395,7 +396,7 @@ class AndroidDevice:
 
         try:
             # 优先使用 --user 0 参数
-            result = subprocess.run(
+            result = run_hidden(
                 [
                     self.adb,
                     "-s",
@@ -416,7 +417,7 @@ class AndroidDevice:
                 return pkglist
 
             # 退回到获取所有包名
-            result = subprocess.run(
+            result = run_hidden(
                 [self.adb, "-s", deviceId, "shell", "pm", "list", "packages"],
                 capture_output=True,
                 text=True,
@@ -446,7 +447,7 @@ class AndroidDevice:
     def get_device_ip(self, deviceId):
         """获取 Android 设备的 WiFi IP 地址"""
         try:
-            result = subprocess.run(
+            result = run_hidden(
                 [self.adb, "-s", deviceId, "shell", "ip", "addr", "show", "wlan0"],
                 capture_output=True,
                 text=True,
@@ -530,7 +531,7 @@ class AndroidDevice:
 
     def _run_startup_time(self, activity, deviceId):
         try:
-            result = subprocess.run(
+            result = run_hidden(
                 [self.adb, "-s", deviceId, "shell", "am", "start", "-W", activity],
                 capture_output=True,
                 timeout=20,

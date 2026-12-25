@@ -148,7 +148,7 @@ class WDAService:
                 cmds.append( key + ':' + val )
             
             try:
-                proc = subprocess.Popen(cmds)
+                proc = subprocess.Popen(cmds, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 if not self._wait_ready(proc, stop_event):
                     self.logger.error("wda started failed")
                     crash_times += 1

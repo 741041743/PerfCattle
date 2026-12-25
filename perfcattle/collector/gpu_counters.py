@@ -17,6 +17,7 @@ from logzero import logger
 
 from perfcattle.core.adb_client import adb
 from perfcattle.core.platform import Platform
+from perfcattle.core.subprocess_utils import run_hidden
 
 _BIN_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
@@ -41,7 +42,7 @@ def _decode(value):
 
 def _run(device_id, args, timeout=None):
     try:
-        proc = subprocess.run(
+        proc = run_hidden(
             [adb.adb_path, "-s", device_id, *args],
             capture_output=True,
             timeout=timeout,

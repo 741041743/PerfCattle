@@ -116,6 +116,31 @@ class DesktopService(QObject):
         self._require_open("list_packages")
         return self._core.list_packages(platform, device)
 
+    def list_processes(self, platform, device, package, **kwargs):
+        self._require_open("list_processes")
+        return self._core.list_processes(platform, device, package, **kwargs)
+
+    def launch_app(self, platform, device, package):
+        self._require_open("launch_app")
+        return self._core.launch_app(platform, device, package)
+
+    def load_selection(self):
+        self._require_open("load_selection")
+        return self._core.load_selection()
+
+    def save_selection(
+        self, platform, device, package_name=None, process_name=None,
+        ios_targets=None,
+    ):
+        self._require_open("save_selection")
+        return self._core.save_selection(
+            platform,
+            device,
+            package_name=package_name,
+            process_name=process_name,
+            ios_targets=ios_targets,
+        )
+
     def describe_device(self, platform, device):
         self._require_open("describe_device")
         return self._core.describe_device(platform, device)

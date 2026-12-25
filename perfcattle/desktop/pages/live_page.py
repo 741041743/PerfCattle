@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 
 from logzero import logger
-from PySide6.QtCore import QThreadPool
+from PySide6.QtCore import QThreadPool, QTimer
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
@@ -19,9 +19,11 @@ from PySide6.QtWidgets import (
 )
 
 from perfcattle.application.models import CaptureOptions
+from perfcattle.core.settings_cache import ApmSettingsCache
 from perfcattle.desktop.widgets.gpu_capture_detail import GpuCaptureDetail
 from perfcattle.desktop.widgets.log_panel import LogPanel
 from perfcattle.desktop.widgets.metric_grid import MetricGrid
+from perfcattle.desktop.widgets.searchable_combo import SearchableComboBox
 from perfcattle.desktop.workers import ServiceWorker, format_exception
 
 PLATFORMS = ("Android", "iOS")
@@ -52,6 +54,15 @@ class LivePage(QWidget):
         self._devices_token = None
         self._packages_seq = 0
         self._packages_token = None
+        self._processes_seq = 0
+        self._processes_token = None
+        self._active_package = ""
+        self._active_process = ""
+        self._launch_in_flight = False
+        self._process_poll_attempts = 0
+        self._process_poll_timer = QTimer(self)
+        self._process_poll_timer.setInterval(2500)
+        self._process_poll_timer.timeout.connect(self._poll_processes)
         self._unity_started_logged = False
         self._unity_terminal = False
         self._unity_failure_logged = False
@@ -85,34 +96,51 @@ class LivePage(QWidget):
 
         self.device_combo = QComboBox(controls)
         self.device_combo.setObjectName("deviceCombo")
-        self.device_combo.setMinimumWidth(180)
+        self.device_combo.setMinimumWidth(200)
 
         self.refresh_button = QPushButton("刷新", controls)
         self.refresh_button.setObjectName("refreshDevicesButton")
+        self.launch_app_button = QPushButton("启动应用", controls)
+        self.launch_app_button.setObjectName("launchAppButton")
 
-        self.package_combo = QComboBox(controls)
+        self.package_combo = SearchableComboBox(
+            controls, "搜索或输入包名 / Bundle ID"
+        )
         self.package_combo.setObjectName("packageCombo")
-        self.package_combo.setEditable(True)
-        self.package_combo.setMinimumWidth(220)
-        if self.package_combo.lineEdit() is not None:
-            self.package_combo.lineEdit().setPlaceholderText("包名 / Bundle ID")
+        self.package_combo.setMinimumWidth(260)
+        self.package_refresh_button = QPushButton("刷新应用", controls)
+        self.package_refresh_button.setObjectName("refreshPackagesButton")
 
-        self.process_edit = QLineEdit(controls)
-        self.process_edit.setObjectName("processEdit")
-        self.process_edit.setPlaceholderText("可选: pid:进程名")
+        self.process_combo = SearchableComboBox(
+            controls, "默认主进程（可搜索 pid:进程名）"
+        )
+        self.process_combo.setObjectName("processCombo")
+        self.process_combo.setMinimumWidth(240)
+        self.process_edit = self.process_combo.lineEdit()
+        if self.process_edit is not None:
+            self.process_edit.setObjectName("processEdit")
+        self.process_refresh_button = QPushButton("刷新进程", controls)
+        self.process_refresh_button.setObjectName("refreshProcessesButton")
+        self.process_status_label = QLabel("", controls)
+        self.process_status_label.setObjectName("processStatusLabel")
 
         grid.addWidget(QLabel("平台", controls), 0, 0)
         grid.addWidget(self.platform_combo, 0, 1)
         grid.addWidget(QLabel("设备", controls), 0, 2)
         grid.addWidget(self.device_combo, 0, 3)
         grid.addWidget(self.refresh_button, 0, 4)
-        grid.addWidget(QLabel("包名", controls), 0, 5)
-        grid.addWidget(self.package_combo, 0, 6)
-        grid.addWidget(QLabel("进程", controls), 0, 7)
-        grid.addWidget(self.process_edit, 0, 8)
+        grid.addWidget(self.launch_app_button, 0, 5)
+
+        grid.addWidget(QLabel("包名", controls), 1, 0)
+        grid.addWidget(self.package_combo, 1, 1, 1, 2)
+        grid.addWidget(self.package_refresh_button, 1, 3)
+        grid.addWidget(QLabel("进程", controls), 1, 4)
+        grid.addWidget(self.process_combo, 1, 5)
+        grid.addWidget(self.process_refresh_button, 1, 6)
+        grid.addWidget(self.process_status_label, 1, 7)
+        grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
-        grid.setColumnStretch(6, 1)
-        grid.setColumnStretch(8, 1)
+        grid.setColumnStretch(5, 1)
 
         self.start_button = QPushButton("开始采集", controls)
         self.start_button.setObjectName("startButton")
@@ -131,7 +159,7 @@ class LivePage(QWidget):
         buttons.addWidget(self.unity_button, 0, 2)
         buttons.addWidget(self.status_label, 0, 3)
         buttons.setColumnStretch(3, 1)
-        grid.addLayout(buttons, 1, 0, 1, 9)
+        grid.addLayout(buttons, 2, 0, 1, 8)
 
         root.addWidget(controls)
 
@@ -205,6 +233,29 @@ class LivePage(QWidget):
         self.gpu_cancel_button.clicked.connect(self.cancel_gpu_capture)
         self.device_combo.currentIndexChanged.connect(self._on_device_changed)
         self.platform_combo.currentTextChanged.connect(self._on_platform_changed)
+        self.package_refresh_button.clicked.connect(self.refresh_packages)
+        self.launch_app_button.clicked.connect(self.launch_selected_app)
+        self.process_refresh_button.clicked.connect(self.refresh_processes)
+        self.package_combo.activated.connect(self._on_package_activated)
+        if self.package_combo.lineEdit() is not None:
+            self.package_combo.lineEdit().editingFinished.connect(
+                self._on_package_editing_finished
+            )
+        package_completer = self.package_combo.completer()
+        if package_completer is not None:
+            package_completer.activated[str].connect(
+                self._on_package_completer_activated
+            )
+        self.process_combo.activated.connect(self._on_process_activated)
+        if self.process_combo.lineEdit() is not None:
+            self.process_combo.lineEdit().editingFinished.connect(
+                self._on_process_editing_finished
+            )
+        process_completer = self.process_combo.completer()
+        if process_completer is not None:
+            process_completer.activated[str].connect(
+                self._on_process_completer_activated
+            )
 
     def _connect_service(self):
         signal = getattr(self._service, "eventReceived", None)
@@ -242,7 +293,7 @@ class LivePage(QWidget):
         return self.package_combo.currentText().strip()
 
     def selected_process(self):
-        text = self.process_edit.text().strip()
+        text = self.process_combo.currentText().strip()
         return text or None
 
     # --------------------------------------------------------------- workers
@@ -354,6 +405,78 @@ class LivePage(QWidget):
                 entries.append((device_id, label or device_id))
         return entries
 
+    # ---------------------------------------------------- selection/cache helpers
+
+    def _cache_available(self):
+        return callable(getattr(self._service, "load_selection", None)) and callable(
+            getattr(self._service, "save_selection", None)
+        )
+
+    def _read_selection_cache(self):
+        if not self._cache_available():
+            return {}
+        try:
+            data = self._service.load_selection()
+        except Exception:
+            logger.debug("failed to load APM selection cache", exc_info=True)
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _default_selection(self):
+        if not self._cache_available():
+            return {}
+        try:
+            settings = ApmSettingsCache.load() or {}
+        except Exception:
+            return {}
+        return settings if isinstance(settings, dict) else {}
+
+    def _saved_target(self, platform, device):
+        """Saved (or default) package/process for a device, like the web UI."""
+        cache = self._read_selection_cache()
+        platform_cache = cache.get(platform) if isinstance(cache, dict) else None
+        devices = (
+            platform_cache.get("devices")
+            if isinstance(platform_cache, dict)
+            else None
+        )
+        entry = devices.get(device) if isinstance(devices, dict) else None
+        package = ""
+        process = ""
+        if isinstance(entry, dict):
+            package = str(entry.get("packageName") or "").strip()
+            process = str(entry.get("processName") or "").strip()
+        if not package:
+            defaults = self._default_selection()
+            package = str(defaults.get("defaultPackageName") or "").strip()
+            if not process:
+                process = str(defaults.get("defaultProcessName") or "").strip()
+        return package, process
+
+    def _last_device(self, platform):
+        cache = self._read_selection_cache()
+        platform_cache = cache.get(platform) if isinstance(cache, dict) else None
+        if isinstance(platform_cache, dict):
+            return str(platform_cache.get("lastDevice") or "").strip()
+        return ""
+
+    def _remember_selection(self, package=None, process=None):
+        if not self._cache_available():
+            return
+        platform = self.current_platform()
+        device = self.current_device()
+        if not platform or not device:
+            return
+        try:
+            self._service.save_selection(
+                platform,
+                device,
+                package_name=package,
+                process_name=process,
+            )
+        except Exception:
+            logger.debug("failed to save APM selection", exc_info=True)
+
     def refresh_devices(self):
         """Fetch connected devices (off the GUI thread) and load packages."""
         if self._reject_if_closed():
@@ -388,43 +511,68 @@ class LivePage(QWidget):
     def _on_devices_loaded(self, devices):
         entries = self._device_entries(devices)
         previous = self.current_device()
+        platform = self.current_platform()
+        if not entries:
+            self._syncing = True
+            self.device_combo.blockSignals(True)
+            try:
+                self.device_combo.clear()
+            finally:
+                self.device_combo.blockSignals(False)
+                self._syncing = False
+            self._active_package = ""
+            self._clear_packages()
+            self._clear_process_ui()
+            self._set_process_status("")
+            self._set_status("未发现设备")
+            self._log("未发现设备")
+            return
+
+        preferred = previous
+        if not any(device_id == preferred for device_id, _label in entries):
+            preferred = self._last_device(platform)
+        if not any(device_id == preferred for device_id, _label in entries):
+            preferred = entries[0][0]
+
         self._syncing = True
         self.device_combo.blockSignals(True)
         try:
             self.device_combo.clear()
             for device_id, label in entries:
                 self.device_combo.addItem(label, device_id)
-            if entries:
-                index = 0
-                for position, (device_id, _label) in enumerate(entries):
-                    if device_id == previous:
-                        index = position
-                        break
-                self.device_combo.setCurrentIndex(index)
+            for position, (device_id, _label) in enumerate(entries):
+                if device_id == preferred:
+                    self.device_combo.setCurrentIndex(position)
+                    break
         finally:
             self.device_combo.blockSignals(False)
             self._syncing = False
-        if not entries:
-            self._clear_packages()
-            self._set_status("未发现设备")
-            self._log("未发现设备")
-            return
         self._set_status("发现 {} 个设备".format(len(entries)))
         self._log("发现 {} 个设备".format(len(entries)))
         device = self.current_device()
         if device:
-            self._load_packages(device)
+            self._start_device_flow(device, preserve_package=(device == previous))
 
     def _on_devices_error(self, message):
         self._set_status("获取设备失败")
         self._log("[错误] 获取设备失败: {}".format(message))
 
+    def _start_device_flow(self, device, *, preserve_package=False):
+        self._cancel_process_poll()
+        if not preserve_package:
+            self._active_package = ""
+            self._clear_packages()
+        self._clear_process_ui()
+        if not device:
+            self._set_process_status("")
+            return
+        self._set_process_status("正在读取应用列表…")
+        self._load_packages(device)
+
     def _on_device_changed(self, _index):
         if self._syncing or self._closed:
             return
-        device = self.current_device()
-        if device:
-            self._load_packages(device)
+        self._start_device_flow(self.current_device())
 
     def _on_platform_changed(self, _text):
         if self._syncing or self._closed:
@@ -434,12 +582,28 @@ class LivePage(QWidget):
             self.device_combo.blockSignals(True)
             self.device_combo.clear()
             self.device_combo.blockSignals(False)
+            self._cancel_process_poll()
+            self._active_package = ""
             self._clear_packages()
+            self._clear_process_ui()
+            self._set_process_status("")
             self._packages_seq += 1
             self._packages_token = None
         finally:
             self._syncing = False
         self.refresh_devices()
+
+    def refresh_packages(self):
+        """Reload the package list for the selected device."""
+        if self._reject_if_closed():
+            return
+        device = self.current_device()
+        if not device:
+            self._log("请先选择设备")
+            self._set_status("请先选择设备")
+            return
+        self._set_process_status("正在读取应用列表…")
+        self._load_packages(device)
 
     def _load_packages(self, device):
         if self._closed or self._service_closed():
@@ -476,45 +640,296 @@ class LivePage(QWidget):
             self._on_packages_error(payload)
 
     def _clear_packages(self):
-        self.package_combo.blockSignals(True)
+        blocked = self.package_combo.blockSignals(True)
         try:
             self.package_combo.clear()
+            self.package_combo.setCurrentIndex(-1)
             self.package_combo.setEditText("")
         finally:
-            self.package_combo.blockSignals(False)
+            self.package_combo.blockSignals(blocked)
 
-    def _populate_packages(self, packages):
-        items = [
-            str(package).strip()
-            for package in (packages or [])
-            if str(package).strip()
-        ]
+    def _on_packages_loaded(self, packages):
+        items = sorted(
+            {
+                str(package).strip()
+                for package in (packages or [])
+                if str(package).strip()
+            },
+            key=str.casefold,
+        )
+        platform = self.current_platform()
+        device = self.current_device()
         current = self.package_combo.currentText().strip()
-        self.package_combo.blockSignals(True)
+        preferred_package, preferred_process = self._saved_target(platform, device)
+        if preferred_package and preferred_package in items:
+            selected = preferred_package
+        elif current:
+            # Keep a manually typed package across refreshes.
+            selected = current
+        else:
+            selected = ""
+        blocked = self.package_combo.blockSignals(True)
         try:
             self.package_combo.clear()
             self.package_combo.addItems(items)
-            if current:
-                index = self.package_combo.findText(current)
-                if index >= 0:
-                    self.package_combo.setCurrentIndex(index)
-                else:
-                    self.package_combo.setEditText(current)
-            elif items:
-                self.package_combo.setCurrentIndex(0)
-            else:
-                self.package_combo.setEditText("")
+            self.package_combo.setCurrentIndex(-1)
+            if selected:
+                self.package_combo.setEditText(selected)
         finally:
-            self.package_combo.blockSignals(False)
-
-    def _on_packages_loaded(self, packages):
-        self._populate_packages(packages)
-        self._log("发现 {} 个应用".format(self.package_combo.count()))
+            self.package_combo.blockSignals(blocked)
+        self._active_package = selected
+        self._clear_process_ui()
+        if selected:
+            if preferred_package and selected == preferred_package:
+                self._remember_selection(
+                    package=selected, process=preferred_process or ""
+                )
+            self.refresh_processes()
+        else:
+            self._set_process_status("共 {} 个应用，搜索或选择包名".format(len(items)))
+        self._log("发现 {} 个应用".format(len(items)))
 
     def _on_packages_error(self, message):
         self._clear_packages()
+        self._clear_process_ui()
+        self._active_package = ""
+        self._set_process_status("应用列表获取失败")
         self._set_status("获取应用列表失败")
         self._log("[错误] 获取应用列表失败: {}".format(message))
+
+    # ----------------------------------------------------- package/process UX
+
+    def _set_process_status(self, text):
+        self.process_status_label.setText(str(text or ""))
+
+    def _cancel_process_poll(self):
+        try:
+            self._process_poll_timer.stop()
+        except Exception:
+            pass
+        self._process_poll_attempts = 0
+
+    def _on_package_activated(self, index):
+        if self._closed:
+            return
+        text = self.package_combo.itemText(index) if index >= 0 else ""
+        self._commit_package(text)
+
+    def _on_package_completer_activated(self, text):
+        if self._closed:
+            return
+        self.package_combo.setEditText(str(text))
+        self._commit_package(str(text))
+
+    def _on_package_editing_finished(self):
+        if self._closed:
+            return
+        self._commit_package(self.package_combo.currentText().strip())
+
+    def _commit_package(self, package, *, remember=True):
+        package = str(package or "").strip()
+        if package == self._active_package:
+            return
+        self._active_package = package
+        self._cancel_process_poll()
+        self._clear_process_ui()
+        if not package:
+            self._set_process_status("请选择应用")
+            return
+        if remember:
+            self._remember_selection(package=package, process="")
+        self.refresh_processes()
+
+    def _clear_process_ui(self):
+        self._processes_seq += 1
+        self._processes_token = None
+        self._cancel_process_poll()
+        blocked = self.process_combo.blockSignals(True)
+        try:
+            self.process_combo.clear()
+            self.process_combo.setCurrentIndex(-1)
+            self.process_combo.setEditText("")
+        finally:
+            self.process_combo.blockSignals(blocked)
+        self._active_process = ""
+
+    def refresh_processes(self, *args, silent=False):
+        """Read the candidate process list for the selected package."""
+        if self._closed or self._service_closed():
+            return
+        platform = self.current_platform()
+        device = self.current_device()
+        package = self.selected_package()
+        if not device or not package:
+            self._set_process_status("请选择应用")
+            return
+        loader = getattr(self._service, "list_processes", None)
+        if not callable(loader):
+            return
+        self._processes_seq += 1
+        token = (self._processes_seq, platform, device, package)
+        self._processes_token = token
+        if not silent:
+            self._set_process_status("正在读取进程…")
+
+        def task():
+            try:
+                return token, True, loader(platform, device, package)
+            except Exception as exc:
+                return token, False, format_exception(exc)
+
+        self._run_worker(task, on_result=self._on_processes_result)
+
+    def _on_processes_result(self, outcome):
+        if self._closed:
+            return
+        token, ok, payload = outcome
+        if token != self._processes_token:
+            return
+        if ok:
+            self._on_processes_loaded(payload)
+        else:
+            self._cancel_process_poll()
+            self._set_process_status("读取进程失败")
+            self._log("[错误] 读取进程失败: {}".format(payload))
+
+    def _on_processes_loaded(self, processes):
+        items = []
+        for entry in processes or []:
+            value = str(entry).strip()
+            if value and value not in items:
+                items.append(value)
+        if not items:
+            self.process_combo.setEditText("")
+            self._active_process = ""
+            self._set_process_status("未发现进程，可点击“启动应用”等待应用启动")
+            self._process_poll_attempts = 0
+            if not self._process_poll_timer.isActive():
+                self._process_poll_timer.start()
+            return
+        self._cancel_process_poll()
+        platform = self.current_platform()
+        device = self.current_device()
+        package = self.selected_package()
+        _saved_package, preferred_process = self._saved_target(platform, device)
+        selected = ""
+        if preferred_process and preferred_process in items:
+            selected = preferred_process
+        else:
+            for candidate in items:
+                name = candidate.split(":", 1)[1] if ":" in candidate else candidate
+                if name == package:
+                    selected = candidate
+                    break
+        if not selected:
+            selected = items[0]
+        blocked = self.process_combo.blockSignals(True)
+        try:
+            self.process_combo.clear()
+            self.process_combo.addItems(items)
+            self.process_combo.setCurrentIndex(-1)
+            self.process_combo.setEditText(selected)
+        finally:
+            self.process_combo.blockSignals(blocked)
+        self._active_process = selected
+        self._remember_selection(package=package, process=selected)
+        self._set_process_status("{} 个进程".format(len(items)))
+
+    def _poll_processes(self):
+        if self._closed or self._service_closed():
+            self._cancel_process_poll()
+            return
+        if not self.selected_package() or self.process_combo.count() > 0:
+            self._cancel_process_poll()
+            return
+        self._process_poll_attempts += 1
+        if self._process_poll_attempts > 8:
+            self._cancel_process_poll()
+            return
+        self.refresh_processes(silent=True)
+
+    def _on_process_activated(self, index):
+        if self._closed:
+            return
+        text = self.process_combo.itemText(index) if index >= 0 else ""
+        self._commit_process(text)
+
+    def _on_process_completer_activated(self, text):
+        if self._closed:
+            return
+        self.process_combo.setEditText(str(text))
+        self._commit_process(str(text))
+
+    def _on_process_editing_finished(self):
+        if self._closed:
+            return
+        self._commit_process(self.process_combo.currentText().strip())
+
+    def _commit_process(self, process):
+        process = str(process or "").strip()
+        if process == self._active_process:
+            return
+        self._active_process = process
+        package = self.selected_package()
+        if package:
+            self._remember_selection(package=package, process=process)
+        if process:
+            self._set_process_status("已选择进程")
+        elif self.process_combo.count() == 0:
+            self._set_process_status("未发现进程，可点击“启动应用”等待应用启动")
+
+    def launch_selected_app(self):
+        """Launch the selected package so its process becomes available."""
+        if self._reject_if_closed():
+            return
+        if self._launch_in_flight:
+            return
+        platform = self.current_platform()
+        device = self.current_device()
+        package = self.selected_package()
+        if not device or not package:
+            self._log("请先选择设备和应用")
+            self._set_status("请先选择设备和应用")
+            return
+        launcher = getattr(self._service, "launch_app", None)
+        if not callable(launcher):
+            self._log("[错误] 启动应用不可用")
+            return
+        self._launch_in_flight = True
+        self.launch_app_button.setEnabled(False)
+        self._set_status("正在启动应用…")
+        self._log("启动应用: {}".format(package))
+        worker = self._run_worker(
+            launcher,
+            args=(platform, device, package),
+            on_result=self._on_launch_app_result,
+            on_error=self._on_launch_app_error,
+        )
+        if worker is None:
+            self._launch_in_flight = False
+            self.launch_app_button.setEnabled(True)
+
+    def _on_launch_app_result(self, _result):
+        if self._closed:
+            return
+        self._launch_in_flight = False
+        self.launch_app_button.setEnabled(True)
+        self._log("应用已启动，1.5 秒后刷新进程")
+        self._set_status("应用已启动")
+        QTimer.singleShot(1500, self._refresh_processes_after_launch)
+
+    def _refresh_processes_after_launch(self):
+        if self._closed or self._service_closed():
+            return
+        self.refresh_processes()
+
+    def _on_launch_app_error(self, message):
+        if self._closed:
+            return
+        self._launch_in_flight = False
+        self.launch_app_button.setEnabled(True)
+        self._log("[错误] 启动应用失败: {}".format(message))
+        self._set_status("启动应用失败")
 
     # ---------------------------------------------------------------- capture
 
@@ -537,6 +952,8 @@ class LivePage(QWidget):
             self._set_status("请选择或输入包名")
             return
 
+        self._cancel_process_poll()
+        self._remember_selection(package=package, process=process or "")
         self._start_in_flight = True
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(False)
@@ -983,6 +1400,7 @@ class LivePage(QWidget):
         Queued worker result/error slots then ignore late results.
         """
         self._closed = True
+        self._cancel_process_poll()
         event = self._gpu_cancel_event
         if event is not None:
             try:

@@ -16,6 +16,7 @@ import functools
 import shutil
 from datetime import datetime
 from logzero import logger
+from perfcattle.core.subprocess_utils import popen_hidden, run_hidden
 import cv2
 
 
@@ -204,7 +205,7 @@ class Scrcpy:
         try:
             adb_path = cls.adb_path() or "adb"
             # 使用 'dumpsys window displays' 查找有活动任务的显示器
-            result = subprocess.run(
+            result = run_hidden(
                 [adb_path, "-s", device, "shell", "dumpsys", "window", "displays"],
                 capture_output=True,
                 text=True,
@@ -364,7 +365,7 @@ class Scrcpy:
             # 启动 scrcpy 进程
             # Windows: CREATE_NEW_PROCESS_GROUP 是 CTRL_BREAK_EVENT 工作的必要条件
             if "windows" in platform.system().lower():
-                cls._recording_process = subprocess.Popen(
+                cls._recording_process = popen_hidden(
                     cmd_args,
                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
                     **popen_kwargs,
@@ -478,9 +479,9 @@ class Scrcpy:
             )
         )
         if "windows" in platform.system().lower():
-            result = os.system(win_cmd)
+            result = run_hidden(win_cmd, shell=True).returncode
         else:
-            result = os.system(mac_cmd)
+            result = run_hidden(mac_cmd, shell=True).returncode
         if result != 0:
             logger.error(
                 "perfcattle's scrcpy is incompatible with your PC, please install scrcpy manually"

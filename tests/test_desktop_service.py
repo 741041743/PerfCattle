@@ -266,6 +266,9 @@ def _make_ready_page(fake=None):
         lambda: page.device_combo.count() > 0
         and page.package_combo.count() > 0
     ), "device/package refresh did not complete"
+    if not page.package_combo.currentText().strip():
+        page.package_combo.setEditText("com.demo.game")
+        page._on_package_editing_finished()
     return page, fake
 
 
@@ -1451,6 +1454,8 @@ def test_buttons_trigger_live_page_actions():
     try:
         QTest.mouseClick(page.refresh_button, Qt.LeftButton)
         assert _wait_until(lambda: page.package_combo.count() > 0)
+        page.package_combo.setEditText("com.demo.game")
+        page._on_package_editing_finished()
         QTest.mouseClick(page.start_button, Qt.LeftButton)
         assert _wait_until(
             lambda: len(fake.core.start_options) == 1
@@ -1601,7 +1606,7 @@ def test_stale_package_response_does_not_overwrite_newer_device():
         page.device_combo.setCurrentIndex(1)
         assert _wait_until(
             lambda: page.package_combo.count() == 1
-            and page.package_combo.currentText() == "com.fresh.new"
+            and page.package_combo.itemText(0) == "com.fresh.new"
         )
         fake.release_first.set()
         assert _wait_until(lambda: fake.first_finished.is_set())
@@ -1609,7 +1614,7 @@ def test_stale_package_response_does_not_overwrite_newer_device():
             QApplication.processEvents()
             time.sleep(0.002)
         assert page.package_combo.count() == 1
-        assert page.package_combo.currentText() == "com.fresh.new"
+        assert page.package_combo.itemText(0) == "com.fresh.new"
     finally:
         fake.release_first.set()
         page.close()

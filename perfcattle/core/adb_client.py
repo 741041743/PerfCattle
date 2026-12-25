@@ -10,6 +10,7 @@ import time
 from logzero import logger
 
 from perfcattle.core.command_result import CommandResult
+from perfcattle.core.subprocess_utils import run_hidden
 
 
 class ADBCommandError(RuntimeError):
@@ -97,7 +98,7 @@ class ADB:
         """Execute an adb shell command and return structured outcome metadata."""
         started = time.monotonic()
         try:
-            result = subprocess.run(
+            result = run_hidden(
                 [self.adb_path, "-s", deviceId, "shell", cmd],
                 capture_output=True,
                 timeout=timeout,
@@ -164,7 +165,7 @@ class ADB:
 
     def tcp_shell(self, deviceId, cmd, timeout=30):
         try:
-            result = subprocess.run(
+            result = run_hidden(
                 [self.adb_path, "-s", deviceId, *self._command_args(cmd)],
                 capture_output=True,
                 timeout=timeout,
@@ -185,7 +186,7 @@ class ADB:
 
     def shell_noDevice(self, cmd, timeout=30):
         try:
-            result = subprocess.run(
+            result = run_hidden(
                 [self.adb_path, *self._command_args(cmd)],
                 capture_output=True,
                 timeout=timeout,

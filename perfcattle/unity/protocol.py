@@ -27,6 +27,7 @@ import time
 from logzero import logger
 
 from perfcattle.core.adb_client import adb
+from perfcattle.core.subprocess_utils import run_hidden
 from perfcattle.unity.frame_assets import make_thumbnail_png
 from perfcattle.unity.frame_analysis import DRAW_TYPES
 from perfcattle.unity.profiles import (
@@ -763,7 +764,7 @@ class UnityProtocolSession(object):
         import subprocess
 
         try:
-            proc = subprocess.run(
+            proc = run_hidden(
                 [adb.adb_path, "-s", self.device_id, "shell", cmd],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -776,7 +777,7 @@ class UnityProtocolSession(object):
     def _forward(self, remote_port):
         import subprocess
 
-        proc = subprocess.run(
+        proc = run_hidden(
             [adb.adb_path, "-s", self.device_id, "forward", "tcp:0",
              "tcp:{}".format(remote_port)],
             stdout=subprocess.PIPE,
@@ -792,7 +793,7 @@ class UnityProtocolSession(object):
         import subprocess
 
         if self.local_port:
-            subprocess.run(
+            run_hidden(
                 [adb.adb_path, "-s", self.device_id, "forward", "--remove",
                  "tcp:{}".format(self.local_port)],
                 stdout=subprocess.DEVNULL,

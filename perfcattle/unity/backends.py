@@ -20,6 +20,7 @@ import time
 from logzero import logger
 
 from perfcattle.core.adb_client import adb
+from perfcattle.core.subprocess_utils import run_hidden
 from perfcattle.unity.frame_analysis import analyze_frame_debugger
 from perfcattle.unity.frame_assets import encode_png
 from perfcattle.unity.protocol import DEFAULT_CAPTURE_FLAGS, UnityProtocolSession
@@ -76,7 +77,7 @@ def detect_snapshot_format(path):
 def _run(args, timeout=None):
     """Run an adb command, return (returncode, stdout)."""
     try:
-        proc = subprocess.run(
+        proc = run_hidden(
             args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout
         )
         return proc.returncode, proc.stdout.decode("utf-8", errors="replace").strip()

@@ -201,7 +201,8 @@ def cmd_parse(args: argparse.Namespace):
         except ImportError:
             print("Install missing lib: httpip")
             retcode = subprocess.call(
-                [sys.executable, '-m', 'pip', 'install', '-U', 'httpio'])
+                [sys.executable, '-m', 'pip', 'install', '-U', 'httpio'],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             assert retcode == 0
             import httpio
 
@@ -474,7 +475,7 @@ def cmd_wdaproxy(args: argparse.Namespace):
             sys.executable, '-m', 'tidevice', '-u', d.udid, 'relay',
             str(args.port), '8100'
         ]
-        p = subprocess.Popen(cmds, stdout=sys.stdout, stderr=sys.stderr)
+        p = subprocess.Popen(cmds, stdout=sys.stdout, stderr=sys.stderr, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
     try:
         serv.start()

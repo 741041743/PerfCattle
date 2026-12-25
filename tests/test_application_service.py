@@ -44,6 +44,9 @@ class FakeDevices:
         self.android_packages = {}
         self.ios_ids = []
         self.ios_packages = {}
+        self.processes = {}
+        self.ios_processes = {}
+        self.launch_error = None
         self.details = {}
         self.error = None
 
@@ -82,6 +85,20 @@ class FakeDevices:
     def getPkgnameByiOS(self, udid):
         self.calls.append(("getPkgnameByiOS", udid))
         return list(self.ios_packages.get(udid, []))
+
+    def getPid(self, deviceId, pkgName, fast=False):
+        self.calls.append(("getPid", deviceId, pkgName, bool(fast)))
+        return list(self.processes.get((deviceId, pkgName), []))
+
+    def getProcessesByiOS(self, udid, package):
+        self.calls.append(("getProcessesByiOS", udid, package))
+        return list(self.ios_processes.get((udid, package), []))
+
+    def launchApp(self, deviceId, pkgName, platform=None):
+        self.calls.append(("launchApp", deviceId, pkgName, platform))
+        if self.launch_error is not None:
+            raise self.launch_error
+        return True
 
     def getDeviceDetail(self, deviceId, platform):
         self.calls.append(("getDeviceDetail", deviceId, platform))
@@ -703,6 +720,47 @@ def test_list_packages_reports_device_lookup_failure(tmp_path):
     service, _, _, _ = make_service(tmp_path, devices=devices)
     with pytest.raises(ValueError, match="device"):
         service.list_packages("Android", "missing(Model)")
+
+
+def test_list_processes_and_launch_app_delegate_to_devices(tmp_path):
+    devices = FakeDevices()
+    devices.device_id = "serial-1"
+    devices.processes = {
+        ("serial-1", "com.example.game"): ["100:com.example.game:main", "101:com.example.game:gpu"]
+    }
+    devices.ios_processes = {
+        ("udid-1", "com.example.ios"): [
+            {"pid": 7, "name": "com.example.ios", "start": "now", "kind": "app"},
+            {"pid": 8, "name": "WebKit", "start": "", "kind": "system"},
+            "9:plain",
+            {"pid": None, "name": "ignored"},
+        ]
+    }
+    service, _, _, _ = make_service(tmp_path, devices=devices)
+
+    assert service.list_processes("Android", "serial-1", "com.example.game") == [
+        "100:com.example.game:main",
+        "101:com.example.game:gpu",
+    ]
+    assert ("getPid", "serial-1", "com.example.game", True) in devices.calls
+
+    devices.device_id = "udid-1"
+    assert service.list_processes("iOS", "udid-1", "com.example.ios") == [
+        "7:com.example.ios",
+        "8:WebKit",
+        "9:plain",
+    ]
+    assert ("getProcessesByiOS", "udid-1", "com.example.ios") in devices.calls
+
+    devices.device_id = "serial-1"
+    assert service.launch_app("Android", "serial-1", "com.example.game") is True
+    assert ("launchApp", "serial-1", "com.example.game", "Android") in devices.calls
+
+    devices.launch_error = RuntimeError("no launcher activity")
+    with pytest.raises(RuntimeError, match="no launcher activity"):
+        service.launch_app("Android", "serial-1", "com.example.game")
+    with pytest.raises(ValueError):
+        service.list_processes("Android", "serial-1", "")
 
 
 def test_describe_device_returns_packages_and_detail(tmp_path):

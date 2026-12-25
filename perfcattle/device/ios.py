@@ -3,6 +3,7 @@
 from logzero import logger
 from tidevice._device import Device
 from tidevice import Usbmux
+from perfcattle.core.subprocess_utils import run_hidden
 
 
 class iOSDevice:
@@ -35,7 +36,7 @@ class iOSDevice:
         if not runtime.python.is_file():
             raise RuntimeError("Start collection to check and install missing iOS dependencies first.")
         worker = Path(__file__).resolve().parents[1] / "collector" / "ios_modern_worker.py"
-        result = subprocess.run(
+        result = run_hidden(
             [str(runtime.python), "-u", str(worker), "--list-processes", udid, package],
             capture_output=True, text=True, encoding="utf-8", timeout=35,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -62,7 +63,7 @@ class iOSDevice:
         if not runtime.python.is_file():
             raise RuntimeError("Start collection to check and install missing iOS dependencies first.")
         worker = Path(__file__).resolve().parents[1] / "collector" / "ios_modern_worker.py"
-        result = subprocess.run(
+        result = run_hidden(
             [str(runtime.python), "-u", str(worker), "--launch-app", udid, package],
             capture_output=True, text=True, encoding="utf-8", timeout=150,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -108,7 +109,7 @@ class iOSDevice:
             python = sys.executable
         import subprocess
         try:
-            result = subprocess.run(
+            result = run_hidden(
                 [python, "-c", "from ios_device.main import cli; cli()",
                  "instruments", "app_lifecycle", "-b", pkgname],
                 capture_output=True,

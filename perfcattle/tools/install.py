@@ -12,6 +12,7 @@ import requests
 from logzero import logger
 from tqdm import tqdm
 from perfcattle.core.adb_client import adb
+from perfcattle.core.subprocess_utils import run_hidden
 
 
 class Install:
@@ -93,7 +94,7 @@ class Install:
         Returns:
             tuple: (是否成功, 命令结果)
         """
-        result = os.system("tidevice install {}".format(path))
+        result = run_hidden("tidevice install {}".format(path), shell=True).returncode
         if result == 0:
             os.remove(path)
             return True, result

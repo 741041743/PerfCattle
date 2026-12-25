@@ -65,6 +65,7 @@ import json
 import os
 import re
 import subprocess
+from perfcattle.core.subprocess_utils import run_hidden
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -373,7 +374,7 @@ class AndroidGpuController:
 
     @staticmethod
     def _subprocess_runner(args, timeout=None):
-        return subprocess.run(
+        return run_hidden(
             list(args), capture_output=True, timeout=timeout, shell=False
         )
 

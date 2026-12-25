@@ -211,7 +211,7 @@ def exec_command(cmds: typing.List[str], logfile):
         logfile: output command output to this file
     """
     with open(logfile, 'ab') as fout:
-        p = subprocess.Popen(cmds, stdout=fout, stderr=subprocess.STDOUT)
+        p = subprocess.Popen(cmds, stdout=fout, stderr=subprocess.STDOUT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         try:
             yield p
         finally:

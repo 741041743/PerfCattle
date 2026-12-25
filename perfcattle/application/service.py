@@ -885,6 +885,48 @@ class PerfCattleService:
         device_id = self._resolve_device_id(device, platform)
         return self._packages_for(platform, device_id)
 
+    def list_processes(self, platform, device, package, *, fast=True):
+        """Return candidate ``pid:name`` processes for the selected package.
+
+        Android uses the same ``pidof``/``ps`` lookup as the live PID poll
+        (``fast=True`` avoids the full fallback scan); iOS normalizes the
+        modern worker's process rows to ``pid:name`` strings.
+        """
+        platform = _validate_platform(platform)
+        device = _validate_device(device)
+        package = _validate_package(package, platform)
+        device_id = self._resolve_device_id(device, platform)
+        if platform == Platform.Android:
+            return list(
+                self.devices.getPid(device_id, package, fast=bool(fast)) or []
+            )
+        rows = self.devices.getProcessesByiOS(device_id, package) or []
+        result = []
+        for row in rows:
+            if isinstance(row, str):
+                value = row.strip()
+            elif isinstance(row, dict):
+                pid = row.get("pid")
+                name = row.get("name")
+                value = "{}:{}".format(pid, name) if pid and name else ""
+            else:
+                value = ""
+            if value and value not in result:
+                result.append(value)
+        return result
+
+    def launch_app(self, platform, device, package):
+        """Launch (or foreground) the selected app on the target device."""
+        platform = _validate_platform(platform)
+        device = _validate_device(device)
+        package = _validate_package(package, platform)
+        device_id = self._resolve_device_id(device, platform)
+        try:
+            self.devices.launchApp(device_id, package, platform)
+        except Exception as exc:
+            raise RuntimeError("unable to launch app: {}".format(exc)) from exc
+        return True
+
     def describe_device(self, platform, device):
         """Return one device with its packages and hardware detail populated."""
         platform = _validate_platform(platform)

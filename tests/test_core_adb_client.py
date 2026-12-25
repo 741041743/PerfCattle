@@ -1,7 +1,15 @@
 """ADB client tests."""
+import os
+import subprocess
 from unittest.mock import MagicMock, patch
 
 from perfcattle.core.adb_client import ADB
+
+
+def _hidden_kwargs(**kwargs):
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    return kwargs
 
 
 class TestADBClient:
@@ -22,8 +30,7 @@ class TestADBClient:
         assert result == "ok"
         run.assert_called_once_with(
             ["adb", "-s", "device-1", "shell", "dumpsys SurfaceFlinger --list"],
-            capture_output=True,
-            timeout=30,
+            **_hidden_kwargs(capture_output=True, timeout=30),
         )
 
     def test_shell_no_device_accepts_list_args(self):
@@ -41,6 +48,5 @@ class TestADBClient:
         assert result == 0
         run.assert_called_once_with(
             ["adb", "install", "-r", "/tmp/My App.apk"],
-            capture_output=True,
-            timeout=30,
+            **_hidden_kwargs(capture_output=True, timeout=30),
         )
