@@ -504,22 +504,58 @@ def _assert_state_restored(adb, serial, settings, props):
         assert actual == value, f"{prop} was not restored: {actual!r}"
 
 
-def _wait_for_layer_waiting_log(
-    adb, serial, tag, cancel_event, *, delay=0.15, timeout=8.0
+def _assert_remote_capture_dir_empty(adb, serial, package):
+    remote_dir = f"/data/user/0/{package}/files/perfcattle"
+    files = _raw_adb(adb, serial, "shell", f"run-as {package} ls -1 {remote_dir}")
+    assert files == "", f"remote capture dir not empty: {files!r}"
+
+
+def _wait_for_layer_log_then_cancel(
+    adb, serial, package, tag, marker, cancel_event, *, delay=0.15,
+    timeout=20.0, seen_event=None,
 ):
-    """Waits until the layer logs that it is waiting for a trigger, then sets
-    cancel_event after `delay` so cancellation happens mid-run."""
+    """Waits for the target process to launch and for `marker` to appear in
+    the layer's logcat tag, then sets cancel_event after `delay`.
+
+    Snapshot/install/property setup happen before launch, so the app process
+    is awaited first and the log deadline only starts after launch. If the
+    marker is never observed this returns without setting cancel_event, so
+    capture() reports its own clear timeout instead of a misleading
+    cancellation."""
+    launch_deadline = time.monotonic() + 30.0
+    launched = False
+    while time.monotonic() < launch_deadline:
+        if cancel_event.is_set():
+            return False
+        if _raw_adb(adb, serial, "shell", f"pidof {package}"):
+            launched = True
+            break
+        time.sleep(0.05)
+    if not launched:
+        return False
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if cancel_event.is_set():
-            return
+            return False
         log = _raw_adb(adb, serial, "logcat", "-d", "-s", f"{tag}:I")
-        if "waiting for trigger" in log:
+        if marker in log:
+            if seen_event is not None:
+                seen_event.set()
             time.sleep(delay)
             cancel_event.set()
-            return
+            return True
         time.sleep(0.05)
-    cancel_event.set()
+    return False
+
+
+def _wait_for_layer_waiting_log(
+    adb, serial, package, tag, cancel_event, *, delay=0.15, timeout=20.0,
+    seen_event=None,
+):
+    return _wait_for_layer_log_then_cancel(
+        adb, serial, package, tag, "waiting for trigger", cancel_event,
+        delay=delay, timeout=timeout, seen_event=seen_event,
+    )
 
 
 @pytest.mark.parametrize("api", ["vulkan", "gles"])
@@ -573,7 +609,7 @@ def test_android_wait_trigger_capture_end_to_end(tmp_path, api):
             adb, selected, "shell", "settings get global gpu_debug_layers"
         )
     _seed_device_state(adb, selected, sentinel_settings, sentinel_props)
-    _raw_adb(adb, selected, "shell", f"setprop {TEST_FRAMES_PROP} 180")
+    _raw_adb(adb, selected, "shell", f"setprop {TEST_FRAMES_PROP} 600")
     if api == "gles":
         _raw_adb(adb, selected, "shell", f"setprop {test_swap_prop} core")
     _raw_adb(adb, selected, "logcat", "-c")
@@ -587,7 +623,7 @@ def test_android_wait_trigger_capture_end_to_end(tmp_path, api):
             output_dir,
             app_apk=app_apk,
             frames=1,
-            timeout=25.0,
+            timeout=35.0,
             wait_trigger=True,
             trigger_delay_ms=200,
         )
@@ -626,12 +662,17 @@ def test_android_wait_trigger_capture_end_to_end(tmp_path, api):
         assert document["adapter"]["description"]
         if api == "vulkan":
             assert summary["event_counts"].get("acquire", 0) >= 1
+            # frames=1 wait-trigger capture must contain exactly one complete
+            # frame: no pre-trigger/interleaved presents or acquires leaked.
+            assert summary["event_counts"].get("present", 0) == 1
+            assert summary["event_counts"].get("acquire", 0) == 1
             for kind in ("swapchain", "image", "buffer", "pipeline"):
                 assert summary["resource_counts"].get(kind, 0) >= 1, summary[
                     "resource_counts"
                 ]
         else:
             assert summary["event_counts"].get("clear", 0) >= 1
+            assert summary["event_counts"].get("present", 0) == 1
             for kind in (
                 "egl_display",
                 "egl_surface",
@@ -738,16 +779,18 @@ def test_android_wait_trigger_cancel_end_to_end(tmp_path, api):
             adb, selected, "shell", "settings get global gpu_debug_layers"
         )
     _seed_device_state(adb, selected, sentinel_settings, sentinel_props)
-    _raw_adb(adb, selected, "shell", f"setprop {TEST_FRAMES_PROP} 240")
+    _raw_adb(adb, selected, "shell", f"setprop {TEST_FRAMES_PROP} 600")
     if api == "gles":
         _raw_adb(adb, selected, "shell", f"setprop {test_swap_prop} core")
     _raw_adb(adb, selected, "logcat", "-c")
 
     output_dir = tmp_path / "capture-cancel"
     cancel_event = threading.Event()
+    seen_waiting = threading.Event()
     cancel_thread = threading.Thread(
         target=_wait_for_layer_waiting_log,
-        args=(adb, selected, tag, cancel_event),
+        args=(adb, selected, package, tag, cancel_event),
+        kwargs={"seen_event": seen_waiting},
         daemon=True,
     )
     cancel_thread.start()
@@ -760,7 +803,7 @@ def test_android_wait_trigger_cancel_end_to_end(tmp_path, api):
                 output_dir,
                 app_apk=app_apk,
                 frames=1,
-                timeout=15.0,
+                timeout=25.0,
                 cancel_event=cancel_event,
                 wait_trigger=True,
                 trigger_delay_ms=-1,
@@ -768,6 +811,7 @@ def test_android_wait_trigger_cancel_end_to_end(tmp_path, api):
         exc = excinfo.value
         assert exc.stage == "cancel"
         assert "cancelled" in str(exc).lower()
+        assert seen_waiting.is_set(), "layer never logged waiting for trigger"
         assert exc.cleanup["ok"] is True, exc.cleanup
         assert exc.cleanup["snapshot"]["settings"] == sentinel_settings
         assert exc.cleanup["snapshot"]["properties"] == sentinel_props
@@ -790,6 +834,157 @@ def test_android_wait_trigger_cancel_end_to_end(tmp_path, api):
         layer_log = _raw_adb(adb, selected, "logcat", "-d", "-s", f"{tag}:I")
         assert "waiting for trigger" in layer_log, layer_log
         assert "cancel observed" in layer_log, layer_log
+        _assert_remote_capture_dir_empty(adb, selected, package)
+    finally:
+        cancel_event.set()
+        cancel_thread.join(timeout=5.0)
+        if prior_test_frames:
+            _raw_adb(
+                adb, selected, "shell", f"setprop {TEST_FRAMES_PROP} {prior_test_frames}"
+            )
+        else:
+            _raw_adb(adb, selected, "shell", f"setprop {TEST_FRAMES_PROP} ''")
+        if api == "gles":
+            if prior_test_swap:
+                _raw_adb(
+                    adb,
+                    selected,
+                    "shell",
+                    f"setprop {test_swap_prop} {prior_test_swap}",
+                )
+            else:
+                _raw_adb(adb, selected, "shell", f"setprop {test_swap_prop} ''")
+        _clear_device_state(adb, selected, sentinel_settings, sentinel_props)
+
+    _assert_device_clean(adb, selected)
+    pid = _raw_adb(adb, selected, "shell", f"pidof {package}")
+    assert pid == "", f"test app still running (pid {pid})"
+    assert (
+        _raw_adb(adb, selected, "shell", f"getprop {TEST_FRAMES_PROP}")
+        == prior_test_frames
+    )
+    if api == "gles":
+        assert (
+            _raw_adb(adb, selected, "shell", f"getprop {test_swap_prop}")
+            == prior_test_swap
+        )
+
+
+@pytest.mark.parametrize("api", ["vulkan", "gles"])
+def test_android_active_capture_cancel_end_to_end(tmp_path, api):
+    """Cancels a capture after it started (active window) and verifies the
+    layer finalized it incomplete with the cancel warning and no files remain."""
+    if shutil.which("adb") is None:
+        pytest.skip("adb is not available on PATH")
+    apk_dir = _apk_dir()
+    if api == "vulkan":
+        layer_apk = apk_dir / "perfcattle-gpulayer.apk"
+        app_apk = apk_dir / "perfcattle-vulkantest.apk"
+        package = "com.perfcattle.vulkantest"
+        tag = "PerfCattleVkLayer"
+        sentinel_settings = VULKAN_SENTINEL_SETTINGS
+        sentinel_props = VULKAN_SENTINEL_PROPS
+    else:
+        layer_apk = apk_dir / "perfcattle-gleslayer.apk"
+        app_apk = apk_dir / "perfcattle-gltest.apk"
+        package = "com.perfcattle.gltest"
+        tag = "PerfCattleGlesLayer"
+        sentinel_settings = GLES_SENTINEL_SETTINGS
+        sentinel_props = GLES_SENTINEL_PROPS
+    if not layer_apk.is_file() or not app_apk.is_file():
+        pytest.skip(
+            f"Android APKs not built (expected {layer_apk} and {app_apk}); "
+            "run native/gpu_engine/android/build_android.ps1"
+        )
+
+    serial = os.environ.get("PERFCATTLE_ANDROID_SERIAL", "").strip() or None
+    controller = AndroidGpuController(api=api)
+    probe = controller.probe(serial)
+    if not probe.get("online"):
+        pytest.skip(f"no online Android device: {probe}")
+    if api == "vulkan" and not probe.get("vulkan_supported"):
+        pytest.skip(f"no Vulkan-capable device: {probe}")
+    selected = probe["serial"]
+    assert probe["sdk_version"] >= 24
+    assert probe["abi"] == "arm64-v8a"
+    adb = controller.adb
+
+    test_swap_prop = "debug.perfcattle.test_swap"
+    prior_test_swap = ""
+    prior_test_frames = _raw_adb(
+        adb, selected, "shell", f"getprop {TEST_FRAMES_PROP}"
+    )
+    vulkan_layers_before = ""
+    if api == "gles":
+        prior_test_swap = _raw_adb(
+            adb, selected, "shell", f"getprop {test_swap_prop}"
+        )
+        vulkan_layers_before = _raw_adb(
+            adb, selected, "shell", "settings get global gpu_debug_layers"
+        )
+    _seed_device_state(adb, selected, sentinel_settings, sentinel_props)
+    _raw_adb(adb, selected, "shell", f"setprop {TEST_FRAMES_PROP} 600")
+    if api == "gles":
+        _raw_adb(adb, selected, "shell", f"setprop {test_swap_prop} core")
+    _raw_adb(adb, selected, "logcat", "-c")
+
+    output_dir = tmp_path / "capture-active-cancel"
+    cancel_event = threading.Event()
+    seen_started = threading.Event()
+    cancel_thread = threading.Thread(
+        target=_wait_for_layer_log_then_cancel,
+        args=(
+            adb,
+            selected,
+            package,
+            tag,
+            "capture started at trigger boundary",
+            cancel_event,
+        ),
+        kwargs={"delay": 0.05, "seen_event": seen_started},
+        daemon=True,
+    )
+    cancel_thread.start()
+    try:
+        with pytest.raises(AndroidGpuError, match="cancelled") as excinfo:
+            controller.capture(
+                selected,
+                package,
+                layer_apk,
+                output_dir,
+                app_apk=app_apk,
+                frames=240,
+                timeout=25.0,
+                cancel_event=cancel_event,
+                wait_trigger=True,
+                trigger_delay_ms=0,
+            )
+        exc = excinfo.value
+        assert exc.stage == "cancel"
+        assert "cancelled" in str(exc).lower()
+        assert seen_started.is_set(), "layer never logged capture start"
+        assert exc.cleanup["ok"] is True, exc.cleanup
+        assert exc.cleanup["snapshot"]["settings"] == sentinel_settings
+        assert exc.cleanup["snapshot"]["properties"] == sentinel_props
+        assert exc.snapshot_file
+        assert Path(exc.snapshot_file).is_file()
+        # Cleanup removed the incomplete active-capture artifacts.
+        assert not (output_dir / "capture.json").exists()
+        assert not (output_dir / "capture.pccap").exists()
+        _assert_state_restored(adb, selected, sentinel_settings, sentinel_props)
+        if api == "gles":
+            assert (
+                _raw_adb(
+                    adb, selected, "shell", "settings get global gpu_debug_layers"
+                )
+                == vulkan_layers_before
+            )
+        pid = _raw_adb(adb, selected, "shell", f"pidof {package}")
+        assert pid == "", f"cancelled test app still running (pid {pid})"
+        layer_log = _raw_adb(adb, selected, "logcat", "-d", "-s", f"{tag}:I")
+        assert "capture started at trigger boundary" in layer_log, layer_log
+        assert "cancelled by user (incomplete)" in layer_log, layer_log
+        _assert_remote_capture_dir_empty(adb, selected, package)
     finally:
         cancel_event.set()
         cancel_thread.join(timeout=5.0)

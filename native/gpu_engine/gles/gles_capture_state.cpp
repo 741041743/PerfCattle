@@ -119,6 +119,7 @@ void GlesCaptureState::clear_capture_state_locked() {
   reset_bindings_locked();
   context_id_ = 0;
   thumbnail_recorded_ = false;
+  require_frame_work_for_first_present_ = false;
   injected_write_failure_.clear();
 }
 
@@ -189,7 +190,8 @@ uint32_t GlesCaptureState::find_resource(uint64_t key) const {
   return it == key_to_id_.end() ? 0u : it->second;
 }
 
-bool GlesCaptureState::begin_capture(uint32_t frames) {
+bool GlesCaptureState::begin_capture(
+    uint32_t frames, bool require_frame_work_for_first_present) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (frames == 0u) {
     set_error_locked("frame count must be greater than zero");
@@ -231,6 +233,7 @@ bool GlesCaptureState::begin_capture(uint32_t frames) {
   remaining_frames_ = frames;
   frame_index_ = 0;
   frame_started_ = false;
+  require_frame_work_for_first_present_ = require_frame_work_for_first_present;
   frame_begin_ns_ = 0;
   event_index_ = 0;
   last_timestamp_ns_ = 0;
@@ -291,10 +294,13 @@ void GlesCaptureState::cancel_capture() {
     return;
   }
   // Cancelled before starting: never allow a later start in this process.
+  // A capture that already finished complete keeps its completed state.
   active_ = false;
-  finished_complete_ = false;
-  capture_finished_ = true;
-  any_present_ = false;
+  if (!capture_finished_) {
+    finished_complete_ = false;
+    capture_finished_ = true;
+    any_present_ = false;
+  }
   clear_capture_state_locked();
 }
 
@@ -517,6 +523,13 @@ void GlesCaptureState::record_present(const char* name, uint32_t surface_id,
   if (!active_ || !writer_) {
     return;
   }
+  if (require_frame_work_for_first_present_ && !frame_started_) {
+    // No non-Present frame event has been recorded since the capture began at
+    // the trigger boundary: this Present comes from another in-process EGL
+    // context. Ignore it so the target's next full frame is recorded.
+    return;
+  }
+  require_frame_work_for_first_present_ = false;
   any_present_ = true;
   const char* swap_name = name == nullptr ? "eglSwapBuffers" : name;
   nlohmann::json details = nlohmann::json::object();

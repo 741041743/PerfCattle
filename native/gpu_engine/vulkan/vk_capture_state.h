@@ -55,8 +55,13 @@ class VulkanCaptureState {
   /* Arms a capture for the next `frames` frames and opens the writer.
    * Rejects frames == 0, an already active capture, a second capture after a
    * previous capture in this process has completed or been stopped, and an
-   * unset/invalid directory. */
-  bool begin_capture(uint32_t frames);
+   * unset/invalid directory. When `require_frame_work_for_first_present` is
+   * true (wait-trigger boundary start), a Present that arrives before any
+   * non-Present frame event has been recorded is ignored: another in-process
+   * context (e.g. HWUI) may present first, and its empty Present must not
+   * complete the capture as a frame without work. */
+  bool begin_capture(uint32_t frames,
+                     bool require_frame_work_for_first_present = false);
   /* Finalizes an active capture with complete=false (with a warning) and
    * disarms. A capture with no completed Present gets a specific "no Present"
    * warning. Always clears tracked resource/bind state. */
@@ -141,6 +146,7 @@ class VulkanCaptureState {
   uint32_t remaining_frames_ = 0;
   uint32_t frame_index_ = 0;
   bool frame_started_ = false;
+  bool require_frame_work_for_first_present_ = false;
   uint64_t frame_begin_ns_ = 0;
   uint32_t event_index_ = 0;
   uint64_t last_timestamp_ns_ = 0;

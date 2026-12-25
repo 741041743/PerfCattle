@@ -64,6 +64,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -314,19 +315,51 @@ bool layer_enabled() {
   return g_enabled;
 }
 
+/* Latches a capture failure and logs it without ever throwing. Used by the C
+ * ABI wrappers (present boundary, tracking) so no exception can escape into
+ * libEGL. */
+void latch_capture_failure(const std::string& message) {
+  try {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_capture_start_failed = true;
+    g_start_pending = false;
+    g_capture_started = false;
+  } catch (...) {
+  }
+  try {
+    log_error(message);
+  } catch (...) {
+  }
+}
+
 /* True while resources/commands should be recorded: enabled, capture not
  * failed to start, and either armed or not yet finished. Lock order is always
- * g_mutex -> gles state mutex. */
+ * g_mutex -> gles state mutex. Short-circuits once cancelled/finished so no
+ * property reads happen after the capture window closes. */
 bool tracking_enabled() {
-  std::lock_guard<std::mutex> lock(g_mutex);
-  if (!g_enabled || g_capture_start_failed) {
+  try {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_enabled || g_capture_start_failed || g_cancelled) {
+      return false;
+    }
+    if (state().capture_finished()) {
+      return false;
+    }
+    poll_control_properties_locked(false);
+    if (g_cancelled) {
+      return false;
+    }
+    return state().capture_active() || !state().capture_finished();
+  } catch (const std::exception& error) {
+    latch_capture_failure(
+        std::string("PerfCattle GLES layer tracking check failed (exception): ") +
+        error.what());
+    return false;
+  } catch (...) {
+    latch_capture_failure(
+        "PerfCattle GLES layer tracking check failed (exception)");
     return false;
   }
-  poll_control_properties_locked(false);
-  if (g_cancelled) {
-    return false;
-  }
-  return state().capture_active() || !state().capture_finished();
 }
 
 void* resolve_next_proc(const char* name) {
@@ -467,11 +500,32 @@ void ensure_capture_started(bool query_adapter_requested) {
     if (query_adapter_requested) {
       query_adapter();
     }
-  } catch (...) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_capture_start_failed) {
+  } catch (const std::exception& error) {
+    try {
+      std::lock_guard<std::mutex> lock(g_mutex);
       g_capture_start_failed = true;
+      g_start_pending = false;
+      g_capture_started = false;
+    } catch (...) {
+    }
+    try {
+      log_error(
+          std::string(
+              "PerfCattle GLES layer failed to start capture (exception): ") +
+          error.what());
+    } catch (...) {
+    }
+  } catch (...) {
+    try {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      g_capture_start_failed = true;
+      g_start_pending = false;
+      g_capture_started = false;
+    } catch (...) {
+    }
+    try {
       log_error("PerfCattle GLES layer failed to start capture (exception)");
+    } catch (...) {
     }
   }
 }
@@ -483,33 +537,111 @@ enum class BoundaryAction { kContinue, kStartedCapture, kCancelled };
  * boundary when a trigger was observed (the caller must not record this
  * Present). */
 BoundaryAction handle_present_boundary() {
-  std::lock_guard<std::mutex> lock(g_mutex);
-  if (!g_enabled || g_capture_start_failed) {
+  try {
+    bool need_adapter = false;
+    bool log_waiting = false;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      if (!g_enabled || g_capture_start_failed) {
+        return BoundaryAction::kContinue;
+      }
+      if (g_cancelled) {
+        return BoundaryAction::kCancelled;
+      }
+      if (state().capture_finished()) {
+        return BoundaryAction::kContinue;
+      }
+      poll_control_properties_locked(true);
+      if (g_cancelled) {
+        return BoundaryAction::kCancelled;
+      }
+      if (!g_wait_trigger) {
+        return BoundaryAction::kContinue;
+      }
+      if (!g_wait_logged) {
+        // The first intercepted call may be a swap: still record the wait
+        // phase in logs before the capture can start at this boundary.
+        g_wait_logged = true;
+        log_waiting = true;
+      }
+      if (!g_start_pending || g_capture_started) {
+        if (log_waiting) {
+          log_info("PerfCattle GLES layer waiting for trigger");
+        }
+        return BoundaryAction::kContinue;
+      }
+      need_adapter = !g_adapter_queried && !g_adapter_querying;
+    }
+    if (log_waiting) {
+      log_info("PerfCattle GLES layer waiting for trigger");
+    }
+    if (need_adapter) {
+      // A successful swap just occurred, so a GL context is normally current.
+      // Querying outside g_mutex avoids calling GL under the layer lock.
+      query_adapter();
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_enabled || g_capture_start_failed) {
+      return BoundaryAction::kContinue;
+    }
+    if (g_cancelled) {
+      return BoundaryAction::kCancelled;
+    }
+    if (state().capture_finished()) {
+      return BoundaryAction::kContinue;
+    }
+    if (!g_wait_trigger || !g_start_pending || g_capture_started) {
+      return BoundaryAction::kContinue;
+    }
+    g_start_pending = false;
+    g_capture_started = true;
+    if (state().capture_active() || state().capture_finished()) {
+      return BoundaryAction::kContinue;  // benign race
+    }
+    try {
+      if (state().begin_capture(g_requested_frames, true)) {
+        log_info("PerfCattle GLES layer capture started at trigger boundary");
+        return BoundaryAction::kStartedCapture;
+      }
+      const std::string failure = state().last_error();
+      g_capture_start_failed = true;
+      g_capture_started = false;
+      log_error("PerfCattle GLES layer failed to open capture: " + failure);
+      return BoundaryAction::kContinue;
+    } catch (const std::exception& error) {
+      g_capture_start_failed = true;
+      g_capture_started = false;
+      try {
+        log_error(
+            std::string(
+                "PerfCattle GLES layer failed to open capture (exception): ") +
+            error.what());
+      } catch (...) {
+      }
+      return BoundaryAction::kContinue;
+    } catch (...) {
+      g_capture_start_failed = true;
+      g_capture_started = false;
+      try {
+        log_error("PerfCattle GLES layer failed to open capture (exception)");
+      } catch (...) {
+      }
+      return BoundaryAction::kContinue;
+    }
+  } catch (const std::exception& error) {
+    try {
+      latch_capture_failure(
+          std::string(
+              "PerfCattle GLES layer present boundary failed (exception): ") +
+          error.what());
+    } catch (...) {
+    }
+    return BoundaryAction::kContinue;
+  } catch (...) {
+    latch_capture_failure(
+        "PerfCattle GLES layer present boundary failed (exception)");
     return BoundaryAction::kContinue;
   }
-  poll_control_properties_locked(true);
-  if (g_cancelled) {
-    return BoundaryAction::kCancelled;
-  }
-  if (!g_wait_trigger) {
-    return BoundaryAction::kContinue;
-  }
-  if (!g_start_pending || g_capture_started) {
-    return BoundaryAction::kContinue;
-  }
-  g_start_pending = false;
-  g_capture_started = true;
-  if (state().capture_active() || state().capture_finished()) {
-    return BoundaryAction::kContinue;  // benign race
-  }
-  if (state().begin_capture(g_requested_frames)) {
-    log_info("PerfCattle GLES layer capture started at trigger boundary");
-    return BoundaryAction::kStartedCapture;
-  }
-  g_capture_start_failed = true;
-  log_error("PerfCattle GLES layer failed to open capture: " +
-            state().last_error());
-  return BoundaryAction::kContinue;
 }
 
 /* ---------------------------------------------------------- resource keys */
@@ -1267,19 +1399,27 @@ ThumbnailAttempt capture_swap_thumbnail_guarded(EGLDisplay display,
   }
 }
 
-/* Commits a pre-swap thumbnail attempt once the swap succeeded. */
+/* Commits a pre-swap thumbnail attempt once the swap succeeded. Never throws
+ * across the EGL C ABI boundary. */
 void commit_thumbnail_attempt(ThumbnailAttempt&& attempt) {
-  if (attempt.state == ThumbnailAttempt::State::None) {
-    return;
-  }
-  if (attempt.state == ThumbnailAttempt::State::Unavailable) {
-    state().note_thumbnail_unavailable(attempt.reason);
-    log_error("thumbnail readback skipped: " + attempt.reason);
-    return;
-  }
-  if (!state().record_thumbnail_rgba(attempt.width, attempt.height,
-                                     attempt.rgba)) {
-    log_error("thumbnail write failed");
+  try {
+    if (attempt.state == ThumbnailAttempt::State::None) {
+      return;
+    }
+    if (attempt.state == ThumbnailAttempt::State::Unavailable) {
+      state().note_thumbnail_unavailable(attempt.reason);
+      log_error("thumbnail readback skipped: " + attempt.reason);
+      return;
+    }
+    if (!state().record_thumbnail_rgba(attempt.width, attempt.height,
+                                       attempt.rgba)) {
+      log_error("thumbnail write failed");
+    }
+  } catch (...) {
+    try {
+      log_error("thumbnail commit failed (exception)");
+    } catch (...) {
+    }
   }
 }
 

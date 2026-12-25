@@ -319,25 +319,37 @@ the NDK/SDK.
 The layer is inert unless `debug.perfcattle.capture_dir` is non-empty at first
 Vulkan call. `capture_dir`, `frames` and `wait_trigger` are read once at first
 use; `trigger` and `cancel` are polled during the run (throttled to ~25 ms on
-general hooks and always at Present boundaries):
+general hooks and always at Present boundaries). All three boolean-like
+properties (`wait_trigger`, `trigger`, `cancel`) are trimmed and
+case-insensitive; a value is falsy only when empty or `0`/`false`/`no`/`off`
+(`off`/`no`/`OFF` etc. are falsy), and any other non-empty value is truthy:
 
 | Property | Meaning |
 | --- | --- |
 | `debug.perfcattle.capture_dir` | Writable capture directory (empty/absent = disabled). Android limits property values to 91 chars. |
 | `debug.perfcattle.frames` | Number of presents to capture (default 1, clamped 1..1000). |
-| `debug.perfcattle.wait_trigger` | Truthy (`1`/`true`; false for empty/`0`/`false`/`no`/`off`) enables wait mode: no events are recorded until triggered. Default absent/0 starts immediately at the first opportunity (legacy behavior). |
-| `debug.perfcattle.trigger` | Truthy (non-empty and not `0`/`false`): in wait mode, marks `start_pending`. The capture begins **after** the next successful Present boundary and that boundary's Present is not recorded; subsequent frames are recorded completely. Ignored without `wait_trigger`. |
-| `debug.perfcattle.cancel` | Truthy (non-empty and not `0`/`false`): if active, finalizes the capture `complete=false` with the deterministic warning `capture cancelled by user`; if waiting (or not started), aborts waiting and writes no capture file. After cancel the layer never starts a capture in that process. |
+| `debug.perfcattle.wait_trigger` | Truthy (`1`/`true`/any non-falsy value) enables wait mode: no events are recorded until triggered. Falsy (empty/`0`/`false`/`no`/`off`, trimmed/case-insensitive) starts immediately at the first opportunity (legacy behavior). |
+| `debug.perfcattle.trigger` | Truthy (non-empty, trimmed/case-insensitive, not `0`/`false`/`no`/`off`): in wait mode, marks `start_pending`. The capture begins **after** the next successful Present boundary and that boundary's Present is not recorded; subsequent frames are recorded completely. Ignored without `wait_trigger`. |
+| `debug.perfcattle.cancel` | Truthy (same falsy set as above): if active, finalizes the capture `complete=false` with the deterministic warning `capture cancelled by user`; if waiting (or not started), aborts waiting and writes no capture file. After cancel the layer never starts a capture in that process. |
 
 Wait-mode details: resources created/bound before the trigger are still tracked
 and flushed into the capture when it opens (same pre-capture flush behavior as
-the legacy path); events before the trigger are not recorded. A trigger/cancel
-set before app start is honored on the first poll. Cancel wins over trigger.
-Trigger/cancel are coarse property-based signals: property propagation and the
-~25 ms poll throttle mean the effective start/cancel point is the next Present
-boundary after the layer observes the property. Because one capture is possible
+the legacy path); events before the trigger are not recorded. A Present that
+arrives before any non-Present frame event has been recorded after a
+wait-trigger boundary start (for example from another in-process context such
+as HWUI or a second EGL context) is ignored so the target's next complete frame
+is captured. A trigger/cancel set before app start is honored on the first
+poll. Cancel wins over trigger. Trigger/cancel are coarse property-based
+signals: property propagation and the ~25 ms poll throttle mean the effective
+start point is the next Present boundary after the layer observes the trigger,
+and cancel is observed at the next throttled poll (~25 ms) on any intercepted
+call as well as at the next Present boundary. Because one capture is possible
 per process, a cancelled active capture yields an incomplete `capture.json`
-(`complete=false` + warning) and no further capture in that process.
+(`complete=false` + warning) and no further capture in that process. Capture
+writer open/finalize I/O (start at a trigger boundary, cancel finalize) is
+performed while holding the layer mutex; this happens at most once per
+process and keeps state transitions race-free, at the cost of blocking other
+intercepted calls briefly during that file I/O.
 
 Capture runs through the Android GPU debug layer settings (global settings;
 they only apply to the app named by `gpu_debug_app`, which must be debuggable).
@@ -462,10 +474,15 @@ native/build/gpu_android.exe cleanup --serial R5CX21L23NE --api gles `
 
 `gpu_android trigger` / `gpu_android cancel` validate/select the device and run
 `adb shell setprop debug.perfcattle.trigger 1` / `... cancel 1`, emitting JSON
-`{ok, action, serial, property, value, error}`. `--wait-trigger` sets
-`wait_trigger=1` (otherwise `wait_trigger=0` is written) and clears
-`trigger`/`cancel` before launch; `--trigger-delay-ms N` (N >= 0) triggers after
-N ms, while a negative value leaves triggering to a manual `trigger` call.
+`{ok, action, serial, property, value, error}` (with `"error": ""` on success
+and a non-empty error message on failure). Python `controller.trigger()` /
+`controller.cancel()` return the same key set (including `"error": ""`) on
+success and raise `AndroidGpuError` with `stage="trigger"` / `"cancel"` on
+failure. `--wait-trigger` sets `wait_trigger=1` (otherwise `wait_trigger=0` is
+written) and clears `trigger`/`cancel` before launch; `--trigger-delay-ms N`
+(N >= 0) triggers after N ms, while a negative value leaves triggering to a
+manual `trigger` call. `--trigger-delay-ms` without `--wait-trigger` is
+ignored (the capture uses legacy immediate start).
 `capture` snapshots the device state, installs the layer (and optional app),
 creates the capture directory with `run-as` (the target must be debuggable;
 the path is derived from `remote_dir`, default `files/perfcattle`; remote
@@ -596,11 +613,25 @@ green.
   Android's 92-byte property limit.
 - Wait-trigger/cancel are property-based and coarse: trigger starts recording
   at the next successful Present boundary after the layer observes it (the
-  boundary Present is skipped), and cancel is observed at the next poll or
-  Present boundary. Cancel of an active capture yields an incomplete capture
+  boundary Present is skipped), and cancel is observed at the next throttled
+  poll (~25 ms) on any intercepted call or at the next Present boundary.
+  Cancel of an active capture yields an incomplete capture
   (`complete=false`, warning `capture cancelled by user`); cancel while waiting
   writes no capture file. One capture per process remains the rule, so after a
   cancel/complete the same process cannot start another capture.
+- After a wait-trigger boundary start, the first Present is only recorded once
+  a non-Present frame event has been recorded since the capture began; an
+  empty Present from another in-process context (HWUI, a second EGL context) is
+  skipped. Residual limitation for true multi-context rendering: if the other
+  context records intercepted frame events (draws/acquires) before the target's
+  frame, those events and its Present can still be recorded as the captured
+  frame; isolate the target's context or trigger when only the target renders.
+- Capture start/cancel file I/O (`begin_capture` writer open + pre-capture
+  resource flush, active-capture cancel finalize) runs while holding the
+  layer's global mutex. It occurs at most once per process; other intercepted
+  calls may block briefly during that I/O. All exceptions are caught inside
+  the C ABI wrappers (present boundary, tracking, thumbnail commit) and latch
+  a capture failure that is logged to logcat.
 - Resources created before a wait-mode trigger are tracked and flushed at
   `begin_capture`, so on Android processes with HWUI/webview activity the
   pre-trigger resource set can include resources from other in-process Vulkan
@@ -679,9 +710,10 @@ directory (e.g. `lib/arm64` on a 64-bit device). Observed logcat lines: `GLES de
 The layer reads `debug.perfcattle.capture_dir` (empty/absent = disabled),
 `debug.perfcattle.frames` (default 1, clamped 1..1000), and
 `debug.perfcattle.wait_trigger` once on the first EGL call; it polls
-`debug.perfcattle.trigger` / `debug.perfcattle.cancel` with the same protocol
-and Present-boundary semantics as the Vulkan layer (wait mode, boundary start,
-cancel warning, no file on wait cancel, sticky cancel). A GLES capture
+`debug.perfcattle.trigger` / `debug.perfcattle.cancel` with the same protocol,
+truthiness/falsy rules, and Present-boundary semantics as the Vulkan layer
+(wait mode, boundary start, cancel warning, no file on wait cancel, sticky
+cancel). A GLES capture
 configures only GLES-related keys and never touches the Vulkan
 `gpu_debug_layers` key:
 
@@ -790,7 +822,9 @@ snapshot and restore it directly via adb. The KHR swap path is verified on devic
 - First intercepted GL call starts the capture (unless `wait_trigger=1`, in
   which case it starts after the next successful Present boundary following a
   trigger); adapter metadata is queried
-  from `glGetString` once a GL context is current. If no context was ever
+  from `glGetString` once a GL context is current, including before a
+  boundary start when the first intercepted call is itself a swap (the wait log
+  is emitted there too). If no context was ever
   current or `glGetString` returned empty strings, the adapter is retried on
   later calls and may remain empty if no usable context is ever current.
   Surface dimensions require `eglQuerySurface`.

@@ -331,6 +331,56 @@ TEST(VulkanCaptureState, CancelActiveCaptureWritesIncompleteWithCancelWarning) {
   EXPECT_FALSE(state.capture_active());
 }
 
+TEST(VulkanCaptureState, CancelAfterCompletePreservesCompletedState) {
+  TempDir dir;
+  VulkanCaptureState state;
+  state.set_capture_directory(dir.path);
+  const uint32_t swapchain_id =
+      state.register_resource(0x1, make_resource("swapchain", "swapchain"));
+
+  ASSERT_TRUE(state.begin_capture(1u));
+  state.record_acquire_next_image(swapchain_id, 0u);
+  state.record_present(swapchain_id, 0u);
+  ASSERT_TRUE(state.capture_complete());
+
+  state.cancel_capture();
+  EXPECT_TRUE(state.capture_finished());
+  EXPECT_FALSE(state.capture_active());
+  EXPECT_TRUE(state.capture_complete());
+  const CaptureDocument doc = read_document(dir.path);
+  EXPECT_TRUE(doc.complete);
+}
+
+TEST(VulkanCaptureState, BoundaryCaptureSkipsPresentWithoutFrameWork) {
+  TempDir dir;
+  VulkanCaptureState state;
+  state.set_capture_directory(dir.path);
+  const uint32_t swapchain_id =
+      state.register_resource(0x1, make_resource("swapchain", "swapchain"));
+
+  ASSERT_TRUE(state.begin_capture(1u, true));
+  // A Present with no recorded frame work (another in-process context) must
+  // not become a present-only completed frame.
+  state.record_present(swapchain_id, 0u);
+  EXPECT_TRUE(state.capture_active());
+  EXPECT_FALSE(state.capture_finished());
+  EXPECT_FALSE(state.capture_complete());
+  EXPECT_FALSE(fs::exists(dir.path / "capture.json"));
+  state.record_present(swapchain_id, 1u);
+  EXPECT_TRUE(state.capture_active());
+
+  // The target's next complete frame starts with acquire and is recorded.
+  state.record_acquire_next_image(swapchain_id, 2u);
+  state.record_present(swapchain_id, 2u);
+  EXPECT_TRUE(state.capture_complete());
+  const CaptureDocument doc = read_document(dir.path);
+  EXPECT_TRUE(doc.complete);
+  ASSERT_EQ(doc.events.size(), 2u);
+  EXPECT_EQ(doc.events[0].kind, "acquire");
+  EXPECT_EQ(doc.events[1].kind, "present");
+  EXPECT_EQ(doc.events[1].details.at("image_index").get<uint32_t>(), 2u);
+}
+
 TEST(VulkanCaptureState, CancelBeforeStartRejectsAnyLaterCapture) {
   TempDir dir;
   VulkanCaptureState state;

@@ -1533,6 +1533,7 @@ def test_trigger_and_cancel_methods_validate_device_and_set_props():
         "serial": SERIAL,
         "property": "debug.perfcattle.trigger",
         "value": "1",
+        "error": "",
     }
     assert fake.custom_props["debug.perfcattle.trigger"] == "1"
     assert [
@@ -1548,6 +1549,7 @@ def test_trigger_and_cancel_methods_validate_device_and_set_props():
     assert cancelled["action"] == "cancel"
     assert cancelled["serial"] == SERIAL
     assert cancelled["property"] == "debug.perfcattle.cancel"
+    assert cancelled["error"] == ""
     assert fake.custom_props["debug.perfcattle.cancel"] == "1"
 
     with pytest.raises(ValueError, match="invalid Android device serial"):

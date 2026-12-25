@@ -645,6 +645,9 @@ class AndroidGpuController:
             "serial": selected,
             "property": prop,
             "value": "1",
+            # Same key set as the C++ CLI trigger/cancel JSON (empty on
+            # success); failures raise AndroidGpuError with stage=action.
+            "error": "",
         }
 
     def trigger(self, serial=None) -> dict:

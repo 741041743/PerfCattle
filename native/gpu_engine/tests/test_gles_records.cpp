@@ -429,6 +429,53 @@ TEST(GlesCaptureState, CancelActiveCaptureWritesIncompleteWithCancelWarning) {
   EXPECT_FALSE(state.capture_active());
 }
 
+TEST(GlesCaptureState, CancelAfterCompletePreservesCompletedState) {
+  TempDir dir;
+  GlesCaptureState state;
+  state.set_capture_directory(dir.path);
+  const uint32_t surface_id =
+      state.register_resource(0x20, make_resource("egl_surface", "egl_surface"));
+
+  ASSERT_TRUE(state.begin_capture(1u));
+  state.record_clear(kGlColorBufferBit);
+  state.record_present("eglSwapBuffers", surface_id, 0u);
+  ASSERT_TRUE(state.capture_complete());
+
+  state.cancel_capture();
+  EXPECT_TRUE(state.capture_finished());
+  EXPECT_FALSE(state.capture_active());
+  EXPECT_TRUE(state.capture_complete());
+  const CaptureDocument doc = read_document(dir.path);
+  EXPECT_TRUE(doc.complete);
+}
+
+TEST(GlesCaptureState, BoundaryCaptureSkipsPresentWithoutFrameWork) {
+  TempDir dir;
+  GlesCaptureState state;
+  state.set_capture_directory(dir.path);
+  const uint32_t surface_id =
+      state.register_resource(0x20, make_resource("egl_surface", "egl_surface"));
+
+  ASSERT_TRUE(state.begin_capture(1u, true));
+  // A Present with no recorded frame work (another EGL context) must not
+  // become a present-only completed frame.
+  state.record_present("eglSwapBuffers", surface_id, 0u);
+  EXPECT_TRUE(state.capture_active());
+  EXPECT_FALSE(state.capture_finished());
+  EXPECT_FALSE(state.capture_complete());
+  EXPECT_FALSE(fs::exists(dir.path / "capture.json"));
+
+  // The target's next complete frame is recorded.
+  state.record_clear(kGlColorBufferBit);
+  state.record_present("eglSwapBuffers", surface_id, 0u);
+  EXPECT_TRUE(state.capture_complete());
+  const CaptureDocument doc = read_document(dir.path);
+  EXPECT_TRUE(doc.complete);
+  ASSERT_EQ(doc.events.size(), 2u);
+  EXPECT_EQ(doc.events[0].kind, "clear");
+  EXPECT_EQ(doc.events[1].kind, "present");
+}
+
 TEST(GlesCaptureState, CancelBeforeStartRejectsAnyLaterCapture) {
   TempDir dir;
   GlesCaptureState state;

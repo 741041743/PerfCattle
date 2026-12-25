@@ -42,6 +42,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -344,19 +345,56 @@ bool layer_enabled() {
   return g_enabled;
 }
 
+/* Latches a capture failure and logs it without throwing. Keeps start state
+ * consistent when a poll or begin_capture throws. */
+void latch_capture_failure(const std::string& message) {
+  try {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_capture_start_failed = true;
+    g_start_pending = false;
+    g_capture_started = false;
+  } catch (...) {
+  }
+  try {
+    log_error(message);
+  } catch (...) {
+  }
+}
+
 /* True while resources/commands should be recorded: enabled, capture not
  * failed to start, and either armed or not yet finished. Lock order is always
- * g_mutex -> g_state mutex. */
+ * g_mutex -> g_state mutex. Short-circuits once cancelled/finished so no
+ * property reads happen after the capture window closes. */
 bool tracking_enabled() {
-  std::lock_guard<std::mutex> lock(g_mutex);
-  if (!g_enabled || g_capture_start_failed) {
+  try {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_enabled || g_capture_start_failed || g_cancelled) {
+      return false;
+    }
+    if (g_state.capture_finished()) {
+      return false;
+    }
+    poll_control_properties_locked(false);
+    if (g_cancelled) {
+      return false;
+    }
+    return g_state.capture_active() || !g_state.capture_finished();
+  } catch (const std::exception& error) {
+    try {
+      latch_capture_failure(
+          std::string(
+              "PerfCattle Vulkan layer tracking check failed (exception): ") +
+          error.what());
+    } catch (...) {
+      latch_capture_failure(
+          "PerfCattle Vulkan layer tracking check failed (exception)");
+    }
+    return false;
+  } catch (...) {
+    latch_capture_failure(
+        "PerfCattle Vulkan layer tracking check failed (exception)");
     return false;
   }
-  poll_control_properties_locked(false);
-  if (g_cancelled) {
-    return false;
-  }
-  return g_state.capture_active() || !g_state.capture_finished();
 }
 
 /* The writer can only be armed once the physical device / adapter is known
@@ -368,46 +406,72 @@ void ensure_capture_started(const perfcattle::AdapterInfo* adapter) {
   bool failed_now = false;
   bool waiting_now = false;
   std::string failure;
-  std::lock_guard<std::mutex> lock(g_mutex);
-  if (!g_enabled || g_capture_start_failed) {
-    return;
-  }
-  poll_control_properties_locked(false);
-  if (g_cancelled) {
-    return;
-  }
   try {
-    if (adapter != nullptr) {
-      g_state.set_adapter(*adapter);
-    }
-    if (g_wait_trigger) {
-      if (!g_wait_logged) {
-        g_wait_logged = true;
-        waiting_now = true;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      if (!g_enabled || g_capture_start_failed) {
+        return;
       }
-    } else if (!g_capture_started) {
-      g_capture_started = true;
-      if (!g_state.capture_active() && !g_state.capture_finished()) {
-        if (!g_state.begin_capture(g_requested_frames)) {
-          g_capture_start_failed = true;
-          failed_now = true;
-          failure = g_state.last_error();
-        } else {
-          started_now = true;
+      poll_control_properties_locked(false);
+      if (g_cancelled) {
+        return;
+      }
+      if (adapter != nullptr) {
+        g_state.set_adapter(*adapter);
+      }
+      if (g_wait_trigger) {
+        if (!g_wait_logged) {
+          g_wait_logged = true;
+          waiting_now = true;
+        }
+      } else if (!g_capture_started) {
+        g_capture_started = true;
+        if (!g_state.capture_active() && !g_state.capture_finished()) {
+          if (!g_state.begin_capture(g_requested_frames)) {
+            g_capture_start_failed = true;
+            g_capture_started = false;
+            failed_now = true;
+            failure = g_state.last_error();
+          } else {
+            started_now = true;
+          }
         }
       }
     }
+    if (failed_now) {
+      log_error("PerfCattle Vulkan layer failed to open capture: " + failure);
+    } else if (started_now) {
+      log_info("PerfCattle Vulkan layer capture started");
+    } else if (waiting_now) {
+      log_info("PerfCattle Vulkan layer waiting for trigger");
+    }
+  } catch (const std::exception& error) {
+    try {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      g_capture_start_failed = true;
+      g_start_pending = false;
+      g_capture_started = false;
+    } catch (...) {
+    }
+    try {
+      log_error(
+          std::string(
+              "PerfCattle Vulkan layer failed to start capture (exception): ") +
+          error.what());
+    } catch (...) {
+    }
   } catch (...) {
-    g_capture_start_failed = true;
-    log_error("PerfCattle Vulkan layer failed to start capture (exception)");
-    return;
-  }
-  if (failed_now) {
-    log_error("PerfCattle Vulkan layer failed to open capture: " + failure);
-  } else if (started_now) {
-    log_info("PerfCattle Vulkan layer capture started");
-  } else if (waiting_now) {
-    log_info("PerfCattle Vulkan layer waiting for trigger");
+    try {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      g_capture_start_failed = true;
+      g_start_pending = false;
+      g_capture_started = false;
+    } catch (...) {
+    }
+    try {
+      log_error("PerfCattle Vulkan layer failed to start capture (exception)");
+    } catch (...) {
+    }
   }
 }
 
@@ -416,35 +480,82 @@ enum class PresentBoundaryAction { kContinue, kStartedCapture, kCancelled };
 /* Runs at a successful Present boundary (after the real present). Polls
  * trigger/cancel without throttling; in wait_trigger mode begins recording
  * after the boundary when a trigger was observed (the caller must not record
- * this Present). */
+ * this Present). Never throws: exceptions latch a start failure and log. */
 PresentBoundaryAction handle_present_boundary() {
-  std::lock_guard<std::mutex> lock(g_mutex);
-  if (!g_enabled || g_capture_start_failed) {
+  try {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_enabled || g_capture_start_failed) {
+      return PresentBoundaryAction::kContinue;
+    }
+    if (g_cancelled) {
+      return PresentBoundaryAction::kCancelled;
+    }
+    if (g_state.capture_finished()) {
+      return PresentBoundaryAction::kContinue;
+    }
+    poll_control_properties_locked(true);
+    if (g_cancelled) {
+      return PresentBoundaryAction::kCancelled;
+    }
+    if (!g_wait_trigger) {
+      return PresentBoundaryAction::kContinue;
+    }
+    if (!g_start_pending || g_capture_started) {
+      return PresentBoundaryAction::kContinue;
+    }
+    g_start_pending = false;
+    g_capture_started = true;
+    if (g_state.capture_active() || g_state.capture_finished()) {
+      return PresentBoundaryAction::kContinue;  // benign race
+    }
+    try {
+      if (!g_state.begin_capture(g_requested_frames, true)) {
+        const std::string failure = g_state.last_error();
+        g_capture_start_failed = true;
+        g_capture_started = false;
+        log_error("PerfCattle Vulkan layer failed to open capture: " +
+                  failure);
+        return PresentBoundaryAction::kContinue;
+      }
+      log_info("PerfCattle Vulkan layer capture started at trigger boundary");
+      return PresentBoundaryAction::kStartedCapture;
+    } catch (const std::exception& error) {
+      g_capture_start_failed = true;
+      g_capture_started = false;
+      try {
+        log_error(
+            std::string(
+                "PerfCattle Vulkan layer failed to open capture (exception): ") +
+            error.what());
+      } catch (...) {
+      }
+      return PresentBoundaryAction::kContinue;
+    } catch (...) {
+      g_capture_start_failed = true;
+      g_capture_started = false;
+      try {
+        log_error(
+            "PerfCattle Vulkan layer failed to open capture (exception)");
+      } catch (...) {
+      }
+      return PresentBoundaryAction::kContinue;
+    }
+  } catch (const std::exception& error) {
+    try {
+      latch_capture_failure(
+          std::string(
+              "PerfCattle Vulkan layer present boundary failed (exception): ") +
+          error.what());
+    } catch (...) {
+      latch_capture_failure(
+          "PerfCattle Vulkan layer present boundary failed (exception)");
+    }
+    return PresentBoundaryAction::kContinue;
+  } catch (...) {
+    latch_capture_failure(
+        "PerfCattle Vulkan layer present boundary failed (exception)");
     return PresentBoundaryAction::kContinue;
   }
-  poll_control_properties_locked(true);
-  if (g_cancelled) {
-    return PresentBoundaryAction::kCancelled;
-  }
-  if (!g_wait_trigger) {
-    return PresentBoundaryAction::kContinue;
-  }
-  if (!g_start_pending || g_capture_started) {
-    return PresentBoundaryAction::kContinue;
-  }
-  g_start_pending = false;
-  g_capture_started = true;
-  if (g_state.capture_active() || g_state.capture_finished()) {
-    return PresentBoundaryAction::kContinue;  // benign race
-  }
-  if (!g_state.begin_capture(g_requested_frames)) {
-    g_capture_start_failed = true;
-    log_error("PerfCattle Vulkan layer failed to open capture: " +
-              g_state.last_error());
-    return PresentBoundaryAction::kContinue;
-  }
-  log_info("PerfCattle Vulkan layer capture started at trigger boundary");
-  return PresentBoundaryAction::kStartedCapture;
 }
 
 PFN_vkVoidFunction lookup_instance_proc(VkInstance instance,

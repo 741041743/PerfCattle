@@ -20,6 +20,7 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -73,6 +74,7 @@ std::atomic<int> g_fake_bind_framebuffer_calls{0};
 std::atomic<int> g_fake_bind_buffer_calls{0};
 std::atomic<bool> g_gl_string_available{false};
 std::atomic<bool> g_slow_gl_string{false};
+std::atomic<bool> g_throw_cancel_property_read{false};
 EGLBoolean g_swap_result = EGL_TRUE;
 std::atomic<int> g_reentrant_next_calls{0};
 int g_surface_width = 2;
@@ -336,6 +338,10 @@ extern "C" int __system_property_get(const char* name, char* value) {
   if (name == nullptr || value == nullptr) {
     return 0;
   }
+  if (std::strcmp(name, "debug.perfcattle.cancel") == 0 &&
+      g_throw_cancel_property_read.exchange(false)) {
+    throw std::runtime_error("injected property read failure");
+  }
   std::lock_guard<std::mutex> lock(g_stub_mutex);
   const auto it = g_stub_props.find(name);
   if (it == g_stub_props.end()) {
@@ -419,6 +425,7 @@ struct LayerEnv {
     g_fake_bind_buffer_calls.store(0);
     g_gl_string_available.store(false);
     g_slow_gl_string.store(false);
+    g_throw_cancel_property_read.store(false);
     g_swap_result = EGL_TRUE;
     g_surface_width = 2;
     g_surface_height = 2;
@@ -1153,6 +1160,120 @@ TEST(GlesLayer, CancelActiveCaptureFinalizesIncompleteWithCancelWarning) {
   EXPECT_EQ(count_events(document, "present"), 0);
   EXPECT_TRUE(has_warning_containing(document, "capture cancelled by user"))
       << nlohmann::json(document.warnings).dump();
+}
+
+TEST(GlesLayer, WaitTriggerSkipsInterleavedPresentWithoutFrameWork) {
+  LayerEnv env(1u, true);
+  g_gl_string_available.store(true);
+  ASSERT_NE(AndroidGLESLayer_GetProcAddress(
+                "glGetString", reinterpret_cast<void*>(&fake_glGetString)),
+            nullptr);
+  auto clear = wrapper_for("glClear", &fake_glClear);
+  ASSERT_NE(clear, nullptr);
+  auto make_current = wrapper_for("eglMakeCurrent", &fake_eglMakeCurrent);
+  ASSERT_NE(make_current, nullptr);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  ASSERT_NE(swap, nullptr);
+  const EGLDisplay display = reinterpret_cast<EGLDisplay>(1);
+  const EGLSurface surface_a = reinterpret_cast<EGLSurface>(2);
+  const EGLSurface surface_b = reinterpret_cast<EGLSurface>(4);
+  const EGLContext context = reinterpret_cast<EGLContext>(3);
+
+  ASSERT_EQ(make_current(display, surface_a, surface_a, context), EGL_TRUE);
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface_a), EGL_TRUE);
+  EXPECT_FALSE(fs::exists(env.dir.path / "capture.json"));
+
+  // Trigger observed; this boundary Present starts the capture and is skipped.
+  set_prop("debug.perfcattle.trigger", "1");
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface_a), EGL_TRUE);
+  EXPECT_FALSE(fs::exists(env.dir.path / "capture.json"));
+
+  // Another EGL surface/context presents next with no recorded frame work.
+  // Its empty Present must be ignored rather than completing a present-only
+  // frame.
+  ASSERT_EQ(swap(display, surface_b), EGL_TRUE);
+  EXPECT_FALSE(fs::exists(env.dir.path / "capture.json"));
+
+  // The target's next complete frame is captured in full.
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface_a), EGL_TRUE);
+  ASSERT_TRUE(fs::exists(env.dir.path / "capture.json"));
+  const CaptureDocument document = read_document(env.dir.path);
+  EXPECT_TRUE(document.complete);
+  EXPECT_EQ(count_events(document, "clear"), 1);
+  EXPECT_EQ(count_events(document, "present"), 1);
+  EXPECT_EQ(document.events.size(), 2u);
+}
+
+TEST(GlesLayer, WaitTriggerFirstCallSwapQueriesAdapterAndLogsWaiting) {
+  LayerEnv env(1u, true);
+  g_gl_string_available.store(true);
+  ASSERT_NE(AndroidGLESLayer_GetProcAddress(
+                "glGetString", reinterpret_cast<void*>(&fake_glGetString)),
+            nullptr);
+  auto clear = wrapper_for("glClear", &fake_glClear);
+  ASSERT_NE(clear, nullptr);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  ASSERT_NE(swap, nullptr);
+  const EGLDisplay display = reinterpret_cast<EGLDisplay>(1);
+  const EGLSurface surface = reinterpret_cast<EGLSurface>(2);
+
+  // Trigger is already set before the first intercepted call, which is a swap
+  // (no GL call ran ensure_capture_started / query_adapter first).
+  set_prop("debug.perfcattle.trigger", "1");
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+  EXPECT_FALSE(fs::exists(env.dir.path / "capture.json"));
+
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+  ASSERT_TRUE(fs::exists(env.dir.path / "capture.json"));
+  const CaptureDocument document = read_document(env.dir.path);
+  EXPECT_TRUE(document.complete);
+  EXPECT_EQ(document.adapter.description,
+            "FakeVendor | FakeRenderer | FakeVersion");
+  EXPECT_EQ(count_events(document, "clear"), 1);
+  EXPECT_EQ(count_events(document, "present"), 1);
+  const bool has_wait_log = std::any_of(
+      g_stub_logs.begin(), g_stub_logs.end(), [](const std::string& line) {
+        return line.find("waiting for trigger") != std::string::npos;
+      });
+  EXPECT_TRUE(has_wait_log);
+}
+
+TEST(GlesLayer, PresentBoundaryExceptionIsContainedAndLatchesFailure) {
+  LayerEnv env(1u, true);
+  g_gl_string_available.store(true);
+  ASSERT_NE(AndroidGLESLayer_GetProcAddress(
+                "glGetString", reinterpret_cast<void*>(&fake_glGetString)),
+            nullptr);
+  auto clear = wrapper_for("glClear", &fake_glClear);
+  ASSERT_NE(clear, nullptr);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  ASSERT_NE(swap, nullptr);
+  const EGLDisplay display = reinterpret_cast<EGLDisplay>(1);
+  const EGLSurface surface = reinterpret_cast<EGLSurface>(2);
+
+  g_throw_cancel_property_read.store(true);
+  EGLBoolean result = EGL_FALSE;
+  ASSERT_NO_THROW(result = swap(display, surface));
+  EXPECT_EQ(result, EGL_TRUE);
+  EXPECT_FALSE(fs::exists(env.dir.path / "capture.json"));
+  EXPECT_FALSE(fs::exists(env.dir.path / "capture.pccap"));
+
+  // The failure is latched: a later trigger must not start a capture.
+  set_prop("debug.perfcattle.trigger", "1");
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+  EXPECT_FALSE(fs::exists(env.dir.path / "capture.json"));
+  EXPECT_FALSE(fs::exists(env.dir.path / "capture.pccap"));
+
+  const bool has_failure_log = std::any_of(
+      g_stub_logs.begin(), g_stub_logs.end(), [](const std::string& line) {
+        return line.find("present boundary failed") != std::string::npos;
+      });
+  EXPECT_TRUE(has_failure_log);
 }
 
 }  // namespace
