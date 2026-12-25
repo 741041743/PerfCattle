@@ -18,6 +18,7 @@ from perfcattle.gpu.android_controller import (
     AndroidGpuCapture,
     AndroidGpuController,
     AndroidGpuError,
+    CAPTURE_CANCELLED_WARNING,
     GPU_ANDROID_GLES_LAYER_NAME,
     GPU_ANDROID_GLES_LAYER_PACKAGE,
     GPU_ANDROID_LAYER_NAME,
@@ -297,7 +298,8 @@ def apks(tmp_path):
 
 
 def make_controller(fake, **kwargs):
-    return AndroidGpuController(runner=fake, sleep=lambda _s: None, **kwargs)
+    kwargs.setdefault("sleep", lambda _s: None)
+    return AndroidGpuController(runner=fake, **kwargs)
 
 
 def _assert_cleanup_ran(fake):
@@ -433,6 +435,9 @@ def test_capture_end_to_end_builds_commands_validates_and_cleans_up(tmp_path, ap
     assert has(f"settings put global gpu_debug_layer_app {GPU_ANDROID_LAYER_PACKAGE}")
     assert has(f"setprop debug.perfcattle.capture_dir {REMOTE_DIR}")
     assert has("setprop debug.perfcattle.frames 2")
+    assert has("setprop debug.perfcattle.wait_trigger 0")
+    assert has("setprop debug.perfcattle.trigger ''")
+    assert has("setprop debug.perfcattle.cancel ''")
     assert has(f"am force-stop {PACKAGE}")
     assert has(f"am start -n {PACKAGE}/android.app.NativeActivity")
     assert any("exec-out run-as" in call and "capture.pccap" in call for call in joined)
@@ -616,6 +621,9 @@ PRIOR_SETTINGS = {
 PRIOR_PROPS = {
     "debug.perfcattle.capture_dir": "/data/local/tmp/old",
     "debug.perfcattle.frames": "9",
+    "debug.perfcattle.wait_trigger": "0",
+    "debug.perfcattle.trigger": "0",
+    "debug.perfcattle.cancel": "0",
 }
 
 
@@ -1100,6 +1108,9 @@ def test_gles_capture_end_to_end_builds_commands_validates_and_cleans_up(
     assert has(f"setprop debug.gles.layers {GPU_ANDROID_GLES_LAYER_NAME}")
     assert has(f"setprop debug.perfcattle.capture_dir {GLES_REMOTE_DIR}")
     assert has("setprop debug.perfcattle.frames 2")
+    assert has("setprop debug.perfcattle.wait_trigger 0")
+    assert has("setprop debug.perfcattle.trigger ''")
+    assert has("setprop debug.perfcattle.cancel ''")
     # A GLES capture must not configure the Vulkan debug layer keys.
     assert not has("settings put global gpu_debug_layers ")
     assert not has("settings get global gpu_debug_layers ")
@@ -1126,6 +1137,9 @@ GLES_PRIOR_PROPS = {
     "debug.gles.layers": "libGLESLayer_old_sentinel.so",
     "debug.perfcattle.capture_dir": "/data/local/tmp/gles_sentinel",
     "debug.perfcattle.frames": "9",
+    "debug.perfcattle.wait_trigger": "0",
+    "debug.perfcattle.trigger": "0",
+    "debug.perfcattle.cancel": "0",
 }
 
 
@@ -1503,3 +1517,259 @@ def test_gles_thumbnail_write_failure_is_non_fatal(
     assert (out / "capture.json").is_file()
     assert not (out / "thumbnail.rgba").exists()
     assert not (out / "thumbnail.rgba.tmp").exists()
+
+
+# ------------------------------------------------------- trigger / cancel
+
+
+def test_trigger_and_cancel_methods_validate_device_and_set_props():
+    fake = FakeAdb()
+    controller = make_controller(fake)
+
+    triggered = controller.trigger(SERIAL)
+    assert triggered == {
+        "ok": True,
+        "action": "trigger",
+        "serial": SERIAL,
+        "property": "debug.perfcattle.trigger",
+        "value": "1",
+    }
+    assert fake.custom_props["debug.perfcattle.trigger"] == "1"
+    assert [
+        "adb",
+        "-s",
+        SERIAL,
+        "shell",
+        "setprop debug.perfcattle.trigger 1",
+    ] in fake.calls
+
+    cancelled = controller.cancel()
+    assert cancelled["ok"] is True
+    assert cancelled["action"] == "cancel"
+    assert cancelled["serial"] == SERIAL
+    assert cancelled["property"] == "debug.perfcattle.cancel"
+    assert fake.custom_props["debug.perfcattle.cancel"] == "1"
+
+    with pytest.raises(ValueError, match="invalid Android device serial"):
+        controller.trigger("bad serial!")
+    with pytest.raises(AndroidGpuError, match="not connected|online"):
+        controller.cancel("OTHER")
+
+    fake.fail = lambda args, text: (
+        Result(1, "", "permission denied")
+        if "setprop debug.perfcattle.trigger 1" in text
+        else None
+    )
+    with pytest.raises(AndroidGpuError, match="permission denied") as excinfo:
+        controller.trigger(SERIAL)
+    assert excinfo.value.stage == "trigger"
+
+
+def test_capture_wait_trigger_auto_triggers_after_delay_and_cleans_up(
+    tmp_path, apks
+):
+    layer, app = apks
+    fake = FakeAdb()
+    sleeps = []
+    controller = make_controller(fake, sleep=lambda seconds: sleeps.append(seconds))
+    out = tmp_path / "out"
+
+    result = controller.capture(
+        SERIAL,
+        PACKAGE,
+        layer,
+        out,
+        app_apk=app,
+        frames=1,
+        timeout=5.0,
+        wait_trigger=True,
+        trigger_delay_ms=250,
+    )
+
+    assert isinstance(result, AndroidGpuCapture)
+    assert result.complete is True
+    assert result.wait_trigger is True
+    assert result.triggered is True
+    assert result.device["wait_trigger"] is True
+    assert result.device["trigger_delay_ms"] == 250
+    assert sleeps == [0.25]
+    assert result.cleanup["ok"] is True
+
+    joined = [" ".join(call) for call in fake.calls]
+    assert any("setprop debug.perfcattle.wait_trigger 1" in c for c in joined)
+    assert any("setprop debug.perfcattle.trigger ''" in c for c in joined)
+    assert any("setprop debug.perfcattle.cancel ''" in c for c in joined)
+    start_index = next(
+        i
+        for i, call in enumerate(joined)
+        if f"am start -n {PACKAGE}/android.app.NativeActivity" in call
+    )
+    wait_index = next(
+        i for i, call in enumerate(joined) if "setprop debug.perfcattle.wait_trigger 1" in call
+    )
+    trigger_index = next(
+        i for i, call in enumerate(joined) if "setprop debug.perfcattle.trigger 1" in call
+    )
+    assert wait_index < start_index < trigger_index
+    # Cleanup restores the (unset) prior values for all properties including
+    # the new control properties.
+    _assert_cleanup_ran(fake)
+
+
+def test_capture_wait_trigger_restores_sentinels_and_manual_mode(tmp_path, apks):
+    layer, app = apks
+    fake = FakeAdb()
+    _seed_prior_state(fake)
+    sleeps = []
+    controller = make_controller(fake, sleep=lambda seconds: sleeps.append(seconds))
+    out = tmp_path / "out"
+
+    result = controller.capture(
+        SERIAL,
+        PACKAGE,
+        layer,
+        out,
+        app_apk=app,
+        timeout=5.0,
+        wait_trigger=True,
+        trigger_delay_ms=0,
+    )
+    assert result.complete is True
+    assert result.triggered is True
+    assert sleeps == [0.0]
+    assert result.snapshot["properties"] == PRIOR_PROPS
+    assert result.cleanup["ok"] is True
+    _assert_prior_state_restored(fake)
+
+    # Negative delay leaves triggering to the caller: no trigger prop write.
+    manual_fake = FakeAdb()
+    manual_controller = make_controller(manual_fake)
+    manual_result = manual_controller.capture(
+        SERIAL,
+        PACKAGE,
+        layer,
+        tmp_path / "out-manual",
+        app_apk=app,
+        timeout=5.0,
+        wait_trigger=True,
+        trigger_delay_ms=-1,
+    )
+    assert manual_result.complete is True
+    assert manual_result.wait_trigger is True
+    assert manual_result.triggered is False
+    joined = [" ".join(call) for call in manual_fake.calls]
+    assert any("setprop debug.perfcattle.wait_trigger 1" in c for c in joined)
+    assert not any("setprop debug.perfcattle.trigger 1" in c for c in joined)
+
+
+def test_capture_validates_wait_trigger_arguments(tmp_path, apks):
+    layer, _app = apks
+    fake = FakeAdb()
+    controller = make_controller(fake)
+    with pytest.raises(ValueError, match="wait_trigger"):
+        controller.capture(
+            SERIAL, PACKAGE, layer, tmp_path / "out", wait_trigger="yes"
+        )
+    for bad in (True, "10", 1.5, None):
+        with pytest.raises(ValueError, match="trigger_delay_ms"):
+            controller.capture(
+                SERIAL,
+                PACKAGE,
+                layer,
+                tmp_path / "out",
+                wait_trigger=True,
+                trigger_delay_ms=bad,
+            )
+    assert fake.calls == []
+
+
+def test_capture_cancel_event_sets_cancel_prop_and_surfaces_warning(
+    tmp_path, apks
+):
+    layer, _app = apks
+    cancel = threading.Event()
+    cancel.set()
+    warning_doc = _document(complete=False, warnings=[CAPTURE_CANCELLED_WARNING])
+    fake = FakeAdb(capture_document=warning_doc)
+    controller = make_controller(fake)
+    with pytest.raises(AndroidGpuError, match="cancelled") as excinfo:
+        controller.capture(
+            SERIAL,
+            PACKAGE,
+            layer,
+            tmp_path / "out",
+            timeout=5.0,
+            cancel_event=cancel,
+        )
+    assert excinfo.value.stage == "cancel"
+    assert CAPTURE_CANCELLED_WARNING in str(excinfo.value)
+    assert excinfo.value.cleanup["ok"] is True
+    joined = [" ".join(call) for call in fake.calls]
+    assert any("setprop debug.perfcattle.cancel 1" in c for c in joined)
+    _assert_cleanup_ran(fake)
+
+
+def test_capture_cancel_event_interrupts_trigger_delay(tmp_path, apks):
+    layer, _app = apks
+    cancel = threading.Event()
+    cancel.set()
+    fake = FakeAdb()
+    controller = make_controller(fake)
+    with pytest.raises(AndroidGpuError, match="cancelled") as excinfo:
+        controller.capture(
+            SERIAL,
+            PACKAGE,
+            layer,
+            tmp_path / "out",
+            timeout=5.0,
+            cancel_event=cancel,
+            wait_trigger=True,
+            trigger_delay_ms=1000,
+        )
+    assert excinfo.value.stage == "cancel"
+    assert excinfo.value.cleanup["ok"] is True
+    joined = [" ".join(call) for call in fake.calls]
+    assert any("setprop debug.perfcattle.wait_trigger 1" in c for c in joined)
+    assert any("setprop debug.perfcattle.cancel 1" in c for c in joined)
+    assert not any("setprop debug.perfcattle.trigger 1" in c for c in joined)
+    _assert_cleanup_ran(fake)
+
+
+def test_capture_surfaces_cancel_warning_and_incomplete_sidecar_fast(
+    tmp_path, apks
+):
+    layer, _app = apks
+
+    # A sidecar with the deterministic cancel warning surfaces as cancelled.
+    cancelled_fake = FakeAdb(
+        capture_document=_document(
+            complete=False, warnings=["capture cancelled by user"]
+        )
+    )
+    controller = make_controller(cancelled_fake)
+    with pytest.raises(AndroidGpuError, match="cancelled") as excinfo:
+        controller.capture(
+            SERIAL, PACKAGE, layer, tmp_path / "out-cancelled", timeout=5.0
+        )
+    assert excinfo.value.stage == "cancel"
+    assert CAPTURE_CANCELLED_WARNING in str(excinfo.value)
+    assert excinfo.value.cleanup["ok"] is True
+    _assert_cleanup_ran(cancelled_fake)
+
+    # Any finalized complete=false sidecar fails fast as incomplete (it is
+    # only written on finish and will never become complete).
+    incomplete_fake = FakeAdb(
+        capture_document=_document(
+            complete=False,
+            warnings=["capture stopped before all requested frames completed"],
+        )
+    )
+    controller = make_controller(incomplete_fake)
+    with pytest.raises(AndroidGpuError, match="incomplete") as excinfo:
+        controller.capture(
+            SERIAL, PACKAGE, layer, tmp_path / "out-incomplete", timeout=5.0
+        )
+    assert excinfo.value.stage == "validate"
+    assert "capture stopped" in str(excinfo.value)
+    assert excinfo.value.cleanup["ok"] is True
+    _assert_cleanup_ran(incomplete_fake)

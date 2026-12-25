@@ -16,11 +16,25 @@ controller, ``capture``, or ``cleanup``); unknown APIs raise a
    expected ``api``), and always restores device state.
    * Vulkan touches ``enable_gpu_debug_layers``, ``gpu_debug_app``,
      ``gpu_debug_layers``, ``gpu_debug_layer_app`` plus
-     ``debug.perfcattle.capture_dir``/``frames``.
+     ``debug.perfcattle.capture_dir``/``frames``/``wait_trigger``/
+     ``trigger``/``cancel``.
    * GLES touches ``enable_gpu_debug_layers``, ``gpu_debug_app``,
      ``gpu_debug_layer_app``, ``gpu_debug_layers_gles`` plus
-     ``debug.gles.layers`` and ``debug.perfcattle.capture_dir``/``frames``;
-     the Vulkan ``gpu_debug_layers`` key is deliberately left untouched.
+     ``debug.gles.layers`` and ``debug.perfcattle.capture_dir``/``frames``/
+     ``wait_trigger``/``trigger``/``cancel``; the Vulkan
+     ``gpu_debug_layers`` key is deliberately left untouched.
+
+   Remote control: ``capture(wait_trigger=True)`` sets
+   ``debug.perfcattle.wait_trigger=1`` before launch and sets
+   ``debug.perfcattle.trigger=1`` after ``trigger_delay_ms`` (>= 0; a negative
+   delay leaves triggering to a manual :meth:`trigger` call). A
+   ``cancel_event`` sets ``debug.perfcattle.cancel=1`` (with a short grace for
+   the layer to finalize) and raises ``AndroidGpuError`` with stage ``cancel``;
+   methods :meth:`trigger` and :meth:`cancel` set those properties directly.
+   Cancelling an active capture yields an incomplete capture with warning
+   ``capture cancelled by user``; the polling loop surfaces that warning (and
+   any finalized ``complete=false`` sidecar) immediately instead of waiting for
+   the timeout.
 3. Before changing device state, ``capture`` snapshots the API's debug
    settings and properties. ``cleanup`` restores the exact prior values
    (deleting/clearing values that were previously unset), removes the
@@ -91,6 +105,9 @@ ANDROID_GPU_DEBUG_SETTINGS = (
 ANDROID_CAPTURE_PROPS = (
     "debug.perfcattle.capture_dir",
     "debug.perfcattle.frames",
+    "debug.perfcattle.wait_trigger",
+    "debug.perfcattle.trigger",
+    "debug.perfcattle.cancel",
 )
 # GLES debug layer settings/properties. GLES captures deliberately do not touch
 # the Vulkan gpu_debug_layers key, so both backends stay independent.
@@ -104,6 +121,9 @@ ANDROID_GLES_PROPS = (
     "debug.gles.layers",
     "debug.perfcattle.capture_dir",
     "debug.perfcattle.frames",
+    "debug.perfcattle.wait_trigger",
+    "debug.perfcattle.trigger",
+    "debug.perfcattle.cancel",
 )
 ANDROID_API_SETTINGS = {
     "vulkan": ANDROID_GPU_DEBUG_SETTINGS,
@@ -115,6 +135,10 @@ ANDROID_API_PROPS = {
 }
 GPU_ANDROID_MAX_FRAMES = 1000
 SNAPSHOT_BACKUP_FILENAME = "device-state-snapshot.json"
+# Deterministic warning the layers write into capture.json when a capture is
+# cancelled while active. Controllers detect it to surface cancellation
+# promptly (and treat a finalized complete=false sidecar as incomplete).
+CAPTURE_CANCELLED_WARNING = "capture cancelled by user"
 
 _PCCAP_MAGIC = b"PCGPUCAP"
 _PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
@@ -155,6 +179,8 @@ class AndroidGpuCapture:
     snapshot_file: str = ""
     device: dict = field(default_factory=dict)
     error: str = ""
+    wait_trigger: bool = False
+    triggered: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -283,17 +309,32 @@ def _capture_settings(api: str, package: str) -> dict:
     }
 
 
-def _capture_properties(api: str, remote_dir: str, frames: int) -> list:
+def _capture_properties(api: str, remote_dir: str, frames: int, wait_trigger=False) -> list:
+    """Properties set before launch.
+
+    wait_trigger is always written ("1" for wait mode, "0" for the legacy
+    immediate-start behavior); trigger and cancel are cleared so a stale value
+    from an earlier run can never affect this capture.
+    """
     if api == "gles":
-        return [
+        properties = [
             ("debug.gles.layers", GPU_ANDROID_GLES_LAYER_NAME),
             ("debug.perfcattle.capture_dir", remote_dir),
             ("debug.perfcattle.frames", frames),
         ]
-    return [
-        ("debug.perfcattle.capture_dir", remote_dir),
-        ("debug.perfcattle.frames", frames),
-    ]
+    else:
+        properties = [
+            ("debug.perfcattle.capture_dir", remote_dir),
+            ("debug.perfcattle.frames", frames),
+        ]
+    properties.extend(
+        [
+            ("debug.perfcattle.wait_trigger", "1" if wait_trigger else "0"),
+            ("debug.perfcattle.trigger", ""),
+            ("debug.perfcattle.cancel", ""),
+        ]
+    )
+    return properties
 
 
 def _run_as_relative_dir(package: str, remote_dir: str) -> str:
@@ -588,6 +629,44 @@ class AndroidGpuController:
         selected = self._select_serial(serial)
         return self._install_apk(selected, app_apk, "app")
 
+    # ---------------------------------------------------- remote control
+
+    def _set_control_property(self, serial, action, prop) -> dict:
+        selected = self._select_serial(serial)
+        self._shell(
+            selected,
+            f"setprop {prop} 1",
+            timeout=self.command_timeout,
+            stage=action,
+        )
+        return {
+            "ok": True,
+            "action": action,
+            "serial": selected,
+            "property": prop,
+            "value": "1",
+        }
+
+    def trigger(self, serial=None) -> dict:
+        """Sets ``debug.perfcattle.trigger=1`` on the selected device.
+
+        Used for manual triggering when ``capture(wait_trigger=True,
+        trigger_delay_ms=-1)`` is waiting for a trigger.
+        """
+        return self._set_control_property(
+            serial, "trigger", "debug.perfcattle.trigger"
+        )
+
+    def cancel(self, serial=None) -> dict:
+        """Sets ``debug.perfcattle.cancel=1`` on the selected device.
+
+        Cancels an active capture (the layer finalizes it incomplete with the
+        warning ``capture cancelled by user``) or aborts wait-trigger mode.
+        """
+        return self._set_control_property(
+            serial, "cancel", "debug.perfcattle.cancel"
+        )
+
     # ------------------------------------------------------------- cleanup
 
     @staticmethod
@@ -825,6 +904,61 @@ class AndroidGpuController:
 
     # ------------------------------------------------------------- capture
 
+    def _cancel_capture_on_device(self, serial, package, remote_dir):
+        """Best-effort remote cancel: set cancel prop, allow a short grace for
+        the layer to finalize, and read capture.json for the cancel warning.
+
+        Returns the detected cancel warning (or ""). Never raises.
+        """
+        try:
+            self._shell(
+                serial,
+                "setprop debug.perfcattle.cancel 1",
+                timeout=self.command_timeout,
+                stage="cancel",
+                allow_failure=True,
+            )
+        except AndroidGpuError:
+            logger.warning("failed to set cancel property", exc_info=True)
+        try:
+            self._sleep(0.2)
+        except Exception:
+            pass
+        try:
+            result = self._shell(
+                serial,
+                f"run-as {package} cat "
+                f"{_shell_quote(remote_dir + '/' + CAPTURE_SIDECAR_FILENAME)}",
+                timeout=min(self.command_timeout, 5.0),
+                stage="cancel",
+                allow_failure=True,
+            )
+            if int(getattr(result, "returncode", 1)) == 0:
+                text = _decode(getattr(result, "stdout", b"")).strip()
+                if text:
+                    try:
+                        document = json.loads(
+                            text, parse_constant=_reject_json_constant
+                        )
+                    except ValueError:
+                        document = None
+                    if isinstance(document, dict):
+                        warnings = document.get("warnings")
+                        if isinstance(warnings, list):
+                            for warning in warnings:
+                                if CAPTURE_CANCELLED_WARNING in str(warning):
+                                    return str(warning)
+        except Exception:
+            pass
+        return ""
+
+    def _make_cancel_error(self, serial, package, remote_dir):
+        detail = self._cancel_capture_on_device(serial, package, remote_dir)
+        message = "Android GPU capture cancelled"
+        if detail:
+            message += ": " + detail
+        return AndroidGpuError(message, stage="cancel")
+
     def _poll_for_sidecar(
         self,
         serial,
@@ -842,9 +976,7 @@ class AndroidGpuController:
         last_status = "capture.json not found"
         while True:
             if cancel_event is not None and cancel_event.is_set():
-                raise AndroidGpuError(
-                    "Android GPU capture cancelled", stage="capture"
-                )
+                raise self._make_cancel_error(serial, package, remote_dir)
             result = self._shell(
                 serial,
                 f"run-as {package} cat {_shell_quote(sidecar)}",
@@ -864,25 +996,51 @@ class AndroidGpuController:
                     else:
                         if not isinstance(document, dict):
                             last_status = "capture.json is not a JSON object"
-                        elif document.get("complete") is True:
-                            errors = validate_capture(document)
-                            if errors:
-                                raise AndroidGpuError(
-                                    "invalid capture: capture.json is complete but "
-                                    "invalid: " + "; ".join(errors),
-                                    stage="validate",
-                                )
-                            if (
-                                expected_api is not None
-                                and document.get("api") != expected_api
+                        else:
+                            warnings = document.get("warnings")
+                            warning_texts = (
+                                [str(w) for w in warnings]
+                                if isinstance(warnings, list)
+                                else []
+                            )
+                            if any(
+                                CAPTURE_CANCELLED_WARNING in warning
+                                for warning in warning_texts
                             ):
                                 raise AndroidGpuError(
-                                    f"invalid capture: expected api "
-                                    f"'{expected_api}', got {document.get('api')!r}",
+                                    "Android GPU capture cancelled: "
+                                    + CAPTURE_CANCELLED_WARNING,
+                                    stage="cancel",
+                                )
+                            if document.get("complete") is True:
+                                errors = validate_capture(document)
+                                if errors:
+                                    raise AndroidGpuError(
+                                        "invalid capture: capture.json is complete but "
+                                        "invalid: " + "; ".join(errors),
+                                        stage="validate",
+                                    )
+                                if (
+                                    expected_api is not None
+                                    and document.get("api") != expected_api
+                                ):
+                                    raise AndroidGpuError(
+                                        f"invalid capture: expected api "
+                                        f"'{expected_api}', got {document.get('api')!r}",
+                                        stage="validate",
+                                    )
+                                return document
+                            if document.get("complete") is False:
+                                # The writer only emits capture.json on finish, so a
+                                # finalized complete=false sidecar will never become
+                                # complete; fail fast instead of waiting for timeout.
+                                detail = "; ".join(warning_texts)
+                                raise AndroidGpuError(
+                                    "Android GPU capture incomplete: capture.json "
+                                    "reports complete=false"
+                                    + (f" ({detail})" if detail else ""),
                                     stage="validate",
                                 )
-                            return document
-                        else:
                             last_status = "capture.json reports complete=false"
             else:
                 last_status = "capture.json not found"
@@ -896,9 +1054,7 @@ class AndroidGpuController:
             wait_for = min(interval, remaining)
             if cancel_event is not None:
                 if cancel_event.wait(wait_for):
-                    raise AndroidGpuError(
-                        "Android GPU capture cancelled", stage="capture"
-                    )
+                    raise self._make_cancel_error(serial, package, remote_dir)
             else:
                 self._sleep(wait_for)
 
@@ -1107,11 +1263,19 @@ class AndroidGpuController:
         poll_interval=None,
         install_layer=True,
         api=None,
+        wait_trigger=False,
+        trigger_delay_ms=0,
     ) -> AndroidGpuCapture:
         api_value = _validate_api(api if api is not None else self.api)
         package_text = self._validate_package(package)
         frames_value = self._validate_frames(frames)
         timeout_value = self._validate_timeout(timeout)
+        if not isinstance(wait_trigger, bool):
+            raise ValueError("wait_trigger must be a boolean")
+        if isinstance(trigger_delay_ms, bool) or not isinstance(trigger_delay_ms, int):
+            raise ValueError("trigger_delay_ms must be an integer")
+        wait_trigger_value = bool(wait_trigger)
+        trigger_delay_ms_value = int(trigger_delay_ms)
         if remote_dir is None:
             remote_dir = f"/data/user/0/{package_text}/files/perfcattle"
         remote_dir = self._validate_remote_dir(remote_dir)
@@ -1163,9 +1327,12 @@ class AndroidGpuController:
             "frames": frames_value,
             "remote_dir": remote_dir,
             "activity": activity_text,
+            "wait_trigger": wait_trigger_value,
+            "trigger_delay_ms": trigger_delay_ms_value,
         }
         relative_dir = _run_as_relative_dir(package_text, remote_dir)
         stage = "deploy"
+        triggered = False
         try:
             if install_layer:
                 self._install_apk(selected, layer_path, "layer")
@@ -1211,7 +1378,7 @@ class AndroidGpuController:
 
             stage = "props"
             for prop, value in _capture_properties(
-                api_value, remote_dir, frames_value
+                api_value, remote_dir, frames_value, wait_trigger_value
             ):
                 self._shell(
                     selected,
@@ -1251,6 +1418,36 @@ class AndroidGpuController:
                     returncode=int(getattr(start_result, "returncode", 1)),
                 )
 
+            # wait_trigger mode: delay (>= 0) then trigger the capture. A
+            # negative delay leaves triggering to a manual controller.trigger()
+            # call while this method polls.
+            if wait_trigger_value:
+                stage = "trigger"
+                if trigger_delay_ms_value >= 0:
+                    delay_seconds = trigger_delay_ms_value / 1000.0
+                    if cancel_event is not None:
+                        if cancel_event.wait(delay_seconds):
+                            raise self._make_cancel_error(
+                                selected, package_text, remote_dir
+                            )
+                    else:
+                        self._sleep(delay_seconds)
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise self._make_cancel_error(
+                            selected, package_text, remote_dir
+                        )
+                    self._shell(
+                        selected,
+                        "setprop debug.perfcattle.trigger 1",
+                        timeout=self.command_timeout,
+                        stage=stage,
+                    )
+                    triggered = True
+                elif cancel_event is not None and cancel_event.is_set():
+                    raise self._make_cancel_error(
+                        selected, package_text, remote_dir
+                    )
+
             stage = "capture"
             self._poll_for_sidecar(
                 selected,
@@ -1287,6 +1484,8 @@ class AndroidGpuController:
                 snapshot=snapshot,
                 snapshot_file=snapshot_file,
                 device=device_info,
+                wait_trigger=wait_trigger_value,
+                triggered=triggered,
             )
         except BaseException as exc:
             cleanup_result = self.cleanup(

@@ -68,6 +68,11 @@ struct AndroidCaptureOptions {
   int poll_interval_ms = 200;
   int command_timeout_ms = 30000;
   int install_timeout_ms = 60000;
+  /* When true, launch with debug.perfcattle.wait_trigger=1 and set
+   * debug.perfcattle.trigger after trigger_delay_ms (>= 0); a negative delay
+   * leaves triggering to a manual `gpu_android trigger` call. */
+  bool wait_trigger = false;
+  int trigger_delay_ms = 0;
 };
 
 struct AndroidCaptureResult {
@@ -80,6 +85,8 @@ struct AndroidCaptureResult {
   std::string output_dir;
   std::string capture_dir;
   std::string json_path;
+  bool wait_trigger = false;
+  bool triggered = false;
   size_t event_count = 0;
   size_t resource_count = 0;
   size_t warning_count = 0;
@@ -96,6 +103,16 @@ struct AndroidCaptureResult {
   AndroidCleanupResult cleanup;
 };
 
+/* Result of a remote trigger/cancel control-property write. */
+struct AndroidPropertyActionResult {
+  bool ok = false;
+  std::string action; /* "trigger" or "cancel" */
+  std::string serial;
+  std::string property;
+  std::string value = "1";
+  std::string error;
+};
+
 class AndroidAdbController {
  public:
   explicit AndroidAdbController(std::string adb = "adb",
@@ -107,8 +124,9 @@ class AndroidAdbController {
   AndroidDeviceSelection SelectDevice(const std::string& requested_serial = "");
   AndroidProbeResult Probe(const std::string& serial = "");
   /* When `snapshot` is non-null, restores the exact prior values captured
-   * before the capture; when null, clears the four GPU debug settings and two
-   * PerfCattle properties (explicit destructive cleanup). */
+   * before the capture; when null, clears the API's GPU debug settings and
+   * PerfCattle properties (including wait_trigger/trigger/cancel) as an
+   * explicit destructive cleanup. */
   AndroidCleanupResult Cleanup(const std::string& serial,
                                const std::string& package,
                                const AndroidDeviceSnapshot* snapshot = nullptr,
@@ -117,6 +135,10 @@ class AndroidAdbController {
   bool InstallApk(const std::string& serial, const std::string& apk_path,
                   std::string* error, int timeout_ms = 60000);
   AndroidCaptureResult Capture(const AndroidCaptureOptions& options);
+  /* Sets debug.perfcattle.trigger=1 / debug.perfcattle.cancel=1 on the selected
+   * device (validates serial/device like the other operations). */
+  AndroidPropertyActionResult Trigger(const std::string& serial = "");
+  AndroidPropertyActionResult Cancel(const std::string& serial = "");
 
   AndroidCommandResult Run(const std::vector<std::string>& args,
                            int timeout_ms);

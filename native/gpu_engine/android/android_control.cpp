@@ -217,6 +217,25 @@ std::vector<std::string> BuildPropCommand(const std::string& adb,
   return BuildShellCommand(adb, serial, "getprop " + prop);
 }
 
+std::vector<std::string> BuildSetAndroidPropertyCommand(
+    const std::string& adb, const std::string& serial,
+    const std::string& property, const std::string& value) {
+  return BuildShellCommand(
+      adb, serial, "setprop " + property + " " + AndroidShellQuote(value));
+}
+
+std::vector<std::string> BuildTriggerAndroidCaptureCommand(
+    const std::string& adb, const std::string& serial) {
+  return BuildSetAndroidPropertyCommand(adb, serial, kAndroidTriggerProperty,
+                                        "1");
+}
+
+std::vector<std::string> BuildCancelAndroidCaptureCommand(
+    const std::string& adb, const std::string& serial) {
+  return BuildSetAndroidPropertyCommand(adb, serial, kAndroidCancelProperty,
+                                        "1");
+}
+
 std::vector<AndroidDevice> ParseAdbDevices(const std::string& output) {
   std::vector<AndroidDevice> devices;
   std::istringstream stream(output);
@@ -425,6 +444,11 @@ AndroidCapturePlan BuildAndroidCapturePlan(
         BuildShellCommand(adb, serial,
                           "setprop debug.perfcattle.frames " +
                               std::to_string(options.frames)),
+        BuildSetAndroidPropertyCommand(
+            adb, serial, kAndroidWaitTriggerProperty,
+            options.wait_trigger ? "1" : "0"),
+        BuildSetAndroidPropertyCommand(adb, serial, kAndroidTriggerProperty, ""),
+        BuildSetAndroidPropertyCommand(adb, serial, kAndroidCancelProperty, ""),
     };
   } else {
     plan.set_settings = {
@@ -447,6 +471,11 @@ AndroidCapturePlan BuildAndroidCapturePlan(
         BuildShellCommand(adb, serial,
                           "setprop debug.perfcattle.frames " +
                               std::to_string(options.frames)),
+        BuildSetAndroidPropertyCommand(
+            adb, serial, kAndroidWaitTriggerProperty,
+            options.wait_trigger ? "1" : "0"),
+        BuildSetAndroidPropertyCommand(adb, serial, kAndroidTriggerProperty, ""),
+        BuildSetAndroidPropertyCommand(adb, serial, kAndroidCancelProperty, ""),
     };
   }
   plan.force_stop =
@@ -458,6 +487,8 @@ AndroidCapturePlan BuildAndroidCapturePlan(
       adb, serial,
       "am start -n " + AndroidShellQuote(pkg) + "/" +
           AndroidShellQuote(activity));
+  plan.trigger_capture = BuildTriggerAndroidCaptureCommand(adb, serial);
+  plan.cancel_capture = BuildCancelAndroidCaptureCommand(adb, serial);
   const std::string remote_sidecar =
       AndroidShellQuote(remote + "/capture.json");
   const std::string remote_binary =

@@ -398,7 +398,7 @@ struct TempDir {
 struct LayerEnv {
   TempDir dir;
 
-  explicit LayerEnv(uint32_t frames = 1u) {
+  explicit LayerEnv(uint32_t frames = 1u, bool wait_trigger = false) {
     PerfCattleGlesLayer_ResetForTesting();
     {
       std::lock_guard<std::mutex> lock(g_stub_mutex);
@@ -433,6 +433,9 @@ struct LayerEnv {
     g_observed_skip_pixels = -1;
     set_prop("debug.perfcattle.capture_dir", dir.path.string());
     set_prop("debug.perfcattle.frames", std::to_string(frames));
+    if (wait_trigger) {
+      set_prop("debug.perfcattle.wait_trigger", "1");
+    }
     AndroidGLESLayer_Initialize(&g_layer_token, &fake_next_layer_proc);
   }
 
@@ -997,6 +1000,159 @@ TEST(GlesLayer, FailedSwapDoesNotLatchThumbnail) {
                                                2, 2, 2, 255, 3, 3, 3, 255};
   EXPECT_EQ(std::vector<unsigned char>(thumb.begin(), thumb.end()), expected);
   EXPECT_EQ(g_fake_read_pixels_calls.load(), 2);
+}
+
+TEST(GlesLayer, WaitTriggerStartsAtBoundaryAndSkipsTriggerPresent) {
+  LayerEnv env(1u, true);
+  g_gl_string_available.store(true);
+  ASSERT_NE(AndroidGLESLayer_GetProcAddress(
+                "glGetString", reinterpret_cast<void*>(&fake_glGetString)),
+            nullptr);
+  register_thumbnail_procs();
+  g_read_pixels_source = {1, 2, 3, 255, 4, 5, 6, 255,
+                          7, 8, 9, 255, 10, 11, 12, 255};
+  auto clear = wrapper_for("glClear", &fake_glClear);
+  ASSERT_NE(clear, nullptr);
+  auto make_current = wrapper_for("eglMakeCurrent", &fake_eglMakeCurrent);
+  ASSERT_NE(make_current, nullptr);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  ASSERT_NE(swap, nullptr);
+  const EGLDisplay display = reinterpret_cast<EGLDisplay>(1);
+  const EGLSurface surface = reinterpret_cast<EGLSurface>(2);
+  const EGLContext context = reinterpret_cast<EGLContext>(3);
+
+  ASSERT_EQ(make_current(display, surface, surface, context), EGL_TRUE);
+  // Waiting for trigger: several complete frames, no capture files/events.
+  for (int i = 0; i < 3; ++i) {
+    clear(GL_COLOR_BUFFER_BIT);
+    ASSERT_EQ(swap(display, surface), EGL_TRUE);
+  }
+  EXPECT_FALSE(fs::exists(env.dir.path / "capture.json"));
+
+  // Trigger observed at the next Present boundary: that Present is skipped,
+  // the following complete frame is recorded.
+  set_prop("debug.perfcattle.trigger", "1");
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+  EXPECT_FALSE(fs::exists(env.dir.path / "capture.json"));
+
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+  ASSERT_TRUE(fs::exists(env.dir.path / "capture.json"));
+  const CaptureDocument document = read_document(env.dir.path);
+  EXPECT_TRUE(document.complete);
+  EXPECT_EQ(count_events(document, "clear"), 1);
+  EXPECT_EQ(count_events(document, "present"), 1);
+  EXPECT_EQ(document.events.size(), 2u);
+  EXPECT_EQ(document.adapter.description,
+            "FakeVendor | FakeRenderer | FakeVersion");
+  // Resources registered before the trigger were flushed into the capture.
+  bool has_surface = false;
+  for (const auto& resource : document.resources) {
+    if (resource.kind == "egl_surface") {
+      has_surface = true;
+    }
+  }
+  EXPECT_TRUE(has_surface) << nlohmann::json(document.resources.size()).dump();
+  ASSERT_TRUE(document.thumbnail.has_value());
+  EXPECT_EQ(g_fake_read_pixels_calls.load(), 1);
+  // Nothing recorded before trigger.
+  const bool has_wait_log = std::any_of(
+      g_stub_logs.begin(), g_stub_logs.end(), [](const std::string& line) {
+        return line.find("waiting for trigger") != std::string::npos;
+      });
+  EXPECT_TRUE(has_wait_log);
+}
+
+TEST(GlesLayer, CancelWhileWaitingPreventsAnyCapture) {
+  LayerEnv env(1u, true);
+  g_gl_string_available.store(true);
+  auto clear = wrapper_for("glClear", &fake_glClear);
+  ASSERT_NE(clear, nullptr);
+  auto make_current = wrapper_for("eglMakeCurrent", &fake_eglMakeCurrent);
+  ASSERT_NE(make_current, nullptr);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  ASSERT_NE(swap, nullptr);
+  const EGLDisplay display = reinterpret_cast<EGLDisplay>(1);
+  const EGLSurface surface = reinterpret_cast<EGLSurface>(2);
+  const EGLContext context = reinterpret_cast<EGLContext>(3);
+
+  ASSERT_EQ(make_current(display, surface, surface, context), EGL_TRUE);
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+  EXPECT_FALSE(fs::exists(env.dir.path / "capture.json"));
+
+  set_prop("debug.perfcattle.cancel", "1");
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+  // Even a later trigger must not start a capture in this process.
+  set_prop("debug.perfcattle.trigger", "1");
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+  EXPECT_FALSE(fs::exists(env.dir.path / "capture.json"));
+  EXPECT_FALSE(fs::exists(env.dir.path / "capture.pccap"));
+
+  const bool has_cancel_log = std::any_of(
+      g_stub_logs.begin(), g_stub_logs.end(), [](const std::string& line) {
+        return line.find("cancel observed") != std::string::npos;
+      });
+  EXPECT_TRUE(has_cancel_log);
+}
+
+TEST(GlesLayer, CancelBeforeStartPreventsLegacyCapture) {
+  LayerEnv env(1u);
+  g_gl_string_available.store(true);
+  set_prop("debug.perfcattle.cancel", "1");
+  auto clear = wrapper_for("glClear", &fake_glClear);
+  ASSERT_NE(clear, nullptr);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  ASSERT_NE(swap, nullptr);
+  const EGLDisplay display = reinterpret_cast<EGLDisplay>(1);
+  const EGLSurface surface = reinterpret_cast<EGLSurface>(2);
+
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+  EXPECT_FALSE(fs::exists(env.dir.path / "capture.json"));
+  EXPECT_FALSE(fs::exists(env.dir.path / "capture.pccap"));
+}
+
+TEST(GlesLayer, CancelActiveCaptureFinalizesIncompleteWithCancelWarning) {
+  LayerEnv env(1u, true);
+  g_gl_string_available.store(true);
+  auto clear = wrapper_for("glClear", &fake_glClear);
+  ASSERT_NE(clear, nullptr);
+  auto make_current = wrapper_for("eglMakeCurrent", &fake_eglMakeCurrent);
+  ASSERT_NE(make_current, nullptr);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  ASSERT_NE(swap, nullptr);
+  const EGLDisplay display = reinterpret_cast<EGLDisplay>(1);
+  const EGLSurface surface = reinterpret_cast<EGLSurface>(2);
+  const EGLContext context = reinterpret_cast<EGLContext>(3);
+
+  ASSERT_EQ(make_current(display, surface, surface, context), EGL_TRUE);
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+
+  // Trigger; the following Present starts the capture (not recorded).
+  set_prop("debug.perfcattle.trigger", "1");
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+  EXPECT_FALSE(fs::exists(env.dir.path / "capture.json"));
+
+  // Start a frame, then cancel before its Present.
+  clear(GL_COLOR_BUFFER_BIT);
+  set_prop("debug.perfcattle.cancel", "1");
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+
+  ASSERT_TRUE(fs::exists(env.dir.path / "capture.json"));
+  const CaptureDocument document = read_document(env.dir.path);
+  EXPECT_FALSE(document.complete);
+  EXPECT_EQ(count_events(document, "clear"), 1);
+  EXPECT_EQ(count_events(document, "present"), 0);
+  EXPECT_TRUE(has_warning_containing(document, "capture cancelled by user"))
+      << nlohmann::json(document.warnings).dump();
 }
 
 }  // namespace

@@ -10,9 +10,23 @@
  * property is absent or empty the layer is inert: device-level dispatch simply
  * forwards to the next implementation with no recording overhead.
  *
- * Control properties (read once, lazily, on first Vulkan call):
+ * Control properties (capture_dir/frames/wait_trigger read once, lazily, on
+ * first Vulkan call; trigger/cancel polled periodically with a short throttle
+ * and always at Present boundaries):
  *   debug.perfcattle.capture_dir  capture output directory (empty = disabled)
  *   debug.perfcattle.frames       number of presents to capture (default 1)
+ *   debug.perfcattle.wait_trigger truthy = wait for trigger before capturing
+ *   debug.perfcattle.trigger      truthy = start capture at next Present
+ *                                 boundary (wait_trigger mode only)
+ *   debug.perfcattle.cancel       truthy = cancel active capture (incomplete
+ *                                 with warning "capture cancelled by user") or
+ *                                 abort waiting; no capture starts afterwards
+ *
+ * Wait-mode semantics: before the trigger no events are recorded, but
+ * resources are still tracked and flushed when the capture opens. When a
+ * trigger is observed the layer marks start_pending and begins recording only
+ * after the NEXT successful Present boundary, skipping that Present so the
+ * captured frames are complete. Cancel while waiting writes no capture files.
  *
  * Failure policy: capture is strictly best-effort. Any capture/writer error is
  * logged to logcat and swallowed so the target application keeps running.
@@ -24,6 +38,7 @@
 #include <sys/system_properties.h>
 
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -140,6 +155,14 @@ bool g_capture_started = false;
 bool g_capture_start_failed = false;
 bool g_finished_logged = false;
 std::string g_capture_dir;
+/* Remote control state (debug.perfcattle.wait_trigger/trigger/cancel). */
+bool g_wait_trigger = false;
+bool g_wait_logged = false;
+bool g_trigger_seen = false;
+bool g_start_pending = false;
+bool g_cancelled = false;
+std::chrono::steady_clock::time_point g_last_control_poll{};
+constexpr std::chrono::milliseconds kControlPollInterval{25};
 
 PFN_vkGetInstanceProcAddr g_next_gipa = nullptr;
 PFN_GetPhysicalDeviceProcAddr g_next_gpdpa = nullptr;
@@ -224,6 +247,71 @@ uint32_t parse_frames(const std::string& value) {
   return static_cast<uint32_t>(parsed);
 }
 
+/* Parses a boolean-like system property: truthy when non-empty and not one of
+ * "0", "false", "no", "off" (case-insensitive, surrounding whitespace ignored).
+ */
+bool parse_truthy_property(const std::string& value) {
+  size_t begin = 0;
+  size_t end = value.size();
+  while (begin < end &&
+         std::isspace(static_cast<unsigned char>(value[begin])) != 0) {
+    ++begin;
+  }
+  while (end > begin &&
+         std::isspace(static_cast<unsigned char>(value[end - 1])) != 0) {
+    --end;
+  }
+  if (begin == end) {
+    return false;
+  }
+  std::string lowered;
+  lowered.reserve(end - begin);
+  for (size_t i = begin; i < end; ++i) {
+    lowered.push_back(static_cast<char>(
+        std::tolower(static_cast<unsigned char>(value[i]))));
+  }
+  return !(lowered == "0" || lowered == "false" || lowered == "no" ||
+           lowered == "off");
+}
+
+/* Polls debug.perfcattle.trigger/cancel at a bounded rate. Must be called with
+ * g_mutex held. A cancel observed while a capture is active finalizes it
+ * incomplete with the "capture cancelled by user" warning; cancel while
+ * waiting/not started disables any future start for this process. */
+void poll_control_properties_locked(bool force) {
+  if (!g_enabled) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (!force && now - g_last_control_poll < kControlPollInterval) {
+    return;
+  }
+  g_last_control_poll = now;
+  if (!g_cancelled &&
+      parse_truthy_property(read_android_property("debug.perfcattle.cancel"))) {
+    g_cancelled = true;
+    g_start_pending = false;
+    if (g_state.capture_active()) {
+      g_state.cancel_capture();
+      log_info("PerfCattle Vulkan layer capture cancelled by user (incomplete)");
+    } else {
+      log_info(
+          "PerfCattle Vulkan layer cancel observed; capture disabled for this "
+          "process");
+    }
+    return;
+  }
+  if (!g_cancelled && g_wait_trigger && !g_trigger_seen &&
+      !g_capture_start_failed &&
+      parse_truthy_property(read_android_property("debug.perfcattle.trigger"))) {
+    g_trigger_seen = true;
+    g_start_pending = true;
+    log_info(
+        "PerfCattle Vulkan layer trigger observed; capture will start at next "
+        "Present boundary");
+  }
+}
+
 /* Reads the capture control properties once. Never throws. */
 void ensure_configured() {
   std::lock_guard<std::mutex> lock(g_mutex);
@@ -235,12 +323,15 @@ void ensure_configured() {
     g_capture_dir = read_android_property("debug.perfcattle.capture_dir");
     g_requested_frames =
         parse_frames(read_android_property("debug.perfcattle.frames"));
+    g_wait_trigger = parse_truthy_property(
+        read_android_property("debug.perfcattle.wait_trigger"));
     g_enabled = !g_capture_dir.empty();
     if (g_enabled) {
       g_state.set_capture_directory(g_capture_dir);
       log_info(std::string("PerfCattle Vulkan layer enabled: dir=") +
                g_capture_dir + " frames=" +
-               std::to_string(g_requested_frames));
+               std::to_string(g_requested_frames) +
+               " wait_trigger=" + (g_wait_trigger ? "1" : "0"));
     }
   } catch (...) {
     g_enabled = false;
@@ -261,32 +352,99 @@ bool tracking_enabled() {
   if (!g_enabled || g_capture_start_failed) {
     return false;
   }
+  poll_control_properties_locked(false);
+  if (g_cancelled) {
+    return false;
+  }
   return g_state.capture_active() || !g_state.capture_finished();
 }
 
 /* The writer can only be armed once the physical device / adapter is known
- * (around vkCreateDevice). Called from the layer with g_mutex NOT held. */
+ * (around vkCreateDevice). Called from the layer with g_mutex NOT held. In
+ * wait_trigger mode this only records the adapter and logs waiting; the
+ * capture begins at the first Present boundary after a trigger is observed. */
 void ensure_capture_started(const perfcattle::AdapterInfo* adapter) {
+  bool started_now = false;
+  bool failed_now = false;
+  bool waiting_now = false;
+  std::string failure;
   std::lock_guard<std::mutex> lock(g_mutex);
-  if (!g_enabled || g_capture_started || g_capture_start_failed) {
+  if (!g_enabled || g_capture_start_failed) {
     return;
   }
-  g_capture_started = true;
+  poll_control_properties_locked(false);
+  if (g_cancelled) {
+    return;
+  }
   try {
     if (adapter != nullptr) {
       g_state.set_adapter(*adapter);
     }
-    if (!g_state.begin_capture(g_requested_frames)) {
-      g_capture_start_failed = true;
-      log_error("PerfCattle Vulkan layer failed to open capture: " +
-                g_state.last_error());
-    } else {
-      log_info("PerfCattle Vulkan layer capture started");
+    if (g_wait_trigger) {
+      if (!g_wait_logged) {
+        g_wait_logged = true;
+        waiting_now = true;
+      }
+    } else if (!g_capture_started) {
+      g_capture_started = true;
+      if (!g_state.capture_active() && !g_state.capture_finished()) {
+        if (!g_state.begin_capture(g_requested_frames)) {
+          g_capture_start_failed = true;
+          failed_now = true;
+          failure = g_state.last_error();
+        } else {
+          started_now = true;
+        }
+      }
     }
   } catch (...) {
     g_capture_start_failed = true;
     log_error("PerfCattle Vulkan layer failed to start capture (exception)");
+    return;
   }
+  if (failed_now) {
+    log_error("PerfCattle Vulkan layer failed to open capture: " + failure);
+  } else if (started_now) {
+    log_info("PerfCattle Vulkan layer capture started");
+  } else if (waiting_now) {
+    log_info("PerfCattle Vulkan layer waiting for trigger");
+  }
+}
+
+enum class PresentBoundaryAction { kContinue, kStartedCapture, kCancelled };
+
+/* Runs at a successful Present boundary (after the real present). Polls
+ * trigger/cancel without throttling; in wait_trigger mode begins recording
+ * after the boundary when a trigger was observed (the caller must not record
+ * this Present). */
+PresentBoundaryAction handle_present_boundary() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!g_enabled || g_capture_start_failed) {
+    return PresentBoundaryAction::kContinue;
+  }
+  poll_control_properties_locked(true);
+  if (g_cancelled) {
+    return PresentBoundaryAction::kCancelled;
+  }
+  if (!g_wait_trigger) {
+    return PresentBoundaryAction::kContinue;
+  }
+  if (!g_start_pending || g_capture_started) {
+    return PresentBoundaryAction::kContinue;
+  }
+  g_start_pending = false;
+  g_capture_started = true;
+  if (g_state.capture_active() || g_state.capture_finished()) {
+    return PresentBoundaryAction::kContinue;  // benign race
+  }
+  if (!g_state.begin_capture(g_requested_frames)) {
+    g_capture_start_failed = true;
+    log_error("PerfCattle Vulkan layer failed to open capture: " +
+              g_state.last_error());
+    return PresentBoundaryAction::kContinue;
+  }
+  log_info("PerfCattle Vulkan layer capture started at trigger boundary");
+  return PresentBoundaryAction::kStartedCapture;
 }
 
 PFN_vkVoidFunction lookup_instance_proc(VkInstance instance,
@@ -1201,24 +1359,30 @@ VKAPI_ATTR VkResult VKAPI_CALL LayerQueuePresentKHR(
   const VkResult result = next_fn(queue, pPresentInfo);
   if ((result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) &&
       pPresentInfo != nullptr && pPresentInfo->swapchainCount > 0 &&
-      pPresentInfo->pSwapchains != nullptr && tracking_enabled()) {
+      pPresentInfo->pSwapchains != nullptr) {
     try {
-      const uint32_t image_index =
-          pPresentInfo->pImageIndices != nullptr
-              ? pPresentInfo->pImageIndices[0]
-              : 0u;
-      g_state.record_present(
-          swapchain_resource_id(pPresentInfo->pSwapchains[0]), image_index);
-      bool finished_now = false;
-      {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (g_state.capture_complete() && !g_finished_logged) {
-          g_finished_logged = true;
-          finished_now = true;
+      // The Present boundary handles wait_trigger start and cancel. When the
+      // capture starts here (or a cancel was observed), this Present is not
+      // recorded.
+      if (handle_present_boundary() == PresentBoundaryAction::kContinue &&
+          tracking_enabled()) {
+        const uint32_t image_index =
+            pPresentInfo->pImageIndices != nullptr
+                ? pPresentInfo->pImageIndices[0]
+                : 0u;
+        g_state.record_present(
+            swapchain_resource_id(pPresentInfo->pSwapchains[0]), image_index);
+        bool finished_now = false;
+        {
+          std::lock_guard<std::mutex> lock(g_mutex);
+          if (g_state.capture_complete() && !g_finished_logged) {
+            g_finished_logged = true;
+            finished_now = true;
+          }
         }
-      }
-      if (finished_now) {
-        log_info("PerfCattle Vulkan layer capture finished complete=true");
+        if (finished_now) {
+          log_info("PerfCattle Vulkan layer capture finished complete=true");
+        }
       }
     } catch (...) {
       log_error("PerfCattle Vulkan layer: failed to record present");

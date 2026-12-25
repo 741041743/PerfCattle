@@ -450,12 +450,22 @@ TEST(AndroidControl, ParamsAndPlanBuilder) {
             "adb.exe -s SERIAL1 shell settings put global gpu_debug_layers VK_LAYER_perfcattle_capture");
   EXPECT_EQ(join(plan.set_settings[3]),
             "adb.exe -s SERIAL1 shell settings put global gpu_debug_layer_app com.perfcattle.gpulayer");
-  ASSERT_EQ(plan.set_properties.size(), 2u);
+  ASSERT_EQ(plan.set_properties.size(), 5u);
   EXPECT_EQ(join(plan.set_properties[0]),
             "adb.exe -s SERIAL1 shell setprop debug.perfcattle.capture_dir "
             "/data/user/0/com.perfcattle.vulkantest/files/perfcattle");
   EXPECT_EQ(join(plan.set_properties[1]),
             "adb.exe -s SERIAL1 shell setprop debug.perfcattle.frames 2");
+  EXPECT_EQ(join(plan.set_properties[2]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.wait_trigger 0");
+  EXPECT_EQ(join(plan.set_properties[3]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.trigger ''");
+  EXPECT_EQ(join(plan.set_properties[4]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.cancel ''");
+  EXPECT_EQ(join(plan.trigger_capture),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.trigger 1");
+  EXPECT_EQ(join(plan.cancel_capture),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.cancel 1");
   EXPECT_EQ(join(plan.force_stop),
             "adb.exe -s SERIAL1 shell am force-stop com.perfcattle.vulkantest");
   EXPECT_EQ(join(plan.start_activity),
@@ -470,7 +480,7 @@ TEST(AndroidControl, ParamsAndPlanBuilder) {
             "adb.exe -s SERIAL1 exec-out run-as com.perfcattle.vulkantest cat "
             "/data/user/0/com.perfcattle.vulkantest/files/perfcattle/capture.json");
 
-  ASSERT_EQ(plan.snapshot_commands.size(), 6u);
+  ASSERT_EQ(plan.snapshot_commands.size(), 9u);
   EXPECT_EQ(join(plan.snapshot_commands[0]),
             "adb.exe -s SERIAL1 shell settings get global enable_gpu_debug_layers");
   EXPECT_EQ(join(plan.snapshot_commands[1]),
@@ -483,8 +493,14 @@ TEST(AndroidControl, ParamsAndPlanBuilder) {
             "adb.exe -s SERIAL1 shell getprop debug.perfcattle.capture_dir");
   EXPECT_EQ(join(plan.snapshot_commands[5]),
             "adb.exe -s SERIAL1 shell getprop debug.perfcattle.frames");
+  EXPECT_EQ(join(plan.snapshot_commands[6]),
+            "adb.exe -s SERIAL1 shell getprop debug.perfcattle.wait_trigger");
+  EXPECT_EQ(join(plan.snapshot_commands[7]),
+            "adb.exe -s SERIAL1 shell getprop debug.perfcattle.trigger");
+  EXPECT_EQ(join(plan.snapshot_commands[8]),
+            "adb.exe -s SERIAL1 shell getprop debug.perfcattle.cancel");
   ASSERT_EQ(plan.snapshot_settings.size(), 4u);
-  ASSERT_EQ(plan.snapshot_properties.size(), 2u);
+  ASSERT_EQ(plan.snapshot_properties.size(), 5u);
 
   AndroidDeviceSnapshot snapshot;
   snapshot.captured = true;
@@ -497,11 +513,14 @@ TEST(AndroidControl, ParamsAndPlanBuilder) {
   snapshot.properties = {
       {"debug.perfcattle.capture_dir", "/data/local/tmp/old"},
       {"debug.perfcattle.frames", "9"},
+      {"debug.perfcattle.wait_trigger", "0"},
+      {"debug.perfcattle.trigger", "0"},
+      {"debug.perfcattle.cancel", "0"},
   };
   const auto restore = BuildAndroidRestoreCommands("adb.exe", "SERIAL1",
                                                    "com.perfcattle.vulkantest",
                                                    snapshot);
-  ASSERT_EQ(restore.size(), 7u);
+  ASSERT_EQ(restore.size(), 10u);
   EXPECT_EQ(join(restore[0]),
             "adb.exe -s SERIAL1 shell settings put global enable_gpu_debug_layers 0");
   EXPECT_EQ(join(restore[1]),
@@ -515,13 +534,19 @@ TEST(AndroidControl, ParamsAndPlanBuilder) {
   EXPECT_EQ(join(restore[5]),
             "adb.exe -s SERIAL1 shell setprop debug.perfcattle.frames 9");
   EXPECT_EQ(join(restore[6]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.wait_trigger 0");
+  EXPECT_EQ(join(restore[7]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.trigger 0");
+  EXPECT_EQ(join(restore[8]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.cancel 0");
+  EXPECT_EQ(join(restore[9]),
             "adb.exe -s SERIAL1 shell am force-stop com.perfcattle.vulkantest");
 
   AndroidDeviceSnapshot unset_snapshot;
   unset_snapshot.captured = true;
   const auto clear = BuildAndroidRestoreCommands(
       "adb.exe", "SERIAL1", "com.perfcattle.vulkantest", unset_snapshot);
-  ASSERT_EQ(clear.size(), 7u);
+  ASSERT_EQ(clear.size(), 10u);
   EXPECT_EQ(join(clear[0]),
             "adb.exe -s SERIAL1 shell settings delete global enable_gpu_debug_layers");
   EXPECT_EQ(join(clear[2]),
@@ -530,13 +555,21 @@ TEST(AndroidControl, ParamsAndPlanBuilder) {
             "adb.exe -s SERIAL1 shell setprop debug.perfcattle.capture_dir ''");
   EXPECT_EQ(join(clear[5]),
             "adb.exe -s SERIAL1 shell setprop debug.perfcattle.frames ''");
-  ASSERT_EQ(plan.verify_commands.size(), 6u);
+  EXPECT_EQ(join(clear[6]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.wait_trigger ''");
+  EXPECT_EQ(join(clear[7]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.trigger ''");
+  EXPECT_EQ(join(clear[8]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.cancel ''");
+  ASSERT_EQ(plan.verify_commands.size(), 9u);
   EXPECT_EQ(join(plan.verify_commands[0]),
             "adb.exe -s SERIAL1 shell settings get global enable_gpu_debug_layers");
   EXPECT_EQ(join(plan.verify_commands[4]),
             "adb.exe -s SERIAL1 shell getprop debug.perfcattle.capture_dir");
   EXPECT_EQ(join(plan.verify_commands[5]),
             "adb.exe -s SERIAL1 shell getprop debug.perfcattle.frames");
+  EXPECT_EQ(join(plan.verify_commands[8]),
+            "adb.exe -s SERIAL1 shell getprop debug.perfcattle.cancel");
 }
 
 TEST(AndroidControl, ParamsCustomOverrides) {
@@ -563,6 +596,8 @@ TEST(AndroidControl, ParamsCustomOverrides) {
             "adb -s S shell setprop debug.perfcattle.capture_dir /data/local/tmp/perfcap");
   EXPECT_EQ(join(plan.set_properties[1]),
             "adb -s S shell setprop debug.perfcattle.frames 3");
+  EXPECT_EQ(join(plan.set_properties[2]),
+            "adb -s S shell setprop debug.perfcattle.wait_trigger 0");
   EXPECT_EQ(join(plan.start_activity),
             "adb -s S shell am start -n com.example.app/com.example.Main");
   EXPECT_EQ(join(plan.poll_sidecar),
@@ -885,6 +920,9 @@ TEST(AndroidDeployer, CaptureSnapshotsAndRestoresPreexistingState) {
   fake->dynamic_props = {
       {"debug.perfcattle.capture_dir", "/data/local/tmp/old"},
       {"debug.perfcattle.frames", "9"},
+      {"debug.perfcattle.wait_trigger", "0"},
+      {"debug.perfcattle.trigger", "0"},
+      {"debug.perfcattle.cancel", "0"},
   };
 
   AndroidCaptureOptions options;
@@ -952,6 +990,9 @@ TEST(AndroidDeployer, CaptureSnapshotsAndRestoresPreexistingState) {
   EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.capture_dir"),
             "/data/local/tmp/old");
   EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.frames"), "9");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.wait_trigger"), "0");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.trigger"), "0");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.cancel"), "0");
   EXPECT_TRUE(has_command(fake->calls,
                           "settings get global gpu_debug_layers"));
   EXPECT_TRUE(has_command(fake->calls,
@@ -1173,6 +1214,9 @@ TEST(AndroidDeployer, CaptureEndToEndPullsValidatesAndCleansUp) {
   EXPECT_TRUE(has_command(fake->calls, "settings put global gpu_debug_layer_app com.perfcattle.gpulayer"));
   EXPECT_TRUE(has_command(fake->calls, "setprop debug.perfcattle.capture_dir /data/user/0/com.perfcattle.vulkantest/files/perfcattle"));
   EXPECT_TRUE(has_command(fake->calls, "setprop debug.perfcattle.frames 1"));
+  EXPECT_TRUE(has_command(fake->calls, "setprop debug.perfcattle.wait_trigger 0"));
+  EXPECT_TRUE(has_command(fake->calls, "setprop debug.perfcattle.trigger ''"));
+  EXPECT_TRUE(has_command(fake->calls, "setprop debug.perfcattle.cancel ''"));
   EXPECT_TRUE(has_command(fake->calls, "am start -n com.perfcattle.vulkantest/android.app.NativeActivity"));
   EXPECT_TRUE(has_command(fake->calls, "exec-out run-as com.perfcattle.vulkantest cat"));
   EXPECT_TRUE(fake->json_polls >= 2);
@@ -1389,7 +1433,7 @@ TEST(AndroidControl, GlesPlanBuilderAndRestore) {
             "adb.exe -s SERIAL1 shell settings put global gpu_debug_layer_app com.perfcattle.gleslayer");
   EXPECT_EQ(join(plan.set_settings[3]),
             "adb.exe -s SERIAL1 shell settings put global gpu_debug_layers_gles libGLESLayer_perfcattle_capture.so");
-  ASSERT_EQ(plan.set_properties.size(), 3u);
+  ASSERT_EQ(plan.set_properties.size(), 6u);
   EXPECT_EQ(join(plan.set_properties[0]),
             "adb.exe -s SERIAL1 shell setprop debug.gles.layers libGLESLayer_perfcattle_capture.so");
   EXPECT_EQ(join(plan.set_properties[1]),
@@ -1397,15 +1441,24 @@ TEST(AndroidControl, GlesPlanBuilderAndRestore) {
             "/data/user/0/com.perfcattle.gltest/files/perfcattle");
   EXPECT_EQ(join(plan.set_properties[2]),
             "adb.exe -s SERIAL1 shell setprop debug.perfcattle.frames 2");
+  EXPECT_EQ(join(plan.set_properties[3]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.wait_trigger 0");
+  EXPECT_EQ(join(plan.set_properties[4]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.trigger ''");
+  EXPECT_EQ(join(plan.set_properties[5]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.cancel ''");
 
   ASSERT_EQ(plan.snapshot_settings.size(), 4u);
   EXPECT_EQ(plan.snapshot_settings[0], "enable_gpu_debug_layers");
   EXPECT_EQ(plan.snapshot_settings[2], "gpu_debug_layer_app");
   EXPECT_EQ(plan.snapshot_settings[3], "gpu_debug_layers_gles");
-  ASSERT_EQ(plan.snapshot_properties.size(), 3u);
+  ASSERT_EQ(plan.snapshot_properties.size(), 6u);
   EXPECT_EQ(plan.snapshot_properties[0], "debug.gles.layers");
   EXPECT_EQ(plan.snapshot_properties[2], "debug.perfcattle.frames");
-  ASSERT_EQ(plan.snapshot_commands.size(), 7u);
+  EXPECT_EQ(plan.snapshot_properties[3], "debug.perfcattle.wait_trigger");
+  EXPECT_EQ(plan.snapshot_properties[4], "debug.perfcattle.trigger");
+  EXPECT_EQ(plan.snapshot_properties[5], "debug.perfcattle.cancel");
+  ASSERT_EQ(plan.snapshot_commands.size(), 10u);
   EXPECT_EQ(join(plan.snapshot_commands[0]),
             "adb.exe -s SERIAL1 shell settings get global enable_gpu_debug_layers");
   EXPECT_EQ(join(plan.snapshot_commands[3]),
@@ -1414,7 +1467,9 @@ TEST(AndroidControl, GlesPlanBuilderAndRestore) {
             "adb.exe -s SERIAL1 shell getprop debug.gles.layers");
   EXPECT_EQ(join(plan.snapshot_commands[6]),
             "adb.exe -s SERIAL1 shell getprop debug.perfcattle.frames");
-  ASSERT_EQ(plan.verify_commands.size(), 7u);
+  EXPECT_EQ(join(plan.snapshot_commands[9]),
+            "adb.exe -s SERIAL1 shell getprop debug.perfcattle.cancel");
+  ASSERT_EQ(plan.verify_commands.size(), 10u);
   for (const auto& command : plan.set_settings) {
     EXPECT_EQ(join(command).find("settings put global gpu_debug_layers "),
               std::string::npos)
@@ -1438,10 +1493,13 @@ TEST(AndroidControl, GlesPlanBuilderAndRestore) {
       {"debug.gles.layers", "libGLESLayer_old.so"},
       {"debug.perfcattle.capture_dir", "/data/local/tmp/old"},
       {"debug.perfcattle.frames", "9"},
+      {"debug.perfcattle.wait_trigger", "0"},
+      {"debug.perfcattle.trigger", "0"},
+      {"debug.perfcattle.cancel", "0"},
   };
   const auto restore = BuildAndroidRestoreCommands(
       "adb.exe", "SERIAL1", "com.perfcattle.gltest", snapshot, kAndroidApiGles);
-  ASSERT_EQ(restore.size(), 8u);
+  ASSERT_EQ(restore.size(), 11u);
   EXPECT_EQ(join(restore[0]),
             "adb.exe -s SERIAL1 shell settings put global enable_gpu_debug_layers 0");
   EXPECT_EQ(join(restore[2]),
@@ -1453,6 +1511,12 @@ TEST(AndroidControl, GlesPlanBuilderAndRestore) {
   EXPECT_EQ(join(restore[6]),
             "adb.exe -s SERIAL1 shell setprop debug.perfcattle.frames 9");
   EXPECT_EQ(join(restore[7]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.wait_trigger 0");
+  EXPECT_EQ(join(restore[8]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.trigger 0");
+  EXPECT_EQ(join(restore[9]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.cancel 0");
+  EXPECT_EQ(join(restore[10]),
             "adb.exe -s SERIAL1 shell am force-stop com.perfcattle.gltest");
 
   AndroidDeviceSnapshot unset_snapshot;
@@ -1460,13 +1524,19 @@ TEST(AndroidControl, GlesPlanBuilderAndRestore) {
   const auto clear = BuildAndroidRestoreCommands(
       "adb.exe", "SERIAL1", "com.perfcattle.gltest", unset_snapshot,
       kAndroidApiGles);
-  ASSERT_EQ(clear.size(), 8u);
+  ASSERT_EQ(clear.size(), 11u);
   EXPECT_EQ(join(clear[0]),
             "adb.exe -s SERIAL1 shell settings delete global enable_gpu_debug_layers");
   EXPECT_EQ(join(clear[3]),
             "adb.exe -s SERIAL1 shell settings delete global gpu_debug_layers_gles");
   EXPECT_EQ(join(clear[4]),
             "adb.exe -s SERIAL1 shell setprop debug.gles.layers ''");
+  EXPECT_EQ(join(clear[7]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.wait_trigger ''");
+  EXPECT_EQ(join(clear[8]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.trigger ''");
+  EXPECT_EQ(join(clear[9]),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.cancel ''");
   for (const auto& command : clear) {
     EXPECT_EQ(join(command).find("settings delete global gpu_debug_layers "),
               std::string::npos)
@@ -1520,18 +1590,24 @@ TEST(AndroidControl, SnapshotJsonEmitsFullApiKeySetWithNulls) {
   EXPECT_TRUE(gles["settings"]["gpu_debug_layers_gles"].is_null());
   EXPECT_FALSE(gles["settings"].contains("gpu_debug_layers"));
   ASSERT_TRUE(gles["properties"].is_object());
-  ASSERT_EQ(gles["properties"].size(), 3u);
+  ASSERT_EQ(gles["properties"].size(), 6u);
   EXPECT_TRUE(gles["properties"]["debug.gles.layers"].is_null());
   EXPECT_TRUE(gles["properties"]["debug.perfcattle.capture_dir"].is_null());
   EXPECT_EQ(gles["properties"]["debug.perfcattle.frames"], "3");
+  EXPECT_TRUE(gles["properties"]["debug.perfcattle.wait_trigger"].is_null());
+  EXPECT_TRUE(gles["properties"]["debug.perfcattle.trigger"].is_null());
+  EXPECT_TRUE(gles["properties"]["debug.perfcattle.cancel"].is_null());
 
   const nlohmann::json vulkan =
       AndroidSnapshotToJson(snapshot, kAndroidApiVulkan);
   ASSERT_EQ(vulkan["settings"].size(), 4u);
   EXPECT_TRUE(vulkan["settings"]["gpu_debug_layers"].is_null());
   EXPECT_FALSE(vulkan["settings"].contains("gpu_debug_layers_gles"));
-  ASSERT_EQ(vulkan["properties"].size(), 2u);
+  ASSERT_EQ(vulkan["properties"].size(), 5u);
   EXPECT_FALSE(vulkan["properties"].contains("debug.gles.layers"));
+  EXPECT_TRUE(vulkan["properties"]["debug.perfcattle.wait_trigger"].is_null());
+  EXPECT_TRUE(vulkan["properties"]["debug.perfcattle.trigger"].is_null());
+  EXPECT_TRUE(vulkan["properties"]["debug.perfcattle.cancel"].is_null());
 
   snapshot.settings["gpu_debug_layers_gles"] = "libGLESLayer_extra.so";
   const nlohmann::json extra =
@@ -1565,6 +1641,9 @@ TEST(AndroidDeployer, GlesCaptureSnapshotsRestoresAndKeepsVulkanKey) {
       {"debug.gles.layers", "libGLESLayer_old.so"},
       {"debug.perfcattle.capture_dir", "/data/local/tmp/gles_old"},
       {"debug.perfcattle.frames", "9"},
+      {"debug.perfcattle.wait_trigger", "0"},
+      {"debug.perfcattle.trigger", "0"},
+      {"debug.perfcattle.cancel", "0"},
   };
 
   AndroidCaptureOptions options;
@@ -1604,6 +1683,9 @@ TEST(AndroidDeployer, GlesCaptureSnapshotsRestoresAndKeepsVulkanKey) {
   EXPECT_EQ(fake->dynamic_props.at("debug.gles.layers"),
             "libGLESLayer_old.so");
   EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.frames"), "9");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.wait_trigger"), "0");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.trigger"), "0");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.cancel"), "0");
 
   EXPECT_TRUE(has_command(fake->calls,
                           "settings put global gpu_debug_layers_gles libGLESLayer_perfcattle_capture.so"));
@@ -1737,4 +1819,198 @@ TEST(AndroidDeployer, GlesCleanupRestoresSnapshotAndClearsOnlyGlesKeys) {
             "VK_LAYER_perfcattle_untouched");
   EXPECT_EQ(fake->dynamic_props.at("debug.gles.layers"), "");
   EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.capture_dir"), "");
+}
+
+TEST(AndroidControl, TriggerCancelCommandsAndPropertyLists) {
+  EXPECT_EQ(join(BuildTriggerAndroidCaptureCommand("adb.exe", "SERIAL1")),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.trigger 1");
+  EXPECT_EQ(join(BuildCancelAndroidCaptureCommand("adb.exe", "SERIAL1")),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.cancel 1");
+  EXPECT_EQ(join(BuildSetAndroidPropertyCommand(
+                "adb.exe", "SERIAL1", "debug.perfcattle.wait_trigger", "1")),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.wait_trigger 1");
+  EXPECT_EQ(join(BuildSetAndroidPropertyCommand(
+                "adb.exe", "SERIAL1", "debug.perfcattle.trigger", "")),
+            "adb.exe -s SERIAL1 shell setprop debug.perfcattle.trigger ''");
+
+  const std::vector<std::string>& vulkan =
+      AndroidApiProperties(kAndroidApiVulkan);
+  ASSERT_EQ(vulkan.size(), 5u);
+  EXPECT_EQ(vulkan[2], "debug.perfcattle.wait_trigger");
+  EXPECT_EQ(vulkan[3], "debug.perfcattle.trigger");
+  EXPECT_EQ(vulkan[4], "debug.perfcattle.cancel");
+  const std::vector<std::string>& gles =
+      AndroidApiProperties(kAndroidApiGles);
+  ASSERT_EQ(gles.size(), 6u);
+  EXPECT_EQ(gles[3], "debug.perfcattle.wait_trigger");
+  EXPECT_EQ(gles[4], "debug.perfcattle.trigger");
+  EXPECT_EQ(gles[5], "debug.perfcattle.cancel");
+}
+
+TEST(AndroidDeployer, TriggerAndCancelSetProperties) {
+  auto fake = std::make_shared<FakeAdb>();
+  AndroidAdbController controller = make_controller(fake);
+  const AndroidPropertyActionResult trigger =
+      controller.Trigger("R5CX21L23NE");
+  EXPECT_TRUE(trigger.ok) << trigger.error;
+  EXPECT_EQ(trigger.action, "trigger");
+  EXPECT_EQ(trigger.property, "debug.perfcattle.trigger");
+  EXPECT_EQ(trigger.value, "1");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.trigger"), "1");
+  EXPECT_TRUE(has_command(fake->calls, "setprop debug.perfcattle.trigger 1"));
+
+  const AndroidPropertyActionResult cancel =
+      controller.Cancel("R5CX21L23NE");
+  EXPECT_TRUE(cancel.ok) << cancel.error;
+  EXPECT_EQ(cancel.action, "cancel");
+  EXPECT_EQ(cancel.property, "debug.perfcattle.cancel");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.cancel"), "1");
+  EXPECT_TRUE(has_command(fake->calls, "setprop debug.perfcattle.cancel 1"));
+
+  auto missing = std::make_shared<FakeAdb>();
+  missing->devices.clear();
+  const AndroidPropertyActionResult bad =
+      make_controller(missing).Trigger("R5CX21L23NE");
+  EXPECT_FALSE(bad.ok);
+  EXPECT_NE(bad.error.find("cannot resolve device"), std::string::npos);
+
+  auto failing = std::make_shared<FakeAdb>();
+  failing->override_result = [](const std::vector<std::string>&,
+                                const std::string& joined)
+      -> std::optional<AndroidCommandResult> {
+    if (joined.find("setprop debug.perfcattle.cancel 1") !=
+        std::string::npos) {
+      AndroidCommandResult result;
+      result.launched = true;
+      result.exit_code = 1;
+      result.stderr_data = "denied";
+      return result;
+    }
+    return std::nullopt;
+  };
+  const AndroidPropertyActionResult failed =
+      make_controller(failing).Cancel("R5CX21L23NE");
+  EXPECT_FALSE(failed.ok);
+  EXPECT_NE(failed.error.find("setprop"), std::string::npos);
+}
+
+TEST(AndroidDeployer, CaptureWaitTriggerSetsPropsAndTriggers) {
+  TempDir dir;
+  const fs::path layer = dir.path / "layer.apk";
+  std::ofstream(layer, std::ios::binary) << "layer";
+  const CaptureBytes bytes = build_valid_capture();
+
+  auto fake = std::make_shared<FakeAdb>();
+  fake->pccap = bytes.pccap;
+  fake->json_text = bytes.json;
+  fake->settings = {{"gpu_debug_layers", "VK_LAYER_OLD"}};
+  fake->dynamic_props = {
+      {"debug.perfcattle.wait_trigger", "0"},
+      {"debug.perfcattle.trigger", "0"},
+      {"debug.perfcattle.cancel", "0"},
+  };
+  std::vector<std::string> order;
+  fake->override_result = [&](const std::vector<std::string>&,
+                              const std::string& joined)
+      -> std::optional<AndroidCommandResult> {
+    if (joined.find("am start") != std::string::npos ||
+        joined.find("setprop debug.perfcattle.trigger 1") !=
+            std::string::npos) {
+      order.push_back(joined);
+    }
+    return std::nullopt;
+  };
+
+  AndroidCaptureOptions options;
+  options.serial = "R5CX21L23NE";
+  options.package = "com.perfcattle.vulkantest";
+  options.layer_apk = layer.string();
+  options.output_dir = (dir.path / "out").string();
+  options.wait_trigger = true;
+  options.trigger_delay_ms = 10;
+  options.timeout_seconds = 5.0;
+  options.poll_interval_ms = 5;
+  AndroidCaptureResult result = make_controller(fake).Capture(options);
+  EXPECT_TRUE(result.ok) << result.error;
+  EXPECT_TRUE(result.complete);
+  EXPECT_TRUE(result.wait_trigger);
+  EXPECT_TRUE(result.triggered);
+  EXPECT_TRUE(result.cleanup.ok);
+  EXPECT_TRUE(has_command(fake->calls,
+                          "setprop debug.perfcattle.wait_trigger 1"));
+  EXPECT_TRUE(has_command(fake->calls, "setprop debug.perfcattle.trigger 1"));
+  EXPECT_TRUE(has_command(fake->calls, "setprop debug.perfcattle.cancel ''"));
+  ASSERT_EQ(order.size(), 2u);
+  EXPECT_NE(order[0].find("am start"), std::string::npos) << order[0];
+  EXPECT_NE(order[1].find("setprop debug.perfcattle.trigger 1"),
+            std::string::npos)
+      << order[1];
+  // Prior sentinel values are restored exactly.
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.wait_trigger"), "0");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.trigger"), "0");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.cancel"), "0");
+
+  // Manual mode (negative delay): no trigger command is sent automatically.
+  auto manual = std::make_shared<FakeAdb>();
+  manual->pccap = bytes.pccap;
+  manual->json_text = bytes.json;
+  options.output_dir = (dir.path / "out-manual").string();
+  options.trigger_delay_ms = -1;
+  result = make_controller(manual).Capture(options);
+  EXPECT_TRUE(result.ok) << result.error;
+  EXPECT_TRUE(result.wait_trigger);
+  EXPECT_FALSE(result.triggered);
+  EXPECT_TRUE(has_command(manual->calls,
+                          "setprop debug.perfcattle.wait_trigger 1"));
+  EXPECT_FALSE(has_command(manual->calls,
+                           "setprop debug.perfcattle.trigger 1"));
+}
+
+TEST(AndroidDeployer, CaptureCancelWarningFailsFastAndCleansUp) {
+  TempDir dir;
+  const fs::path layer = dir.path / "layer.apk";
+  std::ofstream(layer, std::ios::binary) << "layer";
+  auto fake = std::make_shared<FakeAdb>();
+  fake->json_text =
+      R"({"format":"perfcattle-gpu-capture","format_version":1,"api":"vulkan","complete":false,"warnings":["capture cancelled by user"]})";
+  fake->settings = {{"gpu_debug_layers", "VK_LAYER_OLD"}};
+  fake->dynamic_props = {{"debug.perfcattle.trigger", "0"}};
+
+  AndroidCaptureOptions options;
+  options.serial = "R5CX21L23NE";
+  options.package = "com.perfcattle.vulkantest";
+  options.layer_apk = layer.string();
+  options.output_dir = (dir.path / "out").string();
+  options.wait_trigger = true;
+  options.trigger_delay_ms = -1;
+  options.timeout_seconds = 5.0;
+  options.poll_interval_ms = 5;
+  AndroidCaptureResult result = make_controller(fake).Capture(options);
+  EXPECT_FALSE(result.ok);
+  EXPECT_FALSE(result.complete);
+  EXPECT_NE(result.error.find("cancelled"), std::string::npos) << result.error;
+  EXPECT_TRUE(result.cleanup.ok);
+  EXPECT_TRUE(fake->calls.size() > 0u);
+  EXPECT_EQ(fake->settings.at("gpu_debug_layers"), "VK_LAYER_OLD");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.trigger"), "0");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.wait_trigger"), "");
+  EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.cancel"), "");
+
+  // A finalized complete=false sidecar without the cancel warning surfaces as
+  // an incomplete capture immediately (also cleaned up).
+  auto incomplete = std::make_shared<FakeAdb>();
+  incomplete->json_text =
+      R"({"format":"perfcattle-gpu-capture","format_version":1,"api":"vulkan","complete":false,"warnings":["capture stopped before all requested frames completed"]})";
+  incomplete->dynamic_props = {{"debug.perfcattle.cancel", "0"}};
+  options.output_dir = (dir.path / "out-incomplete").string();
+  result = make_controller(incomplete).Capture(options);
+  EXPECT_FALSE(result.ok);
+  EXPECT_FALSE(result.complete);
+  EXPECT_NE(result.error.find("incomplete"), std::string::npos)
+      << result.error;
+  EXPECT_NE(result.error.find("capture stopped"), std::string::npos)
+      << result.error;
+  EXPECT_TRUE(result.cleanup.ok);
+  EXPECT_EQ(incomplete->dynamic_props.at("debug.perfcattle.cancel"), "0");
+  EXPECT_EQ(incomplete->dynamic_props.at("debug.perfcattle.wait_trigger"), "");
 }

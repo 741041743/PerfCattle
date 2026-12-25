@@ -17,6 +17,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -24,8 +25,26 @@ namespace {
 
 constexpr const char* kLogTag = "PerfCattleGlesTest";
 constexpr int kMaxFrames = 60;
+constexpr int kMaxTestFrames = 600;
 constexpr int kDefaultWidth = 1280;
 constexpr int kDefaultHeight = 720;
+
+/* Optional app-only property debug.perfcattle.test_frames overrides the frame
+ * limit (clamped 1..600) so wait-trigger/cancel tests can keep the app alive
+ * longer. Unset/invalid keeps the fast default. */
+int read_frame_limit() {
+  char buffer[PROP_VALUE_MAX] = {};
+  const int length =
+      __system_property_get("debug.perfcattle.test_frames", buffer);
+  if (length <= 0) {
+    return kMaxFrames;
+  }
+  const int value = std::atoi(buffer);
+  if (value <= 0) {
+    return kMaxFrames;
+  }
+  return value > kMaxTestFrames ? kMaxTestFrames : value;
+}
 
 void log_info(const char* message) {
   __android_log_print(ANDROID_LOG_INFO, kLogTag, "%s", message);
@@ -420,6 +439,7 @@ void android_main(android_app* app) {
   GlesState state;
   app->userData = &state;
   app->onAppCmd = handle_cmd;
+  const int frame_limit = read_frame_limit();
 
   log_info("android_main started");
 
@@ -466,7 +486,7 @@ void android_main(android_app* app) {
       break;
     }
     ++state.frame_count;
-    if (state.frame_count >= kMaxFrames) {
+    if (state.frame_count >= frame_limit) {
       log_info("reached frame limit; exiting");
       state.exiting = true;
       ANativeActivity_finish(app->activity);

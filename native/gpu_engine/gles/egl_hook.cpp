@@ -23,9 +23,23 @@
  * platform/EGL/GLES dispatch tables; `next` is the next layer or driver entry
  * point and is returned unchanged for functions we do not intercept.
  *
- * Control properties (read once, lazily, on first EGL call):
+ * Control properties (capture_dir/frames/wait_trigger read once, lazily, on
+ * first EGL call; trigger/cancel polled periodically with a short throttle and
+ * always at Present boundaries):
  *   debug.perfcattle.capture_dir  capture output directory (empty = disabled)
  *   debug.perfcattle.frames       number of presents to capture (default 1)
+ *   debug.perfcattle.wait_trigger truthy = wait for trigger before capturing
+ *   debug.perfcattle.trigger      truthy = start capture at next Present
+ *                                 boundary (wait_trigger mode only)
+ *   debug.perfcattle.cancel       truthy = cancel active capture (incomplete
+ *                                 with warning "capture cancelled by user") or
+ *                                 abort waiting; no capture starts afterwards
+ *
+ * Wait-mode semantics: before the trigger no events are recorded, but
+ * resources/bind state are tracked and flushed when the capture opens. When a
+ * trigger is observed the layer marks start_pending and begins recording only
+ * after the NEXT successful Present boundary, skipping that Present so the
+ * captured frames are complete. Cancel while waiting writes no capture files.
  *
  * When capture_dir is empty/absent every AndroidGLESLayer_GetProcAddress call
  * returns `next` directly, so the layer adds no per-call overhead and does
@@ -46,6 +60,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -117,6 +132,14 @@ bool g_capture_start_failed = false;
 bool g_adapter_queried = false;
 bool g_adapter_querying = false;
 bool g_finished_logged = false;
+/* Remote control state (debug.perfcattle.wait_trigger/trigger/cancel). */
+bool g_wait_trigger = false;
+bool g_wait_logged = false;
+bool g_trigger_seen = false;
+bool g_start_pending = false;
+bool g_cancelled = false;
+std::chrono::steady_clock::time_point g_last_control_poll{};
+constexpr std::chrono::milliseconds kControlPollInterval{25};
 
 const void* g_layer_id = nullptr;
 void* (*g_next_layer_proc)(void*, const char*) = nullptr;
@@ -193,6 +216,72 @@ uint32_t parse_frames(const std::string& value) {
   return static_cast<uint32_t>(parsed);
 }
 
+/* Parses a boolean-like system property: truthy when non-empty and not one of
+ * "0", "false", "no", "off" (case-insensitive, surrounding whitespace ignored).
+ */
+bool parse_truthy_property(const std::string& value) {
+  size_t begin = 0;
+  size_t end = value.size();
+  while (begin < end &&
+         std::isspace(static_cast<unsigned char>(value[begin])) != 0) {
+    ++begin;
+  }
+  while (end > begin &&
+         std::isspace(static_cast<unsigned char>(value[end - 1])) != 0) {
+    --end;
+  }
+  if (begin == end) {
+    return false;
+  }
+  std::string lowered;
+  lowered.reserve(end - begin);
+  for (size_t i = begin; i < end; ++i) {
+    lowered.push_back(static_cast<char>(
+        std::tolower(static_cast<unsigned char>(value[i]))));
+  }
+  return !(lowered == "0" || lowered == "false" || lowered == "no" ||
+           lowered == "off");
+}
+
+/* Polls debug.perfcattle.trigger/cancel at a bounded rate. Must be called with
+ * g_mutex held. A cancel observed while a capture is active finalizes it
+ * incomplete with the "capture cancelled by user" warning; cancel while
+ * waiting/not started disables any future start for this process. */
+void poll_control_properties_locked(bool force) {
+  if (!g_enabled) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (!force && now - g_last_control_poll < kControlPollInterval) {
+    return;
+  }
+  g_last_control_poll = now;
+  if (!g_cancelled &&
+      parse_truthy_property(read_android_property("debug.perfcattle.cancel"))) {
+    g_cancelled = true;
+    g_start_pending = false;
+    if (state().capture_active()) {
+      state().cancel_capture();
+      log_info(
+          "PerfCattle GLES layer capture cancelled by user (incomplete)");
+    } else {
+      log_info(
+          "PerfCattle GLES layer cancel observed; capture disabled for this "
+          "process");
+    }
+    return;
+  }
+  if (!g_cancelled && g_wait_trigger && !g_trigger_seen &&
+      !g_capture_start_failed &&
+      parse_truthy_property(read_android_property("debug.perfcattle.trigger"))) {
+    g_trigger_seen = true;
+    g_start_pending = true;
+    log_info(
+        "PerfCattle GLES layer trigger observed; capture will start at next "
+        "Present boundary");
+  }
+}
+
 /* Reads the capture control properties once. Never throws. */
 void ensure_configured() {
   std::lock_guard<std::mutex> lock(g_mutex);
@@ -204,12 +293,15 @@ void ensure_configured() {
     g_capture_dir = read_android_property("debug.perfcattle.capture_dir");
     g_requested_frames =
         parse_frames(read_android_property("debug.perfcattle.frames"));
+    g_wait_trigger =
+        parse_truthy_property(read_android_property("debug.perfcattle.wait_trigger"));
     g_enabled = !g_capture_dir.empty();
     if (g_enabled) {
       state().set_capture_directory(g_capture_dir);
       log_info(std::string("PerfCattle GLES layer enabled: dir=") +
                g_capture_dir + " frames=" +
-               std::to_string(g_requested_frames));
+               std::to_string(g_requested_frames) +
+               " wait_trigger=" + (g_wait_trigger ? "1" : "0"));
     }
   } catch (...) {
     g_enabled = false;
@@ -228,6 +320,10 @@ bool layer_enabled() {
 bool tracking_enabled() {
   std::lock_guard<std::mutex> lock(g_mutex);
   if (!g_enabled || g_capture_start_failed) {
+    return false;
+  }
+  poll_control_properties_locked(false);
+  if (g_cancelled) {
     return false;
   }
   return state().capture_active() || !state().capture_finished();
@@ -315,14 +411,17 @@ void query_adapter() {
   }
 }
 
-/* Starts the capture on the first intercepted call. The check-and-begin is done
- * atomically under g_mutex so concurrent first calls cannot both attempt to
- * open the capture (or latch g_capture_start_failed). When `query_adapter` is
- * true a GL context is expected to be current so GL_* strings can be read;
- * the adapter is queried after the lock is released. */
+/* Starts the capture on the first intercepted call (unless wait_trigger is
+ * enabled, in which case it only records the adapter and waits for a trigger).
+ * The check-and-begin is done atomically under g_mutex so concurrent first
+ * calls cannot both attempt to open the capture (or latch
+ * g_capture_start_failed). When `query_adapter` is true a GL context is
+ * expected to be current so GL_* strings can be read; the adapter is queried
+ * after the lock is released. */
 void ensure_capture_started(bool query_adapter_requested) {
   bool started_now = false;
   bool failed_now = false;
+  bool waiting_now = false;
   std::string failure;
   try {
     {
@@ -330,7 +429,16 @@ void ensure_capture_started(bool query_adapter_requested) {
       if (!g_enabled || g_capture_start_failed) {
         return;
       }
-      if (!g_capture_started) {
+      poll_control_properties_locked(false);
+      if (g_cancelled) {
+        return;
+      }
+      if (g_wait_trigger) {
+        if (!g_wait_logged) {
+          g_wait_logged = true;
+          waiting_now = true;
+        }
+      } else if (!g_capture_started) {
         g_capture_started = true;
         if (!state().capture_active() && !state().capture_finished()) {
           if (state().begin_capture(g_requested_frames)) {
@@ -353,6 +461,9 @@ void ensure_capture_started(bool query_adapter_requested) {
     if (started_now) {
       log_info("PerfCattle GLES layer capture started");
     }
+    if (waiting_now) {
+      log_info("PerfCattle GLES layer waiting for trigger");
+    }
     if (query_adapter_requested) {
       query_adapter();
     }
@@ -363,6 +474,42 @@ void ensure_capture_started(bool query_adapter_requested) {
       log_error("PerfCattle GLES layer failed to start capture (exception)");
     }
   }
+}
+
+enum class BoundaryAction { kContinue, kStartedCapture, kCancelled };
+
+/* Runs at a successful Present boundary (after the real swap). Polls trigger/
+ * cancel without throttling; in wait_trigger mode begins recording after the
+ * boundary when a trigger was observed (the caller must not record this
+ * Present). */
+BoundaryAction handle_present_boundary() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!g_enabled || g_capture_start_failed) {
+    return BoundaryAction::kContinue;
+  }
+  poll_control_properties_locked(true);
+  if (g_cancelled) {
+    return BoundaryAction::kCancelled;
+  }
+  if (!g_wait_trigger) {
+    return BoundaryAction::kContinue;
+  }
+  if (!g_start_pending || g_capture_started) {
+    return BoundaryAction::kContinue;
+  }
+  g_start_pending = false;
+  g_capture_started = true;
+  if (state().capture_active() || state().capture_finished()) {
+    return BoundaryAction::kContinue;  // benign race
+  }
+  if (state().begin_capture(g_requested_frames)) {
+    log_info("PerfCattle GLES layer capture started at trigger boundary");
+    return BoundaryAction::kStartedCapture;
+  }
+  g_capture_start_failed = true;
+  log_error("PerfCattle GLES layer failed to open capture: " +
+            state().last_error());
+  return BoundaryAction::kContinue;
 }
 
 /* ---------------------------------------------------------- resource keys */
@@ -1146,8 +1293,13 @@ EGLBoolean Wrapper_eglSwapBuffers(EGLDisplay display, EGLSurface surface) {
   EGLBoolean result =
       next != nullptr ? next(display, surface) : static_cast<EGLBoolean>(0);
   if (next != nullptr && result == EGL_TRUE) {
-    commit_thumbnail_attempt(std::move(attempt));
-    record_present_guarded("eglSwapBuffers", display, surface, 0u);
+    // The Present boundary handles wait_trigger start and cancel. When the
+    // capture starts here (or a cancel was observed), this Present is not
+    // recorded and any pre-swap thumbnail attempt is dropped.
+    if (handle_present_boundary() == BoundaryAction::kContinue) {
+      commit_thumbnail_attempt(std::move(attempt));
+      record_present_guarded("eglSwapBuffers", display, surface, 0u);
+    }
   }
   return result;
 }
@@ -1166,11 +1318,13 @@ EGLBoolean Wrapper_eglSwapBuffersWithDamageKHR(EGLDisplay display,
       next != nullptr ? next(display, surface, rects, n_rects)
                       : static_cast<EGLBoolean>(0);
   if (next != nullptr && result == EGL_TRUE) {
-    commit_thumbnail_attempt(std::move(attempt));
-    const uint32_t rect_count =
-        n_rects > 0 ? static_cast<uint32_t>(n_rects) : 0u;
-    record_present_guarded("eglSwapBuffersWithDamageKHR", display, surface,
-                           rect_count);
+    if (handle_present_boundary() == BoundaryAction::kContinue) {
+      commit_thumbnail_attempt(std::move(attempt));
+      const uint32_t rect_count =
+          n_rects > 0 ? static_cast<uint32_t>(n_rects) : 0u;
+      record_present_guarded("eglSwapBuffersWithDamageKHR", display, surface,
+                             rect_count);
+    }
   }
   return result;
 }
@@ -1379,6 +1533,12 @@ extern "C" void PerfCattleGlesLayer_ResetForTesting() {
   g_adapter_queried = false;
   g_adapter_querying = false;
   g_finished_logged = false;
+  g_wait_trigger = false;
+  g_wait_logged = false;
+  g_trigger_seen = false;
+  g_start_pending = false;
+  g_cancelled = false;
+  g_last_control_poll = std::chrono::steady_clock::time_point();
   g_layer_id = nullptr;
   g_next_layer_proc = nullptr;
   g_next_glGetString.store(nullptr, std::memory_order_release);

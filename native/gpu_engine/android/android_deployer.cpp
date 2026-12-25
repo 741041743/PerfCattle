@@ -471,6 +471,49 @@ bool AndroidAdbController::InstallApk(const std::string& serial,
   return true;
 }
 
+namespace {
+
+AndroidPropertyActionResult SetAndroidControlProperty(
+    AndroidAdbController& controller, const std::string& adb,
+    const std::string& serial, const std::string& action,
+    const std::string& property) {
+  AndroidPropertyActionResult result;
+  result.action = action;
+  result.property = property;
+  const AndroidDeviceSelection selection = controller.SelectDevice(serial);
+  if (!selection.ok) {
+    result.error = "cannot resolve device: " + selection.error;
+    return result;
+  }
+  result.serial = selection.serial;
+  const std::vector<std::string> command =
+      action == "trigger"
+          ? BuildTriggerAndroidCaptureCommand(adb, selection.serial)
+          : BuildCancelAndroidCaptureCommand(adb, selection.serial);
+  const AndroidCommandResult run = controller.Run(command, 30000);
+  if (!run.launched || run.timed_out || run.exit_code != 0) {
+    result.error = "setprop " + property + " failed: " +
+                   CommandFailureDetail(run);
+    return result;
+  }
+  result.ok = true;
+  return result;
+}
+
+}  // namespace
+
+AndroidPropertyActionResult AndroidAdbController::Trigger(
+    const std::string& serial) {
+  return SetAndroidControlProperty(*this, adb_, serial, "trigger",
+                                   kAndroidTriggerProperty);
+}
+
+AndroidPropertyActionResult AndroidAdbController::Cancel(
+    const std::string& serial) {
+  return SetAndroidControlProperty(*this, adb_, serial, "cancel",
+                                   kAndroidCancelProperty);
+}
+
 AndroidCleanupResult AndroidAdbController::Cleanup(
     const std::string& serial, const std::string& package,
     const AndroidDeviceSnapshot* snapshot, const std::string& remote_dir,
@@ -610,6 +653,7 @@ AndroidCaptureResult AndroidAdbController::Capture(
   result.serial = options.serial;
   result.package = options.package;
   result.output_dir = options.output_dir;
+  result.wait_trigger = options.wait_trigger;
 
   if (!IsValidAndroidPackage(options.package)) {
     result.error = "invalid Android package name: " + options.package;
@@ -672,6 +716,7 @@ AndroidCaptureResult AndroidAdbController::Capture(
   plan_options.remote_dir = options.remote_dir;
   plan_options.activity = options.activity;
   plan_options.frames = options.frames;
+  plan_options.wait_trigger = options.wait_trigger;
   const AndroidCapturePlan plan = BuildAndroidCapturePlan(plan_options);
 
   // Snapshot all touched device state before any mutation so every cleanup
@@ -803,6 +848,20 @@ AndroidCaptureResult AndroidAdbController::Capture(
       return result;
     }
 
+    // Wait-trigger mode: delay (>= 0) then set debug.perfcattle.trigger=1. A
+    // negative delay leaves triggering to an external `gpu_android trigger`.
+    if (options.wait_trigger && options.trigger_delay_ms >= 0) {
+      if (options.trigger_delay_ms > 0) {
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(options.trigger_delay_ms));
+      }
+      if (!run_required(plan.trigger_capture, "trigger capture")) {
+        finish_with_cleanup(error);
+        return result;
+      }
+      result.triggered = true;
+    }
+
     // Poll for capture.json until complete or timeout.
     std::string last_status = "capture.json not found";
     bool have_sidecar = false;
@@ -824,10 +883,53 @@ AndroidCaptureResult AndroidAdbController::Capture(
             if (!document.is_object()) {
               last_status = "capture.json is not a JSON object";
             } else {
+              // A cancelled capture finalizes incomplete with the
+              // deterministic cancel warning; surface it immediately instead
+              // of waiting for the timeout.
+              bool cancel_warning = false;
+              const auto warnings_it = document.find("warnings");
+              if (warnings_it != document.end() && warnings_it->is_array()) {
+                for (const auto& item : *warnings_it) {
+                  if (item.is_string() &&
+                      item.get<std::string>().find(
+                          kAndroidCaptureCancelledWarning) !=
+                          std::string::npos) {
+                    cancel_warning = true;
+                    break;
+                  }
+                }
+              }
+              if (cancel_warning) {
+                error = std::string("Android GPU capture cancelled: ") +
+                        kAndroidCaptureCancelledWarning;
+                break;
+              }
               const auto complete_it = document.find("complete");
-              if (complete_it != document.end() && complete_it->is_boolean() &&
-                  complete_it->get<bool>()) {
-                have_sidecar = true;
+              if (complete_it != document.end() && complete_it->is_boolean()) {
+                if (complete_it->get<bool>()) {
+                  have_sidecar = true;
+                  break;
+                }
+                // The writer only emits capture.json on finish, so a finalized
+                // complete=false sidecar will never become complete.
+                std::string warnings_text;
+                const auto incomplete_warnings = document.find("warnings");
+                if (incomplete_warnings != document.end() &&
+                    incomplete_warnings->is_array()) {
+                  for (const auto& item : *incomplete_warnings) {
+                    if (item.is_string()) {
+                      if (!warnings_text.empty()) {
+                        warnings_text += "; ";
+                      }
+                      warnings_text += item.get<std::string>();
+                    }
+                  }
+                }
+                error =
+                    "Android GPU capture incomplete: capture.json reports "
+                    "complete=false" +
+                    (warnings_text.empty() ? std::string()
+                                           : " (" + warnings_text + ")");
                 break;
               }
               last_status = "capture.json is incomplete";
@@ -851,10 +953,13 @@ AndroidCaptureResult AndroidAdbController::Capture(
       std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
     }
     if (!have_sidecar) {
-      std::ostringstream message;
-      message << "timed out after " << options.timeout_seconds
-              << "s waiting for capture from " << package << ": " << last_status;
-      error = message.str();
+      if (error.empty()) {
+        std::ostringstream message;
+        message << "timed out after " << options.timeout_seconds
+                << "s waiting for capture from " << package << ": "
+                << last_status;
+        error = message.str();
+      }
       finish_with_cleanup(error);
       return result;
     }

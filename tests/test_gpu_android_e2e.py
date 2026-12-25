@@ -19,6 +19,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -29,6 +31,7 @@ from perfcattle.gpu.android_controller import (
     ANDROID_GLES_PROPS,
     ANDROID_GPU_DEBUG_SETTINGS,
     AndroidGpuController,
+    AndroidGpuError,
 )
 from perfcattle.gpu.schema import load_capture_json, summarize_capture, validate_capture
 
@@ -73,7 +76,7 @@ def _near_color(pixel, expected, tolerance=4) -> bool:
     return all(abs(int(a) - int(b)) <= tolerance for a, b in zip(pixel, expected))
 
 
-def _assert_gles_thumbnail(output_dir: Path, document: dict) -> None:
+def _assert_gles_thumbnail(output_dir: Path, document: dict, *, check_clear=True) -> None:
     thumbnail = document.get("thumbnail")
     assert isinstance(thumbnail, dict), document.get("warnings")
     assert thumbnail["file"] == "thumbnail.rgba"
@@ -87,19 +90,24 @@ def _assert_gles_thumbnail(output_dir: Path, document: dict) -> None:
     pixels = thumbnail_path.read_bytes()
     assert len(pixels) == width * height * 4
 
-    # First rendered frame: glClearColor(0.1, 0.2, 0.3, 1.0). The top-left
-    # corner is outside the triangle and must match the clear color (tolerance
-    # accounts for UNORM rounding and driver conversion).
-    clear = (26, 51, 77, 255)
-    corner = _pixel_at(pixels, width, 0, 0)
-    assert _near_color(corner, clear, 4), f"corner={corner}"
-    # The center is covered by the triangle (0.2, 0.8, 0.4, 1.0); accept the
-    # clear color too in case a driver samples just outside the coverage edge.
+    # The center is covered by the triangle (0.2, 0.8, 0.4, 1.0) on every
+    # frame (the uniform color is constant).
     center = _pixel_at(pixels, width, width // 2, height // 2)
     triangle = (51, 204, 102, 255)
-    assert _near_color(center, triangle, 10) or _near_color(
-        center, clear, 10
-    ), f"center={center}"
+    if check_clear:
+        # First rendered frame: glClearColor(0.1, 0.2, 0.3, 1.0). The top-left
+        # corner is outside the triangle and must match the clear color
+        # (tolerance accounts for UNORM rounding and driver conversion).
+        clear = (26, 51, 77, 255)
+        corner = _pixel_at(pixels, width, 0, 0)
+        assert _near_color(corner, clear, 4), f"corner={corner}"
+        assert _near_color(center, triangle, 10) or _near_color(
+            center, clear, 10
+        ), f"center={center}"
+    else:
+        assert _near_color(center, triangle, 10) or _near_color(
+            center, (26, 51, 77, 255), 40
+        ), f"center={center}"
 
 
 def test_android_vulkan_capture_end_to_end(tmp_path):
@@ -134,6 +142,9 @@ def test_android_vulkan_capture_end_to_end(tmp_path):
     sentinel_props = {
         "debug.perfcattle.capture_dir": "/data/local/tmp/perfcattle_sentinel",
         "debug.perfcattle.frames": "7",
+        "debug.perfcattle.wait_trigger": "0",
+        "debug.perfcattle.trigger": "0",
+        "debug.perfcattle.cancel": "0",
     }
     for key, value in sentinel_settings.items():
         _raw_adb(adb, selected, "shell", f"settings put global {key} {value}")
@@ -278,6 +289,9 @@ def test_android_gles_capture_end_to_end(tmp_path, swap_mode, expected_swap):
         "debug.gles.layers": "libGLESLayer_e2e_sentinel.so",
         "debug.perfcattle.capture_dir": "/data/local/tmp/perfcattle_sentinel",
         "debug.perfcattle.frames": "7",
+        "debug.perfcattle.wait_trigger": "0",
+        "debug.perfcattle.trigger": "0",
+        "debug.perfcattle.cancel": "0",
     }
     for key, value in sentinel_settings.items():
         _raw_adb(adb, selected, "shell", f"settings put global {key} {value}")
@@ -433,3 +447,379 @@ def test_android_gles_capture_end_to_end(tmp_path, swap_mode, expected_swap):
     )
     if not khr_supported:
         pytest.skip(skip_reason)
+
+
+# ---------------------------------------------- wait-trigger / cancel e2e
+
+TEST_FRAMES_PROP = "debug.perfcattle.test_frames"
+VULKAN_SENTINEL_SETTINGS = {
+    "enable_gpu_debug_layers": "0",
+    "gpu_debug_app": "com.perfcattle.e2e.sentinel",
+    "gpu_debug_layers": "VK_LAYER_perfcattle_e2e_sentinel",
+    "gpu_debug_layer_app": "com.perfcattle.e2e.sentinel.layer",
+}
+GLES_SENTINEL_SETTINGS = {
+    "enable_gpu_debug_layers": "0",
+    "gpu_debug_app": "com.perfcattle.e2e.sentinel",
+    "gpu_debug_layer_app": "com.perfcattle.e2e.sentinel.layer",
+    "gpu_debug_layers_gles": "libGLESLayer_e2e_sentinel.so",
+}
+VULKAN_SENTINEL_PROPS = {
+    "debug.perfcattle.capture_dir": "/data/local/tmp/perfcattle_sentinel",
+    "debug.perfcattle.frames": "7",
+    "debug.perfcattle.wait_trigger": "0",
+    "debug.perfcattle.trigger": "0",
+    "debug.perfcattle.cancel": "0",
+}
+GLES_SENTINEL_PROPS = {
+    "debug.gles.layers": "libGLESLayer_e2e_sentinel.so",
+    "debug.perfcattle.capture_dir": "/data/local/tmp/perfcattle_sentinel",
+    "debug.perfcattle.frames": "7",
+    "debug.perfcattle.wait_trigger": "0",
+    "debug.perfcattle.trigger": "0",
+    "debug.perfcattle.cancel": "0",
+}
+
+
+def _seed_device_state(adb, serial, settings, props):
+    for key, value in settings.items():
+        _raw_adb(adb, serial, "shell", f"settings put global {key} {value}")
+    for prop, value in props.items():
+        _raw_adb(adb, serial, "shell", f"setprop {prop} {value}")
+
+
+def _clear_device_state(adb, serial, settings, props):
+    for key in settings:
+        _raw_adb(adb, serial, "shell", f"settings delete global {key}")
+    for prop in props:
+        _raw_adb(adb, serial, "shell", f"setprop {prop} ''")
+
+
+def _assert_state_restored(adb, serial, settings, props):
+    for key, value in settings.items():
+        actual = _raw_adb(adb, serial, "shell", f"settings get global {key}")
+        assert actual == value, f"{key} was not restored: {actual!r}"
+    for prop, value in props.items():
+        actual = _raw_adb(adb, serial, "shell", f"getprop {prop}")
+        assert actual == value, f"{prop} was not restored: {actual!r}"
+
+
+def _wait_for_layer_waiting_log(
+    adb, serial, tag, cancel_event, *, delay=0.15, timeout=8.0
+):
+    """Waits until the layer logs that it is waiting for a trigger, then sets
+    cancel_event after `delay` so cancellation happens mid-run."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cancel_event.is_set():
+            return
+        log = _raw_adb(adb, serial, "logcat", "-d", "-s", f"{tag}:I")
+        if "waiting for trigger" in log:
+            time.sleep(delay)
+            cancel_event.set()
+            return
+        time.sleep(0.05)
+    cancel_event.set()
+
+
+@pytest.mark.parametrize("api", ["vulkan", "gles"])
+def test_android_wait_trigger_capture_end_to_end(tmp_path, api):
+    if shutil.which("adb") is None:
+        pytest.skip("adb is not available on PATH")
+    apk_dir = _apk_dir()
+    if api == "vulkan":
+        layer_apk = apk_dir / "perfcattle-gpulayer.apk"
+        app_apk = apk_dir / "perfcattle-vulkantest.apk"
+        package = "com.perfcattle.vulkantest"
+        tag = "PerfCattleVkLayer"
+        sentinel_settings = VULKAN_SENTINEL_SETTINGS
+        sentinel_props = VULKAN_SENTINEL_PROPS
+    else:
+        layer_apk = apk_dir / "perfcattle-gleslayer.apk"
+        app_apk = apk_dir / "perfcattle-gltest.apk"
+        package = "com.perfcattle.gltest"
+        tag = "PerfCattleGlesLayer"
+        sentinel_settings = GLES_SENTINEL_SETTINGS
+        sentinel_props = GLES_SENTINEL_PROPS
+    if not layer_apk.is_file() or not app_apk.is_file():
+        pytest.skip(
+            f"Android APKs not built (expected {layer_apk} and {app_apk}); "
+            "run native/gpu_engine/android/build_android.ps1"
+        )
+
+    serial = os.environ.get("PERFCATTLE_ANDROID_SERIAL", "").strip() or None
+    controller = AndroidGpuController(api=api)
+    probe = controller.probe(serial)
+    if not probe.get("online"):
+        pytest.skip(f"no online Android device: {probe}")
+    if api == "vulkan" and not probe.get("vulkan_supported"):
+        pytest.skip(f"no Vulkan-capable device: {probe}")
+    selected = probe["serial"]
+    assert probe["sdk_version"] >= 24
+    assert probe["abi"] == "arm64-v8a"
+    adb = controller.adb
+
+    test_swap_prop = "debug.perfcattle.test_swap"
+    prior_test_swap = ""
+    prior_test_frames = _raw_adb(
+        adb, selected, "shell", f"getprop {TEST_FRAMES_PROP}"
+    )
+    vulkan_layers_before = ""
+    if api == "gles":
+        prior_test_swap = _raw_adb(
+            adb, selected, "shell", f"getprop {test_swap_prop}"
+        )
+        vulkan_layers_before = _raw_adb(
+            adb, selected, "shell", "settings get global gpu_debug_layers"
+        )
+    _seed_device_state(adb, selected, sentinel_settings, sentinel_props)
+    _raw_adb(adb, selected, "shell", f"setprop {TEST_FRAMES_PROP} 180")
+    if api == "gles":
+        _raw_adb(adb, selected, "shell", f"setprop {test_swap_prop} core")
+    _raw_adb(adb, selected, "logcat", "-c")
+
+    output_dir = tmp_path / "capture"
+    try:
+        result = controller.capture(
+            selected,
+            package,
+            layer_apk,
+            output_dir,
+            app_apk=app_apk,
+            frames=1,
+            timeout=25.0,
+            wait_trigger=True,
+            trigger_delay_ms=200,
+        )
+
+        assert result.complete is True
+        assert result.api == api
+        assert result.wait_trigger is True
+        assert result.triggered is True
+        assert result.cleanup["ok"] is True, result.cleanup
+        assert result.snapshot["settings"] == sentinel_settings
+        assert result.snapshot["properties"] == sentinel_props
+        assert result.cleanup["snapshot"]["settings"] == sentinel_settings
+        assert result.cleanup["snapshot"]["properties"] == sentinel_props
+        saved = json.loads(Path(result.snapshot_file).read_text(encoding="utf-8"))
+        assert saved["settings"] == sentinel_settings
+        assert saved["properties"] == sentinel_props
+        _assert_state_restored(adb, selected, sentinel_settings, sentinel_props)
+        if api == "gles":
+            assert (
+                _raw_adb(
+                    adb, selected, "shell", "settings get global gpu_debug_layers"
+                )
+                == vulkan_layers_before
+            )
+
+        document = load_capture_json(output_dir)
+        assert validate_capture(document) == []
+        summary = summarize_capture(document)
+        assert summary["api"] == api
+        assert summary["complete"] is True
+        assert summary["frame_duration_ns"] is not None
+        assert summary["frame_duration_ns"] > 0
+        assert summary["event_counts"].get("draw", 0) >= 1
+        assert summary["event_counts"].get("present", 0) >= 1
+        assert document["frame"]["end_ns"] > document["frame"]["begin_ns"]
+        assert document["adapter"]["description"]
+        if api == "vulkan":
+            assert summary["event_counts"].get("acquire", 0) >= 1
+            for kind in ("swapchain", "image", "buffer", "pipeline"):
+                assert summary["resource_counts"].get(kind, 0) >= 1, summary[
+                    "resource_counts"
+                ]
+        else:
+            assert summary["event_counts"].get("clear", 0) >= 1
+            for kind in (
+                "egl_display",
+                "egl_surface",
+                "egl_context",
+                "buffer",
+                "program",
+                "framebuffer",
+            ):
+                assert summary["resource_counts"].get(kind, 0) >= 1, summary[
+                    "resource_counts"
+                ]
+            _assert_gles_thumbnail(output_dir, document, check_clear=False)
+            presents = [
+                event
+                for event in document["events"]
+                if event.get("kind") == "present"
+            ]
+            assert presents and presents[0]["name"] == "eglSwapBuffers"
+
+        layer_log = _raw_adb(adb, selected, "logcat", "-d", "-s", f"{tag}:I")
+        assert "trigger observed" in layer_log, layer_log
+        assert "capture started at trigger boundary" in layer_log, layer_log
+    finally:
+        if prior_test_frames:
+            _raw_adb(
+                adb, selected, "shell", f"setprop {TEST_FRAMES_PROP} {prior_test_frames}"
+            )
+        else:
+            _raw_adb(adb, selected, "shell", f"setprop {TEST_FRAMES_PROP} ''")
+        if api == "gles":
+            if prior_test_swap:
+                _raw_adb(
+                    adb,
+                    selected,
+                    "shell",
+                    f"setprop {test_swap_prop} {prior_test_swap}",
+                )
+            else:
+                _raw_adb(adb, selected, "shell", f"setprop {test_swap_prop} ''")
+        _clear_device_state(adb, selected, sentinel_settings, sentinel_props)
+
+    _assert_device_clean(adb, selected)
+    pid = _raw_adb(adb, selected, "shell", f"pidof {package}")
+    assert pid == "", f"test app still running (pid {pid})"
+    assert (
+        _raw_adb(adb, selected, "shell", f"getprop {TEST_FRAMES_PROP}")
+        == prior_test_frames
+    )
+    if api == "gles":
+        assert (
+            _raw_adb(adb, selected, "shell", f"getprop {test_swap_prop}")
+            == prior_test_swap
+        )
+
+
+@pytest.mark.parametrize("api", ["vulkan", "gles"])
+def test_android_wait_trigger_cancel_end_to_end(tmp_path, api):
+    if shutil.which("adb") is None:
+        pytest.skip("adb is not available on PATH")
+    apk_dir = _apk_dir()
+    if api == "vulkan":
+        layer_apk = apk_dir / "perfcattle-gpulayer.apk"
+        app_apk = apk_dir / "perfcattle-vulkantest.apk"
+        package = "com.perfcattle.vulkantest"
+        tag = "PerfCattleVkLayer"
+        sentinel_settings = VULKAN_SENTINEL_SETTINGS
+        sentinel_props = VULKAN_SENTINEL_PROPS
+    else:
+        layer_apk = apk_dir / "perfcattle-gleslayer.apk"
+        app_apk = apk_dir / "perfcattle-gltest.apk"
+        package = "com.perfcattle.gltest"
+        tag = "PerfCattleGlesLayer"
+        sentinel_settings = GLES_SENTINEL_SETTINGS
+        sentinel_props = GLES_SENTINEL_PROPS
+    if not layer_apk.is_file() or not app_apk.is_file():
+        pytest.skip(
+            f"Android APKs not built (expected {layer_apk} and {app_apk}); "
+            "run native/gpu_engine/android/build_android.ps1"
+        )
+
+    serial = os.environ.get("PERFCATTLE_ANDROID_SERIAL", "").strip() or None
+    controller = AndroidGpuController(api=api)
+    probe = controller.probe(serial)
+    if not probe.get("online"):
+        pytest.skip(f"no online Android device: {probe}")
+    if api == "vulkan" and not probe.get("vulkan_supported"):
+        pytest.skip(f"no Vulkan-capable device: {probe}")
+    selected = probe["serial"]
+    assert probe["sdk_version"] >= 24
+    assert probe["abi"] == "arm64-v8a"
+    adb = controller.adb
+
+    test_swap_prop = "debug.perfcattle.test_swap"
+    prior_test_swap = ""
+    prior_test_frames = _raw_adb(
+        adb, selected, "shell", f"getprop {TEST_FRAMES_PROP}"
+    )
+    vulkan_layers_before = ""
+    if api == "gles":
+        prior_test_swap = _raw_adb(
+            adb, selected, "shell", f"getprop {test_swap_prop}"
+        )
+        vulkan_layers_before = _raw_adb(
+            adb, selected, "shell", "settings get global gpu_debug_layers"
+        )
+    _seed_device_state(adb, selected, sentinel_settings, sentinel_props)
+    _raw_adb(adb, selected, "shell", f"setprop {TEST_FRAMES_PROP} 240")
+    if api == "gles":
+        _raw_adb(adb, selected, "shell", f"setprop {test_swap_prop} core")
+    _raw_adb(adb, selected, "logcat", "-c")
+
+    output_dir = tmp_path / "capture-cancel"
+    cancel_event = threading.Event()
+    cancel_thread = threading.Thread(
+        target=_wait_for_layer_waiting_log,
+        args=(adb, selected, tag, cancel_event),
+        daemon=True,
+    )
+    cancel_thread.start()
+    try:
+        with pytest.raises(AndroidGpuError, match="cancelled") as excinfo:
+            controller.capture(
+                selected,
+                package,
+                layer_apk,
+                output_dir,
+                app_apk=app_apk,
+                frames=1,
+                timeout=15.0,
+                cancel_event=cancel_event,
+                wait_trigger=True,
+                trigger_delay_ms=-1,
+            )
+        exc = excinfo.value
+        assert exc.stage == "cancel"
+        assert "cancelled" in str(exc).lower()
+        assert exc.cleanup["ok"] is True, exc.cleanup
+        assert exc.cleanup["snapshot"]["settings"] == sentinel_settings
+        assert exc.cleanup["snapshot"]["properties"] == sentinel_props
+        assert exc.snapshot_file
+        assert Path(exc.snapshot_file).is_file()
+        # Cancellation produced no complete capture artifacts.
+        assert not (output_dir / "capture.json").exists()
+        assert not (output_dir / "capture.pccap").exists()
+        # State restored and app force-stopped.
+        _assert_state_restored(adb, selected, sentinel_settings, sentinel_props)
+        if api == "gles":
+            assert (
+                _raw_adb(
+                    adb, selected, "shell", "settings get global gpu_debug_layers"
+                )
+                == vulkan_layers_before
+            )
+        pid = _raw_adb(adb, selected, "shell", f"pidof {package}")
+        assert pid == "", f"cancelled test app still running (pid {pid})"
+        layer_log = _raw_adb(adb, selected, "logcat", "-d", "-s", f"{tag}:I")
+        assert "waiting for trigger" in layer_log, layer_log
+        assert "cancel observed" in layer_log, layer_log
+    finally:
+        cancel_event.set()
+        cancel_thread.join(timeout=5.0)
+        if prior_test_frames:
+            _raw_adb(
+                adb, selected, "shell", f"setprop {TEST_FRAMES_PROP} {prior_test_frames}"
+            )
+        else:
+            _raw_adb(adb, selected, "shell", f"setprop {TEST_FRAMES_PROP} ''")
+        if api == "gles":
+            if prior_test_swap:
+                _raw_adb(
+                    adb,
+                    selected,
+                    "shell",
+                    f"setprop {test_swap_prop} {prior_test_swap}",
+                )
+            else:
+                _raw_adb(adb, selected, "shell", f"setprop {test_swap_prop} ''")
+        _clear_device_state(adb, selected, sentinel_settings, sentinel_props)
+
+    _assert_device_clean(adb, selected)
+    pid = _raw_adb(adb, selected, "shell", f"pidof {package}")
+    assert pid == "", f"test app still running (pid {pid})"
+    assert (
+        _raw_adb(adb, selected, "shell", f"getprop {TEST_FRAMES_PROP}")
+        == prior_test_frames
+    )
+    if api == "gles":
+        assert (
+            _raw_adb(adb, selected, "shell", f"getprop {test_swap_prop}")
+            == prior_test_swap
+        )

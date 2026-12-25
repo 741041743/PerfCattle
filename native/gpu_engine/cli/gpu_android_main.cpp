@@ -5,6 +5,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -20,7 +21,10 @@ const char* kUsage =
     "       gpu_android capture --package P --layer-apk APK --output DIR\n"
     "              [--app-apk APK] [--serial S] [--frames N]\n"
     "              [--api vulkan|gles] [--timeout-seconds N]\n"
+    "              [--wait-trigger] [--trigger-delay-ms N]\n"
     "              [--activity NAME] [--remote-dir DIR] [--adb PATH]\n"
+    "       gpu_android trigger [--serial S] [--adb PATH]\n"
+    "       gpu_android cancel [--serial S] [--adb PATH]\n"
     "       gpu_android cleanup --package P [--serial S] [--snapshot FILE]\n"
     "              [--api vulkan|gles] [--remote-dir DIR] [--adb PATH]\n";
 
@@ -35,6 +39,9 @@ const char* const kAllAndroidSettings[] = {
 const char* const kAllAndroidProperties[] = {
     "debug.perfcattle.capture_dir",
     "debug.perfcattle.frames",
+    "debug.perfcattle.wait_trigger",
+    "debug.perfcattle.trigger",
+    "debug.perfcattle.cancel",
     "debug.gles.layers",
 };
 
@@ -125,6 +132,21 @@ bool parse_double(const std::string& text, double* out) {
     return false;
   }
   *out = value;
+  return true;
+}
+
+bool parse_int(const std::string& text, int* out) {
+  if (text.empty()) {
+    return false;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const long value = std::strtol(text.c_str(), &end, 10);
+  if (end == text.c_str() || *end != '\0' || errno != 0 ||
+      value < -2147483648L || value > 2147483647L) {
+    return false;
+  }
+  *out = static_cast<int>(value);
   return true;
 }
 
@@ -268,6 +290,13 @@ int capture_command(int argc, char** argv) {
         std::cerr << "gpu_android: --timeout-seconds must be a positive number\n";
         return 2;
       }
+    } else if (arg == "--wait-trigger") {
+      options.wait_trigger = true;
+    } else if (arg == "--trigger-delay-ms" && i + 1 < argc) {
+      if (!parse_int(argv[++i], &options.trigger_delay_ms)) {
+        std::cerr << "gpu_android: --trigger-delay-ms must be an integer\n";
+        return 2;
+      }
     } else {
       std::cerr << "gpu_android: unknown argument: " << arg << "\n" << kUsage;
       return 2;
@@ -299,6 +328,8 @@ int capture_command(int argc, char** argv) {
       {"output_dir", capture.output_dir},
       {"capture_dir", capture.capture_dir},
       {"json_path", capture.json_path},
+      {"wait_trigger", capture.wait_trigger},
+      {"triggered", capture.triggered},
       {"event_count", capture.event_count},
       {"resource_count", capture.resource_count},
       {"warning_count", capture.warning_count},
@@ -326,6 +357,35 @@ int capture_command(int argc, char** argv) {
   return capture.ok ? 0 : 1;
 }
 
+int trigger_or_cancel_command(int argc, char** argv, bool trigger) {
+  std::string serial;
+  std::string adb = "adb";
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--serial" && i + 1 < argc) {
+      serial = argv[++i];
+    } else if (arg == "--adb" && i + 1 < argc) {
+      adb = argv[++i];
+    } else {
+      std::cerr << "gpu_android: unknown argument: " << arg << "\n" << kUsage;
+      return 2;
+    }
+  }
+  perfcattle::AndroidAdbController controller(adb);
+  const perfcattle::AndroidPropertyActionResult action_result =
+      trigger ? controller.Trigger(serial) : controller.Cancel(serial);
+  nlohmann::json out = {
+      {"ok", action_result.ok},
+      {"action", action_result.action},
+      {"serial", action_result.serial},
+      {"property", action_result.property},
+      {"value", action_result.value},
+      {"error", action_result.error},
+  };
+  std::cout << out.dump(2) << "\n";
+  return action_result.ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -343,6 +403,12 @@ int main(int argc, char** argv) {
   }
   if (command == "capture") {
     return capture_command(argc, argv);
+  }
+  if (command == "trigger") {
+    return trigger_or_cancel_command(argc, argv, true);
+  }
+  if (command == "cancel") {
+    return trigger_or_cancel_command(argc, argv, false);
   }
   if (command == "cleanup") {
     return cleanup_command(argc, argv);

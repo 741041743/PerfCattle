@@ -303,6 +303,48 @@ TEST(VulkanCaptureState, StopBeforeCompletionWritesIncompleteCaptureWithWarning)
   EXPECT_FALSE(state.capture_active());
 }
 
+TEST(VulkanCaptureState, CancelActiveCaptureWritesIncompleteWithCancelWarning) {
+  TempDir dir;
+  VulkanCaptureState state;
+  state.set_capture_directory(dir.path);
+  const uint32_t swapchain_id =
+      state.register_resource(0x1, make_resource("swapchain", "swapchain"));
+
+  ASSERT_TRUE(state.begin_capture(3u));
+  state.record_acquire_next_image(swapchain_id, 0u);
+  state.record_draw(0x5, 3u, 1u, 0u, 0u);
+  state.cancel_capture();
+
+  EXPECT_FALSE(state.capture_active());
+  EXPECT_FALSE(state.capture_complete());
+  EXPECT_TRUE(state.capture_finished());
+
+  const CaptureDocument doc = read_document(dir.path);
+  EXPECT_FALSE(doc.complete);
+  EXPECT_EQ(doc.events.size(), 2u);
+  ASSERT_FALSE(doc.warnings.empty());
+  EXPECT_NE(doc.warnings.front().find("capture cancelled by user"),
+            std::string::npos);
+
+  // Repeating cancel is a harmless no-op.
+  state.cancel_capture();
+  EXPECT_FALSE(state.capture_active());
+}
+
+TEST(VulkanCaptureState, CancelBeforeStartRejectsAnyLaterCapture) {
+  TempDir dir;
+  VulkanCaptureState state;
+  state.set_capture_directory(dir.path);
+  state.cancel_capture();
+  EXPECT_TRUE(state.capture_finished());
+  EXPECT_FALSE(state.capture_active());
+  EXPECT_FALSE(state.begin_capture(1u));
+  EXPECT_NE(state.last_error().find("only one capture"), std::string::npos)
+      << state.last_error();
+  EXPECT_FALSE(fs::exists(dir.path / "capture.json"));
+  EXPECT_FALSE(fs::exists(dir.path / "capture.pccap"));
+}
+
 TEST(VulkanCaptureState, ResourcesRegisteredDuringCaptureAreWritten) {
   TempDir dir;
   VulkanCaptureState state;

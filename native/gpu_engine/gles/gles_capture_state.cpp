@@ -242,6 +242,33 @@ bool GlesCaptureState::begin_capture(uint32_t frames) {
   return true;
 }
 
+void GlesCaptureState::finish_incomplete_locked(const std::string& warning) {
+  if (active_ && writer_) {
+    std::string injected;
+    if (take_injected_failure_locked(injected)) {
+      set_write_failure_locked(injected);
+    } else if (!writer_->write_warning(warning)) {
+      set_write_failure_locked(writer_->last_error());
+    }
+    if (frame_started_) {
+      uint64_t end_ns = monotonic_now_ns();
+      if (end_ns <= frame_begin_ns_) {
+        end_ns = frame_begin_ns_ + 1u;
+      }
+      writer_->set_frame(FrameInfo{frame_index_, frame_begin_ns_, end_ns});
+    }
+    if (!writer_->finish(false)) {
+      set_write_failure_locked(writer_->last_error());
+    }
+    writer_.reset();
+  }
+  active_ = false;
+  finished_complete_ = false;
+  capture_finished_ = true;
+  any_present_ = false;
+  clear_capture_state_locked();
+}
+
 void GlesCaptureState::stop_capture() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!active_ || !writer_) {
@@ -254,23 +281,16 @@ void GlesCaptureState::stop_capture() {
           ? "capture stopped before all requested frames completed"
           : "capture armed but no Present was observed before stop; no frame "
             "completed";
-  std::string injected;
-  if (take_injected_failure_locked(injected)) {
-    set_write_failure_locked(injected);
-  } else if (!writer_->write_warning(warning)) {
-    set_write_failure_locked(writer_->last_error());
+  finish_incomplete_locked(warning);
+}
+
+void GlesCaptureState::cancel_capture() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (active_ && writer_) {
+    finish_incomplete_locked("capture cancelled by user");
+    return;
   }
-  if (frame_started_) {
-    uint64_t end_ns = monotonic_now_ns();
-    if (end_ns <= frame_begin_ns_) {
-      end_ns = frame_begin_ns_ + 1u;
-    }
-    writer_->set_frame(FrameInfo{frame_index_, frame_begin_ns_, end_ns});
-  }
-  if (!writer_->finish(false)) {
-    set_write_failure_locked(writer_->last_error());
-  }
-  writer_.reset();
+  // Cancelled before starting: never allow a later start in this process.
   active_ = false;
   finished_complete_ = false;
   capture_finished_ = true;

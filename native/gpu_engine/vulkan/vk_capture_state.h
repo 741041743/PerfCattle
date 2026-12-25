@@ -61,6 +61,11 @@ class VulkanCaptureState {
    * disarms. A capture with no completed Present gets a specific "no Present"
    * warning. Always clears tracked resource/bind state. */
   void stop_capture();
+  /* Cancels this capture session (remote debug.perfcattle.cancel). An active
+   * capture is finalized incomplete with the deterministic warning
+   * "capture cancelled by user"; a capture that was never started is marked
+   * finished so begin_capture() rejects any later start in this process. */
+  void cancel_capture();
 
   bool capture_active() const;
   bool capture_complete() const;
@@ -116,6 +121,7 @@ class VulkanCaptureState {
   void set_write_failure_locked(const std::string& message);
   bool take_injected_failure_locked(std::string& message);
   void clear_capture_state_locked();
+  void finish_incomplete_locked(const std::string& warning);
   nlohmann::json pipeline_details_locked(uint64_t command_buffer) const;
 
   mutable std::mutex mutex_;

@@ -22,7 +22,7 @@ PerfCattle/
       perfcattle_gpu_hook.dll
       gpu_capture.exe
       gpu_replay.exe
-      gpu_android.exe              # Android adb probe/capture/cleanup CLI
+      gpu_android.exe              # Android adb probe/capture/trigger/cancel/cleanup CLI
     assets/                        # extra copies matching the legacy layout
       adb/
       unity/

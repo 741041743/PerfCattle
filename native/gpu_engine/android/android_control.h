@@ -24,6 +24,18 @@ inline constexpr const char* kAndroidApiGles = "gles";
 /* Maximum frames accepted by the layer/controllers (mirrors the layer clamp). */
 inline constexpr uint32_t kAndroidMaxFrames = 1000u;
 
+/* Remote trigger/cancel control properties (shared by Vulkan and GLES). */
+inline constexpr const char* kAndroidWaitTriggerProperty =
+    "debug.perfcattle.wait_trigger";
+inline constexpr const char* kAndroidTriggerProperty =
+    "debug.perfcattle.trigger";
+inline constexpr const char* kAndroidCancelProperty =
+    "debug.perfcattle.cancel";
+/* Deterministic warning written into capture.json when a capture is cancelled
+ * while active. */
+inline constexpr const char* kAndroidCaptureCancelledWarning =
+    "capture cancelled by user";
+
 /* Android GPU debug settings applied while capturing a Vulkan frame. */
 inline constexpr const char* kAndroidGpuDebugSettings[] = {
     "enable_gpu_debug_layers",
@@ -36,6 +48,9 @@ inline constexpr const char* kAndroidGpuDebugSettings[] = {
 inline constexpr const char* kAndroidCaptureProperties[] = {
     "debug.perfcattle.capture_dir",
     "debug.perfcattle.frames",
+    "debug.perfcattle.wait_trigger",
+    "debug.perfcattle.trigger",
+    "debug.perfcattle.cancel",
 };
 
 /* Android GPU debug settings applied while capturing a GLES frame. GLES
@@ -53,6 +68,9 @@ inline constexpr const char* kAndroidGlesCaptureProperties[] = {
     "debug.gles.layers",
     "debug.perfcattle.capture_dir",
     "debug.perfcattle.frames",
+    "debug.perfcattle.wait_trigger",
+    "debug.perfcattle.trigger",
+    "debug.perfcattle.cancel",
 };
 
 /* Snapshot of the device state touched by a capture. Values that were unset
@@ -126,6 +144,16 @@ std::vector<std::string> BuildVulkanProbeCommand(const std::string& adb,
 std::vector<std::string> BuildPropCommand(const std::string& adb,
                                           const std::string& serial,
                                           const std::string& prop);
+/* Remote trigger/cancel commands: `adb -s <serial> shell setprop
+ * debug.perfcattle.trigger 1` / `... debug.perfcattle.cancel 1`. */
+std::vector<std::string> BuildTriggerAndroidCaptureCommand(
+    const std::string& adb, const std::string& serial);
+std::vector<std::string> BuildCancelAndroidCaptureCommand(
+    const std::string& adb, const std::string& serial);
+/* `adb -s <serial> shell setprop <property> <value>` (value quoted for sh). */
+std::vector<std::string> BuildSetAndroidPropertyCommand(
+    const std::string& adb, const std::string& serial,
+    const std::string& property, const std::string& value);
 
 std::vector<AndroidDevice> ParseAdbDevices(const std::string& output);
 AndroidDeviceSelection SelectAndroidDevice(
@@ -145,6 +173,9 @@ struct AndroidCapturePlanOptions {
   std::string layer_package; /* empty -> API default */
   std::string activity = kAndroidDefaultActivity;
   uint32_t frames = 1;
+  /* Wait for debug.perfcattle.trigger before capturing (sets
+   * debug.perfcattle.wait_trigger=1 and clears trigger/cancel before launch). */
+  bool wait_trigger = false;
 };
 
 struct AndroidCapturePlan {
@@ -160,6 +191,9 @@ struct AndroidCapturePlan {
   std::vector<std::vector<std::string>> set_properties;
   std::vector<std::string> force_stop;
   std::vector<std::string> start_activity;
+  /* `setprop debug.perfcattle.trigger 1` / `... cancel 1`. */
+  std::vector<std::string> trigger_capture;
+  std::vector<std::string> cancel_capture;
   std::vector<std::string> poll_sidecar;
   std::vector<std::string> pull_binary;
   std::vector<std::string> pull_sidecar;

@@ -265,13 +265,13 @@ verified for this task (`R5CX21L23NE`, SM-S9260, Android 16 / SDK 36, Adreno
 | `native/gpu_engine/gles/gles_capture_state.{h,cpp}` | Platform-independent, mutex-protected GLES capture state (resources, bindings, events, frame, finish); unit-tested on the host |
 | `native/gpu_engine/android/AndroidManifest.xml` | Vulkan layer APK manifest (`com.perfcattle.gpulayer`, `hasCode=false`) |
 | `native/gpu_engine/android/gleslayer/AndroidManifest.xml` | GLES layer APK manifest (`com.perfcattle.gleslayer`, `hasCode=false`, `extractNativeLibs=true`) |
-| `native/gpu_engine/android/testapp/` | Minimal NativeActivity Vulkan app (`com.perfcattle.vulkantest`, `libgputest.so`): swapchain, render pass, triangle pipeline + vertex buffer, ~60 frames then exit |
-| `native/gpu_engine/android/gles_testapp/` | Minimal NativeActivity GLES2 app (`com.perfcattle.gltest`, `libgltest.so`): EGL window surface/context (`eglCreateWindowSurface`/`eglCreateContext`/`eglMakeCurrent`), shader program, triangle VBO + FBO, ~60 frames of `glViewport`/`glClearColor`/`glClear`/`glUseProgram`/`glBindBuffer`/`glDrawArrays`/`eglSwapBuffers` (or `eglSwapBuffersWithDamageKHR` when `debug.perfcattle.test_swap=khr`), then exit |
+| `native/gpu_engine/android/testapp/` | Minimal NativeActivity Vulkan app (`com.perfcattle.vulkantest`, `libgputest.so`): swapchain, render pass, triangle pipeline + vertex buffer, ~60 frames (overridable via app-only `debug.perfcattle.test_frames`) then exit |
+| `native/gpu_engine/android/gles_testapp/` | Minimal NativeActivity GLES2 app (`com.perfcattle.gltest`, `libgltest.so`): EGL window surface/context (`eglCreateWindowSurface`/`eglCreateContext`/`eglMakeCurrent`), shader program, triangle VBO + FBO, ~60 frames (overridable via `debug.perfcattle.test_frames`) of `glViewport`/`glClearColor`/`glClear`/`glUseProgram`/`glBindBuffer`/`glDrawArrays`/`eglSwapBuffers` (or `eglSwapBuffersWithDamageKHR` when `debug.perfcattle.test_swap=khr`), then exit |
 | `native/gpu_engine/android/build_android.ps1` | CMake/NDK build + `aapt2`/`zipalign`/`apksigner` packaging (debug keystore cached under `native/build/android/`) |
-| `native/gpu_engine/android/android_control.{h,cpp}` | Pure adb command-plan builders and parsers (device selection, settings/properties, cleanup) |
-| `native/gpu_engine/android/android_deployer.{h,cpp}` | `AndroidAdbController` (injectable runner) for probe/install/cleanup/capture |
-| `native/gpu_engine/cli/gpu_android_main.cpp` | Host CLI: `gpu_android probe|capture|cleanup` |
-| `perfcattle/gpu/android_controller.py` | Python `AndroidGpuController` used by tests/desktop flows |
+| `native/gpu_engine/android/android_control.{h,cpp}` | Pure adb command-plan builders and parsers (device selection, settings/properties, trigger/cancel, cleanup) |
+| `native/gpu_engine/android/android_deployer.{h,cpp}` | `AndroidAdbController` (injectable runner) for probe/install/cleanup/capture/trigger/cancel |
+| `native/gpu_engine/cli/gpu_android_main.cpp` | Host CLI: `gpu_android probe|capture|trigger|cancel|cleanup` |
+| `perfcattle/gpu/android_controller.py` | Python `AndroidGpuController` (probe/deploy/capture/trigger/cancel/cleanup) used by tests/desktop flows |
 
 ### Build
 
@@ -317,12 +317,27 @@ the NDK/SDK.
 ### Capture protocol (settings / properties)
 
 The layer is inert unless `debug.perfcattle.capture_dir` is non-empty at first
-Vulkan call. It reads two Android system properties once:
+Vulkan call. `capture_dir`, `frames` and `wait_trigger` are read once at first
+use; `trigger` and `cancel` are polled during the run (throttled to ~25 ms on
+general hooks and always at Present boundaries):
 
 | Property | Meaning |
 | --- | --- |
 | `debug.perfcattle.capture_dir` | Writable capture directory (empty/absent = disabled). Android limits property values to 91 chars. |
 | `debug.perfcattle.frames` | Number of presents to capture (default 1, clamped 1..1000). |
+| `debug.perfcattle.wait_trigger` | Truthy (`1`/`true`; false for empty/`0`/`false`/`no`/`off`) enables wait mode: no events are recorded until triggered. Default absent/0 starts immediately at the first opportunity (legacy behavior). |
+| `debug.perfcattle.trigger` | Truthy (non-empty and not `0`/`false`): in wait mode, marks `start_pending`. The capture begins **after** the next successful Present boundary and that boundary's Present is not recorded; subsequent frames are recorded completely. Ignored without `wait_trigger`. |
+| `debug.perfcattle.cancel` | Truthy (non-empty and not `0`/`false`): if active, finalizes the capture `complete=false` with the deterministic warning `capture cancelled by user`; if waiting (or not started), aborts waiting and writes no capture file. After cancel the layer never starts a capture in that process. |
+
+Wait-mode details: resources created/bound before the trigger are still tracked
+and flushed into the capture when it opens (same pre-capture flush behavior as
+the legacy path); events before the trigger are not recorded. A trigger/cancel
+set before app start is honored on the first poll. Cancel wins over trigger.
+Trigger/cancel are coarse property-based signals: property propagation and the
+~25 ms poll throttle mean the effective start/cancel point is the next Present
+boundary after the layer observes the property. Because one capture is possible
+per process, a cancelled active capture yields an incomplete `capture.json`
+(`complete=false` + warning) and no further capture in that process.
 
 Capture runs through the Android GPU debug layer settings (global settings;
 they only apply to the app named by `gpu_debug_app`, which must be debuggable).
@@ -338,9 +353,18 @@ adb shell settings put global gpu_debug_layers VK_LAYER_perfcattle_capture
 adb shell settings put global gpu_debug_layer_app com.perfcattle.gpulayer
 adb shell setprop debug.perfcattle.capture_dir /data/user/0/<package>/files/perfcattle
 adb shell setprop debug.perfcattle.frames 1
+adb shell setprop debug.perfcattle.wait_trigger 0
+adb shell setprop debug.perfcattle.trigger ''
+adb shell setprop debug.perfcattle.cancel ''
 adb shell am force-stop <package>
 adb shell am start -n <package>/android.app.NativeActivity
 ```
+
+For wait-trigger capture set `wait_trigger 1` before launch, then after launch
+`adb shell setprop debug.perfcattle.trigger 1` (or use the controller/CLI
+options below); `adb shell setprop debug.perfcattle.cancel 1` cancels an active
+or waiting capture. The controllers snapshot, restore and verify all three new
+properties together with `capture_dir`/`frames`.
 
 The Android loader discovers `VK_LAYER_perfcattle_capture` by scanning the
 `gpu_debug_layer_app` native lib directory and calling the layer's exported
@@ -392,7 +416,26 @@ gles = AndroidGpuController().capture(
     "native/build/android/perfcattle-gleslayer.apk", "captures/gles",
     app_apk="native/build/android/perfcattle-gltest.apk", api="gles",
 )
+
+# Wait-trigger capture: wait_trigger=1 is set before launch; the controller
+# sets trigger=1 after `trigger_delay_ms` (default 0 = immediately after
+# launch). A negative delay leaves triggering to a manual call:
+triggered = controller.capture(..., wait_trigger=True, trigger_delay_ms=200)
+# or manual: capture(..., wait_trigger=True, trigger_delay_ms=-1) in a thread
+# while another thread calls controller.trigger(serial) / controller.cancel(serial).
+controller.trigger(info["serial"])   # adb shell setprop debug.perfcattle.trigger 1
+controller.cancel(info["serial"])    # adb shell setprop debug.perfcattle.cancel 1
 ```
+
+`capture(wait_trigger=True, ..., cancel_event=event)` interrupts either the
+trigger delay or the capture poll: it sets `debug.perfcattle.cancel=1`, gives
+the layer a brief grace (~0.2 s) to finalize/abort, then restores device state
+and raises `AndroidGpuError` (stage `cancel`, message includes `cancelled` and
+any cancel warning read from `capture.json`). The result object exposes
+`wait_trigger` and `triggered` (true only when the controller auto-set the
+trigger). A finalized `capture.json` with `complete=false` fails fast: the
+cancel warning surfaces as cancelled, other incomplete warnings as
+`Android GPU capture incomplete`.
 
 The same flow is available from the host CLI:
 
@@ -407,11 +450,23 @@ native/build/gpu_android.exe capture --serial R5CX21L23NE --api gles `
   --layer-apk native/build/android/perfcattle-gleslayer.apk `
   --app-apk native/build/android/perfcattle-gltest.apk `
   --output captures/gles --timeout-seconds 15
+native/build/gpu_android.exe capture --serial R5CX21L23NE `
+  --package com.perfcattle.vulkantest `
+  --layer-apk native/build/android/perfcattle-gpulayer.apk `
+  --output captures/wait --wait-trigger --trigger-delay-ms 150
+native/build/gpu_android.exe trigger --serial R5CX21L23NE
+native/build/gpu_android.exe cancel --serial R5CX21L23NE
 native/build/gpu_android.exe cleanup --serial R5CX21L23NE --api gles `
   --package com.perfcattle.gltest [--snapshot snapshot.json] [--remote-dir DIR]
 ```
 
-`capture()` snapshots the device state, installs the layer (and optional app),
+`gpu_android trigger` / `gpu_android cancel` validate/select the device and run
+`adb shell setprop debug.perfcattle.trigger 1` / `... cancel 1`, emitting JSON
+`{ok, action, serial, property, value, error}`. `--wait-trigger` sets
+`wait_trigger=1` (otherwise `wait_trigger=0` is written) and clears
+`trigger`/`cancel` before launch; `--trigger-delay-ms N` (N >= 0) triggers after
+N ms, while a negative value leaves triggering to a manual `trigger` call.
+`capture` snapshots the device state, installs the layer (and optional app),
 creates the capture directory with `run-as` (the target must be debuggable;
 the path is derived from `remote_dir`, default `files/perfcattle`; remote
 directories must be absolute safe shell paths and are shell-quoted in every
@@ -486,24 +541,33 @@ $env:PERFCATTLE_ANDROID_E2E = "1"
 python -m pytest -q tests/test_gpu_android_e2e.py
 ```
 
-It runs the Vulkan test (`test_android_vulkan_capture_end_to_end`) and the GLES
-test (`test_android_gles_capture_end_to_end`) for both swap paths: `core`
-(`eglSwapBuffers`, default) and `khr` (`eglSwapBuffersWithDamageKHR`, selected
-by setting the app-only property `debug.perfcattle.test_swap=khr`; the test
-snapshots and restores that property itself). Each seeds sentinel pre-existing
-GPU debug settings/properties before capture, asserts schema validity, the
-expected `api`, `complete == true`, frame duration > 0, clear/draw/present
-events, the backend's resources, present event swap details (`swap: "core"` or
-`"khr"`, `damage_rect_count >= 1` for KHR), the app's logged swap path,
-`gpu_replay.exe` JSON export for that API, exact restore of the sentinels
-through raw adb (the GLES test also asserts `gpu_debug_layers` stayed untouched
-and the Vulkan test leaves the GLES keys untouched), and final cleanup state
-after removing the sentinels (leaving the device clean). The GLES test also
-asserts the `thumbnail.rgba` file and `capture.json.thumbnail` metadata (raw
-RGBA8, width <= 480, file size w*h*4) and checks sampled pixels against the
-test app's known clear color (top-left corner) and triangle color (center). If
-the device does not advertise `EGL_KHR_swap_buffers_with_damage`, the `khr`
-case detects the app's fallback log and skips with a clear reason instead of
+It runs seven cases: the Vulkan test (`test_android_vulkan_capture_end_to_end`),
+the GLES test (`test_android_gles_capture_end_to_end`) for both swap paths
+`core` (`eglSwapBuffers`, default) and `khr` (`eglSwapBuffersWithDamageKHR`,
+selected by `debug.perfcattle.test_swap=khr`), wait-trigger captures for both
+Vulkan and GLES (`test_android_wait_trigger_capture_end_to_end`,
+`wait_trigger=True` + `trigger_delay_ms=200`), and wait-trigger cancellation for
+both backends (`test_android_wait_trigger_cancel_end_to_end`, cancel invoked
+while the layer is waiting; asserts `AndroidGpuError` stage `cancel`, no capture
+artifacts, force-stop, state restore and layer `cancel observed` log). Each
+seeds sentinel pre-existing GPU debug settings/properties (including the three
+new control properties) before capture and asserts schema validity, the expected
+`api`, `complete == true`, frame duration > 0, clear/draw/present events, the
+backend's resources, present event swap details (`swap: "core"` or `"khr"`,
+`damage_rect_count >= 1` for KHR), the app's logged swap path, `gpu_replay.exe`
+JSON export for the API captures, exact restore of the sentinels through raw
+adb (the GLES test also asserts `gpu_debug_layers` stayed untouched and the
+Vulkan test leaves the GLES keys untouched), and final cleanup state after
+removing the sentinels (leaving the device clean). Wait-trigger/cancel tests use
+the app-only property `debug.perfcattle.test_frames` (60 default, up to 600) to
+keep the test app alive longer; the e2e snapshots/restores it via raw adb. The
+GLES test also asserts the `thumbnail.rgba` file and `capture.json.thumbnail`
+metadata (raw RGBA8, width <= 480, file size w*h*4); the original GLES e2e
+checks sampled pixels against the test app's clear color (top-left corner) and
+triangle color (center), while the wait-trigger case checks the constant
+triangle color at the center because the clear color cycles per frame. If the
+device does not advertise `EGL_KHR_swap_buffers_with_damage`, the `khr` case
+detects the app's fallback log and skips with a clear reason instead of
 failing. Without `PERFCATTLE_ANDROID_E2E=1` the tests are skipped so CI stays
 green.
 
@@ -525,9 +589,23 @@ green.
   and Android only enables GPU debug layers for debuggable apps). `capture_dir`
   must be writable by the target app (typically
   `/data/user/0/<package>/files/perfcattle`).
-- Control properties are read once on first Vulkan/EGL call; set them before
-  launching the target. The capture directory path is constrained by Android's
-  92-byte property limit.
+- `capture_dir`, `frames` and `wait_trigger` are read once on the first
+  Vulkan/EGL call; set them before launching the target. `trigger` and `cancel`
+  are polled during the run (throttled ~25 ms, forced at Present boundaries), so
+  they also work mid-run; the capture directory path is constrained by
+  Android's 92-byte property limit.
+- Wait-trigger/cancel are property-based and coarse: trigger starts recording
+  at the next successful Present boundary after the layer observes it (the
+  boundary Present is skipped), and cancel is observed at the next poll or
+  Present boundary. Cancel of an active capture yields an incomplete capture
+  (`complete=false`, warning `capture cancelled by user`); cancel while waiting
+  writes no capture file. One capture per process remains the rule, so after a
+  cancel/complete the same process cannot start another capture.
+- Resources created before a wait-mode trigger are tracked and flushed at
+  `begin_capture`, so on Android processes with HWUI/webview activity the
+  pre-trigger resource set can include resources from other in-process Vulkan
+  contexts (the captured frame is still the first recorded Present after the
+  trigger boundary).
 - All Vulkan instances in the target process (including system HWUI Vulkan on
   Android 16) pass through the Vulkan layer; if the target renders UI with
   HWUI, HWUI device/command activity can be recorded alongside or before the
@@ -598,9 +676,12 @@ directory (e.g. `lib/arm64` on a 64-bit device). Observed logcat lines: `GLES de
 
 ### Capture protocol (settings / properties)
 
-The layer reads two Android system properties once on the first EGL call:
-`debug.perfcattle.capture_dir` (empty/absent = disabled) and
-`debug.perfcattle.frames` (default 1, clamped 1..1000). A GLES capture
+The layer reads `debug.perfcattle.capture_dir` (empty/absent = disabled),
+`debug.perfcattle.frames` (default 1, clamped 1..1000), and
+`debug.perfcattle.wait_trigger` once on the first EGL call; it polls
+`debug.perfcattle.trigger` / `debug.perfcattle.cancel` with the same protocol
+and Present-boundary semantics as the Vulkan layer (wait mode, boundary start,
+cancel warning, no file on wait cancel, sticky cancel). A GLES capture
 configures only GLES-related keys and never touches the Vulkan
 `gpu_debug_layers` key:
 
@@ -613,6 +694,9 @@ adb shell settings put global gpu_debug_layers_gles libGLESLayer_perfcattle_capt
 adb shell setprop debug.gles.layers libGLESLayer_perfcattle_capture.so
 adb shell setprop debug.perfcattle.capture_dir /data/user/0/<package>/files/perfcattle
 adb shell setprop debug.perfcattle.frames 1
+adb shell setprop debug.perfcattle.wait_trigger 0
+adb shell setprop debug.perfcattle.trigger ''
+adb shell setprop debug.perfcattle.cancel ''
 adb shell am force-stop <package>
 adb shell am start -n <package>/android.app.NativeActivity
 ```
@@ -621,9 +705,11 @@ Both `gpu_debug_layers_gles` and `debug.gles.layers` are set to the same
 filename; the setting wins in `libEGL` when non-empty. `debug.gles.layers` is
 also snapshotted/restored (system property backup path). The controllers
 snapshot the four GLES settings (`enable_gpu_debug_layers`, `gpu_debug_app`,
-`gpu_debug_layer_app`, `gpu_debug_layers_gles`) and three properties
+`gpu_debug_layer_app`, `gpu_debug_layers_gles`) and six properties
 (`debug.gles.layers`, `debug.perfcattle.capture_dir`,
-`debug.perfcattle.frames`) and restore exact prior values on all exit paths.
+`debug.perfcattle.frames`, `debug.perfcattle.wait_trigger`,
+`debug.perfcattle.trigger`, `debug.perfcattle.cancel`) and restore exact prior
+values on all exit paths.
 The GLES test app declares
 `<queries><package android:name="com.perfcattle.gleslayer"/></queries>` for
 Android 11+ package visibility.
@@ -678,11 +764,11 @@ The test app selects its swap entry point from the app-only system property
 `eglSwapBuffersWithDamageKHR`, resolved via `eglGetProcAddress` after checking
 that `eglQueryString(EGL_EXTENSIONS)` advertises
 `EGL_KHR_swap_buffers_with_damage`. If the extension is unavailable it logs a
-fallback warning and uses `eglSwapBuffers`. The selected path is logged to
-logcat tag `PerfCattleGlesTest` (`swap path: khr ...` / `swap path: core ...`).
-This property is test-app-only: it is not part of the controller snapshot /
-cleanup protocol (the e2e test snapshots and restores it directly via adb).
-The KHR swap path is verified on device: the layer records the present event as
+fallback warning and uses `eglSwapBuffers`. The selected swap path is logged to logcat tag `PerfCattleGlesTest`
+(`swap path: khr ...` / `swap path: core ...`). Both test apps also read an
+app-only `debug.perfcattle.test_frames` property (default 60, clamped 1..600)
+so wait-trigger/cancel e2e tests can keep the app alive longer; the e2e tests
+snapshot and restore it directly via adb. The KHR swap path is verified on device: the layer records the present event as
 `eglSwapBuffersWithDamageKHR` with `swap: "khr"` and `damage_rect_count: 1`.
 
 ### Limitations / notes (GLES)
@@ -701,7 +787,9 @@ The KHR swap path is verified on device: the layer records the present event as
   runtime validation. Target app must be debuggable (`run-as` staging of
   capture files) and reference the layer package in `<queries>` for package
   visibility. `capture_dir` is limited to 91 chars by the system property.
-- First intercepted GL call starts the capture; adapter metadata is queried
+- First intercepted GL call starts the capture (unless `wait_trigger=1`, in
+  which case it starts after the next successful Present boundary following a
+  trigger); adapter metadata is queried
   from `glGetString` once a GL context is current. If no context was ever
   current or `glGetString` returned empty strings, the adapter is retried on
   later calls and may remain empty if no usable context is ever current.
