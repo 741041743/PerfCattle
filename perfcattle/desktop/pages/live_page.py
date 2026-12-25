@@ -2063,6 +2063,7 @@ class LivePage(QWidget):
                     )
                 )
         self._pending_unity_request = False
+        self.metric_grid.reset_history()
         self._set_status("采集中")
         self._set_running(True)
         if self._active_duration_ms > 0:

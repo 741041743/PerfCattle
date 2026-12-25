@@ -297,6 +297,17 @@ class SettingsPage(QWidget):
         threshold_right.addRow("网络上行告警 (KB)", self.net_send_warning_spin)
         threshold_right.addRow("低电量告警 (%)", self.battery_warning_spin)
         threshold_right.addRow("采集时长 (分钟)", self.duration_spin)
+        for spin, tip in (
+            (self.cpu_warning_spin, "应用 CPU 使用率达到该值时在实时页高亮；0 表示关闭"),
+            (self.mem_warning_spin, "内存达到该值时高亮；0 表示关闭"),
+            (self.fps_warning_spin, "FPS 低于该值时高亮；0 表示关闭"),
+            (self.gpu_warning_spin, "GPU 使用率达到该值时高亮；0 表示关闭"),
+            (self.net_recv_warning_spin, "单次采样下行流量达到该值时高亮；0 表示关闭"),
+            (self.net_send_warning_spin, "单次采样上行流量达到该值时高亮；0 表示关闭"),
+            (self.battery_warning_spin, "电量低于或等于该值时高亮；0 表示关闭"),
+            (self.duration_spin, "达到设定分钟后自动停止采集；0 表示手动停止"),
+        ):
+            spin.setToolTip(tip)
         threshold_left_col = QVBoxLayout()
         threshold_left_col.setContentsMargins(0, 0, 0, 0)
         threshold_left_col.setSpacing(10)

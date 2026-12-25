@@ -648,6 +648,23 @@ QListWidget#unityCaptureList::item:selected {{
     background: {primary_light};
     color: {primary_hover};
 }}
+QFrame#summaryTile {{
+    background: {surface};
+    border: 1px solid {border};
+    border-radius: 10px;
+}}
+QLabel#summaryTileTitle {{
+    color: {muted};
+    font-size: 11px;
+    font-weight: bold;
+}}
+QLabel#summaryStripEmpty {{
+    color: {subtle};
+    font-size: 12px;
+    background: {surface};
+    border: 1px dashed {border_strong};
+    border-radius: 10px;
+}}
 QLabel#unityCaptureEmpty {{
     color: {subtle};
     font-size: 12px;

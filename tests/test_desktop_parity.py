@@ -851,3 +851,87 @@ def test_compare_select_all_and_clear_buttons():
         assert "已清空" in page.status_label.text()
     finally:
         page.close()
+
+
+def test_report_detail_summary_strip_and_analyze_signal():
+    from perfcattle.application import ReportData
+    from perfcattle.desktop.pages.report_detail_page import ReportDetailPage
+
+    logs = {
+        "cpu": {
+            "cpuAppData": [{"x": 0.0, "y": 10.0}, {"x": 1.0, "y": 30.0}]
+        },
+        "mem": {
+            "memTotalData": [{"x": 0.0, "y": 100.0}, {"x": 1.0, "y": 120.0}]
+        },
+        "fps": {
+            "fps": [{"x": 0.0, "y": 59.0}, {"x": 1.0, "y": 60.0}],
+            "jank": [{"x": 0.0, "y": 1.0}],
+        },
+        "gpu": {"gpu": [{"x": 0.0, "y": 40.0}, {"x": 1.0, "y": 50.0}]},
+        "unity_stats": {
+            "charts": {
+                "cpu_frame_ms": [{"x": 0.0, "y": 16.0}, {"x": 1.0, "y": 18.0}]
+            }
+        },
+    }
+    report = ReportData(
+        scene="scene_a",
+        logs=logs,
+        time_range={"min": 0.0, "max": 2.0},
+        metadata={"app": "com.demo.game", "platform": "Android"},
+    )
+    page = ReportDetailPage(_Service(_Core()))
+    scenes = []
+    page.analyzeRequested.connect(scenes.append)
+    try:
+        assert not page.analyze_button.isEnabled()
+        page.set_report(report)
+        titles = [entry[2] for entry in page.summary_strip.entries]
+        assert "CPU 应用" in titles
+        assert "内存" in titles
+        assert "FPS" in titles
+        assert "GPU" in titles
+        assert "Unity 帧耗时" in titles
+        entries = {entry[2]: entry for entry in page.summary_strip.entries}
+        assert entries["CPU 应用"][3] == "20 %"
+        assert "峰值 30%" in entries["CPU 应用"][4]
+        assert entries["内存"][3] == "120 MB"
+        assert "Jank 1" in entries["FPS"][4]
+        assert entries["GPU"][3] == "50 %"
+        assert entries["Unity 帧耗时"][3] == "17 ms"
+        assert page.analyze_button.isEnabled()
+        page.analyze_button.click()
+        assert scenes == ["scene_a"]
+
+        page.set_report(None)
+        assert page.summary_strip.entries == []
+        assert not page.analyze_button.isEnabled()
+    finally:
+        page.close()
+
+
+def test_metric_grid_sparkline_history_and_reset():
+    from perfcattle.desktop.widgets.metric_grid import MetricGrid
+
+    grid = MetricGrid()
+    grid.update_metric("cpu", {"values": {"appCpuRate": 10.0, "systemCpuRate": 20.0}})
+    card = grid.card("cpu")
+    assert card.sparkline.values == [10.0]
+    assert card.sparkline.isHidden()
+    grid.update_metric("cpu", {"values": {"appCpuRate": 30.0, "systemCpuRate": 40.0}})
+    assert card.sparkline.values == [10.0, 30.0]
+    assert not card.sparkline.isHidden()
+    grid.update_metric(
+        "gpu_stats",
+        {"values": {"data": {"gpu_util": 42.0, "gpu_clock": 500}}},
+    )
+    gpu_card = grid.card("gpu_stats")
+    assert gpu_card.sparkline.values == [42.0]
+    grid.reset_history()
+    assert card.sparkline.values == []
+    assert card.sparkline.isHidden()
+    assert gpu_card.sparkline.values == []
+    card.close()
+    gpu_card.close()
+    grid.close()

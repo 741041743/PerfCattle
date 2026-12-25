@@ -1,16 +1,103 @@
 """Single live metric card (Tabler-style avatar + value)."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QSizePolicy,
     QVBoxLayout,
+    QWidget,
 )
 
 from perfcattle.desktop.theme import COLORS
+
+
+class Sparkline(QWidget):
+    """Tiny trend line embedded in a metric card (last 60 samples)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("metricSparkline")
+        self.setFixedHeight(18)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._values = []
+        self._color = QColor(COLORS["primary"])
+        self.setVisible(False)
+
+    @property
+    def values(self):
+        return list(self._values)
+
+    def set_color(self, color):
+        self._color = QColor(color)
+        self.update()
+
+    def set_values(self, values):
+        cleaned = []
+        for value in values or []:
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if number == number and number not in (float("inf"), float("-inf")):
+                cleaned.append(number)
+        self._values = cleaned[-60:]
+        self.setVisible(len(self._values) >= 2)
+        self.update()
+
+    def paintEvent(self, event):  # noqa: N802 - Qt override
+        if len(self._values) < 2:
+            return
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            width = max(1.0, float(self.width()))
+            height = max(1.0, float(self.height()))
+            top = 1.0
+            bottom = height - 1.0
+            values = self._values
+            low = min(values)
+            high = max(values)
+            span = high - low
+            if span <= 0:
+                span = 1.0
+                low = high - 0.5
+            step = width / float(len(values) - 1)
+
+            def point(index, value):
+                x = index * step
+                y = bottom - (value - low) / span * (bottom - top)
+                return QPointF(x, y)
+
+            points = [point(index, value) for index, value in enumerate(values)]
+            area = QPainterPath()
+            area.moveTo(points[0].x(), bottom)
+            for item in points:
+                area.lineTo(item)
+            area.lineTo(points[-1].x(), bottom)
+            area.closeSubpath()
+            fill = QColor(self._color)
+            fill.setAlpha(30)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(fill)
+            painter.drawPath(area)
+
+            line = QPainterPath()
+            line.moveTo(points[0])
+            for item in points[1:]:
+                line.lineTo(item)
+            pen = QPen(self._color)
+            pen.setWidthF(1.6)
+            pen.setJoinStyle(Qt.RoundJoin)
+            pen.setCapStyle(Qt.RoundCap)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(line)
+        finally:
+            painter.end()
 
 
 def _format_scalar(value):
@@ -84,6 +171,8 @@ class MetricCard(QFrame):
         text_col.addWidget(self.title_label)
         text_col.addWidget(self.value_label)
         text_col.addWidget(self.subtitle_label)
+        self.sparkline = Sparkline(self)
+        text_col.addWidget(self.sparkline)
         layout.addLayout(text_col, 1)
 
         self.set_badge(self._default_glyph(), COLORS["primary"])
@@ -101,6 +190,15 @@ class MetricCard(QFrame):
             "background: {color}; color: #ffffff; border-radius: 10px; "
             "font-size: 11px; font-weight: bold;".format(color=color)
         )
+        if hasattr(self, "sparkline"):
+            self.sparkline.set_color(color)
+
+    def set_history(self, values):
+        """Update the trend sparkline with recent numeric samples."""
+        self.sparkline.set_values(values)
+
+    def clear_history(self):
+        self.sparkline.set_values([])
 
     @property
     def title(self):

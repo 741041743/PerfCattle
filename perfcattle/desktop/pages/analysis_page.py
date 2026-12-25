@@ -111,6 +111,7 @@ class AnalysisPage(QWidget):
         self.current_report = None
         self.current_overview = []
         self.stats = {}
+        self._pending_scene = None
 
         self._build_ui()
         self._connect_controls()
@@ -310,9 +311,26 @@ class AnalysisPage(QWidget):
     def select_scene(self, scene):
         index = self.scene_combo.findData(str(scene))
         if index >= 0:
-            self.scene_combo.setCurrentIndex(index)
+            if index == self.scene_combo.currentIndex():
+                self.load_scene(str(scene))
+            else:
+                self.scene_combo.setCurrentIndex(index)
             return True
         return False
+
+    def open_scene(self, scene):
+        """Select and load ``scene`` (reloading the list when necessary)."""
+        scene = str(scene or "").strip()
+        if not scene or self._closed:
+            return
+        self._pending_scene = scene
+        if self.select_scene(scene):
+            self._pending_scene = None
+            return
+        if self._loaded:
+            self.reload()
+        else:
+            self.ensure_loaded()
 
     def current_metric_key(self):
         key = self.metric_combo.currentData()
@@ -353,7 +371,8 @@ class AnalysisPage(QWidget):
             return
         reports = list(payload or [])
         self.reports = reports
-        previous = self.selected_scene()
+        previous = self._pending_scene or self.selected_scene()
+        self._pending_scene = None
         self._syncing = True
         self.scene_combo.blockSignals(True)
         try:

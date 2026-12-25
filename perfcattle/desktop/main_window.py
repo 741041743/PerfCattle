@@ -156,12 +156,21 @@ class MainWindow(QMainWindow):
         self.reports_page.reportExported.connect(self._on_report_exported)
         self.report_detail_page.backRequested.connect(self._show_reports_list)
         self.report_detail_page.reportExported.connect(self._on_report_exported)
+        self.report_detail_page.analyzeRequested.connect(
+            self._open_analysis_for_scene
+        )
         self.live_page.openSettingsRequested.connect(
             lambda: self.nav_list.setCurrentRow(4)
         )
         self.settings_page.settingsSaved.connect(
             self.live_page.apply_saved_settings
         )
+
+    def _open_analysis_for_scene(self, scene):
+        # Queue the scene before switching so the initial report list load
+        # selects it without triggering a second reload.
+        self.analysis_page.open_scene(scene)
+        self.nav_list.setCurrentRow(2)
 
     def _on_nav_changed(self, row):
         if row < 0:

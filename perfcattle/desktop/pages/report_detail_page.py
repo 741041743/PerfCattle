@@ -38,6 +38,7 @@ from perfcattle.desktop.widgets.capture_detail import (
     load_capture,
 )
 from perfcattle.desktop.widgets.log_panel import LogPanel
+from perfcattle.desktop.widgets.summary_strip import SummaryStrip
 from perfcattle.desktop.workers import ServiceWorker, format_exception
 
 _CAPTURE_KIND_TITLES = {
@@ -69,6 +70,7 @@ class ReportDetailPage(QWidget):
 
     backRequested = Signal()
     reportExported = Signal(str)
+    analyzeRequested = Signal(str)
 
     def __init__(
         self,
@@ -123,6 +125,14 @@ class ReportDetailPage(QWidget):
         )
         self.export_html_button.setObjectName("exportHtmlButton")
         set_variant(self.export_html_button, "primary")
+        self.analyze_button = QPushButton(
+            icons.icon("analysis", COLORS["text_secondary"], 15),
+            "分析曲线",
+            self,
+        )
+        self.analyze_button.setObjectName("reportAnalyzeButton")
+        self.analyze_button.setToolTip("在分析页查看该报告的曲线与日志结构")
+        self.analyze_button.setEnabled(False)
         self.open_folder_button = QPushButton(
             icons.icon("folder", COLORS["text_secondary"], 15), "打开目录", self
         )
@@ -130,6 +140,7 @@ class ReportDetailPage(QWidget):
         top.addWidget(self.back_button)
         top.addStretch(1)
         top.addWidget(self.status_label)
+        top.addWidget(self.analyze_button)
         top.addWidget(self.export_html_button)
         top.addWidget(self.open_folder_button)
         root.addLayout(top)
@@ -142,6 +153,9 @@ class ReportDetailPage(QWidget):
         self.meta_label.setObjectName("reportMetaLabel")
         self.meta_label.setWordWrap(True)
         root.addWidget(self.meta_label)
+
+        self.summary_strip = SummaryStrip(self)
+        root.addWidget(self.summary_strip)
 
         self.splitter = QSplitter(Qt.Horizontal, self)
         self.splitter.setObjectName("reportDetailSplitter")
@@ -195,6 +209,14 @@ class ReportDetailPage(QWidget):
         self.export_html_button.clicked.connect(lambda: self.export_html())
         self.open_folder_button.clicked.connect(lambda: self.open_folder())
         self.capture_list.currentRowChanged.connect(self._on_capture_selected)
+        self.analyze_button.clicked.connect(self._emit_analyze)
+
+    def _emit_analyze(self):
+        if self.report is None:
+            return
+        scene = str(_field(self.report, "scene", "") or "").strip()
+        if scene:
+            self.analyzeRequested.emit(scene)
 
     # ---------------------------------------------------------------- helpers
 
@@ -268,6 +290,8 @@ class ReportDetailPage(QWidget):
         if report is None:
             self.title_label.setText("未加载报告")
             self.meta_label.setText("")
+            self.summary_strip.set_report(None)
+            self.analyze_button.setEnabled(False)
             self._populate_logs({})
             self._populate_captures([])
             self.capture_detail.clear()
@@ -310,6 +334,8 @@ class ReportDetailPage(QWidget):
         ]
         parts.append("时间范围: {}".format(range_text))
         self.meta_label.setText("  |  ".join(parts))
+        self.summary_strip.set_report(report)
+        self.analyze_button.setEnabled(bool(str(_field(report, "scene", "") or "").strip()))
 
         self._populate_logs(_field(report, "logs", {}) or {})
         self._populate_captures(_field(report, "captures", []) or [])

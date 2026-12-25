@@ -128,6 +128,86 @@ def _thermal_celsius(raw):
     return celsius
 
 
+def _trend_value(name, values):
+    """Extract one numeric value for the card's inline sparkline."""
+    if not isinstance(values, dict):
+        return None
+    if name == "cpu":
+        return _number(values.get("appCpuRate"))
+    if name == "cpu_core":
+        cores = values.get("coreCpuRate") or []
+        numbers = [
+            number
+            for number in (_number(item) for item in cores)
+            if number is not None
+        ]
+        return sum(numbers) / len(numbers) if numbers else None
+    if name == "memory":
+        return _number(values.get("totalPass"))
+    if name == "memory_detail":
+        detail = values.get("memory_detail")
+        detail = detail if isinstance(detail, dict) else {}
+        value = detail.get("private_pss")
+        if value is None:
+            value = detail.get("java_heap")
+        return _number(value)
+    if name == "fps":
+        return _number(values.get("fps"))
+    if name == "gpu":
+        return _number(values.get("gpu"))
+    if name == "gpu_stats":
+        data = values.get("data")
+        data = data if isinstance(data, dict) else values
+        return _number(data.get("gpu_util"))
+    if name == "network":
+        up = _number(values.get("upflow"))
+        down = _number(values.get("downflow"))
+        numbers = [value for value in (up, down) if value is not None]
+        return sum(numbers) if numbers else None
+    if name == "battery":
+        if "level" in values:
+            return _number(values.get("level"))
+        return _number(values.get("temperature"))
+    if name == "disk":
+        used = _number(values.get("used"))
+        return used / 1024.0 if used is not None else None
+    if name == "file_io":
+        read = _number(values.get("read"))
+        write = _number(values.get("write"))
+        numbers = [value for value in (read, write) if value is not None]
+        return sum(numbers) if numbers else None
+    if name == "thermal":
+        sensors = values.get("sensors") or []
+        readings = []
+        for sensor in sensors:
+            if not isinstance(sensor, dict):
+                continue
+            celsius = _thermal_celsius(sensor.get("temp"))
+            if celsius is None:
+                celsius = _thermal_celsius(sensor.get("celsius"))
+            if celsius is not None:
+                readings.append(celsius)
+        return max(readings) if readings else None
+    if name == "energy":
+        value = values.get("value")
+        if isinstance(value, dict):
+            numbers = [
+                number
+                for number in (_number(item) for item in value.values())
+                if number is not None
+            ]
+            return sum(numbers) if numbers else None
+        if isinstance(value, (list, tuple)):
+            numbers = [
+                number
+                for number in (_number(item) for item in value)
+                if number is not None
+            ]
+            return sum(numbers) if numbers else None
+        return _number(value)
+    return _number(values.get("value"))
+
+
 def format_metric(name, values):
     """Return ``(value_text, unit, subtitle)`` for one metric payload's values."""
     values = values if isinstance(values, dict) else {}
@@ -302,6 +382,7 @@ class MetricGrid(QWidget):
         self.cards = {}
         self._order = []
         self._columns = self.COLUMNS
+        self._history = {}
         self.placeholder = QLabel("等待采集数据…", self)
         self.placeholder.setObjectName("metricPlaceholder")
         self.placeholder.setAlignment(Qt.AlignCenter)
@@ -401,4 +482,17 @@ class MetricGrid(QWidget):
             self.placeholder.hide()
         value, unit, subtitle = format_metric(name, values)
         card.set_value(value, unit, subtitle=subtitle)
+        number = _trend_value(name, values)
+        if number is not None:
+            history = self._history.setdefault(name, [])
+            history.append(number)
+            if len(history) > 60:
+                del history[:-60]
+            card.set_history(history)
         return card
+
+    def reset_history(self):
+        """Clear all inline trend lines (called when a new capture starts)."""
+        self._history = {}
+        for card in self.cards.values():
+            card.clear_history()
