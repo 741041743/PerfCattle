@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from perfcattle.desktop import icons
+from perfcattle.desktop.model_utils import field as _field, format_size as _fmt_size
 from perfcattle.desktop.series_data import (
     METRIC_SPECS,
     extract_metric,
@@ -45,27 +46,6 @@ from perfcattle.report.captures import capture_path, frame_summary
 
 _KIND_TITLES = {"frame": "帧调试器", "memory": "内存快照", "other": "其他"}
 
-
-def _fmt_size(size):
-    try:
-        number = float(size or 0)
-    except (TypeError, ValueError):
-        return "--"
-    if number >= 1024 * 1024:
-        return "{:.1f} MB".format(number / (1024 ** 2))
-    if number >= 1024:
-        return "{:.1f} KB".format(number / 1024.0)
-    return "{:.0f} B".format(number)
-
-
-def _field(obj, name, default=""):
-    if obj is None:
-        return default
-    if isinstance(obj, dict):
-        value = obj.get(name, default)
-    else:
-        value = getattr(obj, name, default)
-    return default if value is None else value
 
 
 def _capture_overview(report):

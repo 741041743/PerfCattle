@@ -287,6 +287,22 @@ class DesktopService(QObject):
         self._require_open("load_unity_capture")
         return self._core.load_unity_capture(scene, name)
 
+    def export_unity_helper(self, destination):
+        self._require_open("export_unity_helper")
+        return self._core.export_unity_helper(destination)
+
+    def ios_dependencies_check(self, device):
+        self._require_open("ios_dependencies_check")
+        return self._core.ios_dependencies_check(device)
+
+    def ios_dependencies_status(self, profile):
+        self._require_open("ios_dependencies_status")
+        return self._core.ios_dependencies_status(profile)
+
+    def ios_dependencies_install(self, profile):
+        self._require_open("ios_dependencies_install")
+        return self._core.ios_dependencies_install(profile)
+
     def capture_unity_frame(self, frames=1, timeout=10):
         self._require_open("capture_unity_frame")
         return self._core.capture_unity_frame(frames=frames, timeout=timeout)

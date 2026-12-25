@@ -2382,6 +2382,103 @@ def test_list_ios_processes_includes_start_times(tmp_path):
     ]
 
 
+def test_export_unity_helper_writes_zip(tmp_path):
+    import zipfile
+
+    service, _, _, _ = make_service(tmp_path)
+    destination = tmp_path / "helper" / "unity.zip"
+    result = service.export_unity_helper(str(destination))
+    assert result["status"] == 1
+    assert result["path"] == str(destination)
+    assert result["bytes"] > 0
+    with zipfile.ZipFile(destination) as bundle:
+        names = set(bundle.namelist())
+    assert "PerfCattleCapture.cs" in names
+    assert "PerfCattleCaptureRunner.cs" in names
+    with pytest.raises(ValueError):
+        service.export_unity_helper("")
+
+
+def test_ios_dependencies_facade_check_status_install(tmp_path, monkeypatch):
+    ios_deps_module = importlib.import_module("perfcattle.service.ios_dependencies")
+
+    class FakeManager:
+        def __init__(self, profile):
+            self.profile = profile
+            self.calls = []
+            self.state = "missing"
+
+        def check(self):
+            self.calls.append(("check",))
+            self.state = "ready"
+            return self.snapshot()
+
+        def snapshot(self):
+            return {
+                "state": self.state,
+                "error": "",
+                "profile": self.profile,
+                "packages": {},
+                "source": "test",
+                "environment": "env",
+                "collection_supported": True,
+            }
+
+        def start(self):
+            self.calls.append(("start",))
+            self.state = "creating"
+            return self.snapshot()
+
+        def log_tail(self):
+            return "install log"
+
+    managers = {
+        "legacy": FakeManager("legacy"),
+        "modern": FakeManager("modern"),
+    }
+    monkeypatch.setattr(
+        ios_deps_module,
+        "ios_dependencies",
+        managers,
+    )
+    monkeypatch.setattr(
+        ios_deps_module.IOSDependencies,
+        "device_version",
+        staticmethod(lambda device, timeout=12: "17.5"),
+    )
+    service, _, _, _ = make_service(tmp_path)
+
+    checked = service.ios_dependencies_check("udid-1")
+    assert checked["status"] == 1
+    assert checked["ios_version"] == "17.5"
+    assert checked["profile"] == "modern"
+    assert checked["state"] == "ready"
+    assert managers["modern"].calls == [("check",)]
+
+    status = service.ios_dependencies_status("modern")
+    assert status["status"] == 1
+    assert status["state"] == "ready"
+    assert status["log"] == "install log"
+
+    started = service.ios_dependencies_install("modern")
+    assert started["status"] == 1
+    assert started["state"] == "creating"
+    assert managers["modern"].calls[-1] == ("start",)
+
+    missing = service.ios_dependencies_status("unknown")
+    assert missing["status"] == 0
+    assert "Unknown" in missing["msg"]
+    assert service.ios_dependencies_check("")["status"] == 0
+    monkeypatch.setattr(
+        ios_deps_module.IOSDependencies,
+        "device_version",
+        staticmethod(lambda device, timeout=12: "16.7"),
+    )
+    legacy = service.ios_dependencies_check("udid-1")
+    assert legacy["profile"] == "legacy"
+    assert managers["legacy"].calls == [("check",)]
+
+
 def test_import_application_without_flask():
     code = (
         "import sys; import perfcattle.application.service; "

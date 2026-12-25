@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from perfcattle.application.models import ReportData
 from perfcattle.desktop import icons
+from perfcattle.desktop.model_utils import field as _field, format_size as _fmt_size
 from perfcattle.desktop.file_actions import open_in_file_manager
 from perfcattle.desktop.series_data import log_point_counts
 from perfcattle.desktop.theme import (
@@ -47,18 +48,6 @@ _CAPTURE_KIND_TITLES = {
 }
 
 
-def _fmt_size(size):
-    try:
-        number = float(size)
-    except (TypeError, ValueError):
-        return "--"
-    if number >= 1024 * 1024:
-        return "{:.1f} MB".format(number / (1024 ** 2))
-    if number >= 1024:
-        return "{:.1f} KB".format(number / 1024.0)
-    return "{:.0f} B".format(number)
-
-
 def _as_report(report):
     if isinstance(report, ReportData):
         return report
@@ -73,16 +62,6 @@ def _as_report(report):
             time_range=dict(report.get("time_range") or {}),
         )
     return report
-
-
-def _field(obj, name, default=""):
-    if obj is None:
-        return default
-    if isinstance(obj, dict):
-        value = obj.get(name, default)
-    else:
-        value = getattr(obj, name, default)
-    return default if value is None else value
 
 
 class ReportDetailPage(QWidget):

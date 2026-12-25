@@ -5,7 +5,7 @@ import json
 import threading
 
 from logzero import logger
-from PySide6.QtCore import QThreadPool, QTimer, Qt
+from PySide6.QtCore import QThreadPool, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -90,6 +91,26 @@ METRIC_SETTING_KEYS = (
 
 UNITY_CONNECT_TIMEOUT_SECONDS = 15.0
 
+#: Settings enabled by default (matches the original web UI switches).
+DEFAULT_ENABLED_SETTING_KEYS = frozenset({
+    "collectCpu",
+    "collectMemory",
+    "collectNetwork",
+    "collectNetworkWifi",
+    "collectFileIO",
+    "collectFps",
+    "collectFpsSurfaceView",
+    "collectGpu",
+})
+
+
+def _effective_metric_toggles(settings):
+    """Return ``{metric_name: enabled}`` derived from persisted settings."""
+    return {
+        metric: _setting_enabled(settings, key, key in DEFAULT_ENABLED_SETTING_KEYS)
+        for metric, key in METRIC_SETTING_KEYS
+    }
+
 
 def _setting_enabled(settings, key, default=False):
     value = settings.get(key) if isinstance(settings, dict) else None
@@ -128,6 +149,8 @@ class LivePage(QWidget):
     capture progress, report completion) are likewise delivered via the
     bridge's ``eventReceived`` signal.
     """
+
+    openSettingsRequested = Signal()
 
     def __init__(self, service, parent=None):
         super().__init__(parent)
@@ -170,6 +193,13 @@ class LivePage(QWidget):
         self._unity_areas = None
         self._thresholds = {}
         self._pending_unity_request = False
+        self._devices_auto_refreshed = False
+        self._ios_deps_in_flight = False
+        self._ios_deps_installing = False
+        self._ios_deps_last_device = ""
+        self._ios_deps_profile = ""
+        self._ios_deps_state = "unknown"
+        self._ios_deps_version = ""
         self._ios_process_rows = {}
         self._active_duration_ms = 0
         self._capture_dialogs = []
@@ -179,12 +209,17 @@ class LivePage(QWidget):
         self._unity_stats_timer = QTimer(self)
         self._unity_stats_timer.setInterval(1000)
         self._unity_stats_timer.timeout.connect(self._poll_unity_stats)
+        self._ios_deps_poll_timer = QTimer(self)
+        self._ios_deps_poll_timer.setInterval(1500)
+        self._ios_deps_poll_timer.timeout.connect(self._poll_ios_deps_status)
 
         self._build_ui()
         self._connect_controls()
         self._connect_service()
+        self._apply_initial_platform()
         self._load_unity_settings()
         self._update_unity_controls()
+        self._update_ios_deps_controls()
         self._set_running(False)
         self._set_status("就绪")
 
@@ -313,13 +348,43 @@ class LivePage(QWidget):
         self.metrics_summary_label = QLabel("", target_card)
         self.metrics_summary_label.setObjectName("metricsSummaryLabel")
         self.metrics_summary_label.setProperty("role", "sectionSubtitle")
+        self.metrics_config_button = QPushButton("配置指标", target_card)
+        self.metrics_config_button.setObjectName("metricsConfigButton")
+        set_variant(self.metrics_config_button, "link")
+        self.metrics_config_button.setToolTip("打开设置页配置采集指标与告警阈值")
+        self.metrics_config_button.clicked.connect(
+            self.openSettingsRequested.emit
+        )
         status_row = QHBoxLayout()
         status_row.setContentsMargins(0, 0, 0, 0)
         status_row.setSpacing(8)
         status_row.addWidget(self.process_status_label)
         status_row.addStretch(1)
         status_row.addWidget(self.metrics_summary_label)
+        status_row.addWidget(self.metrics_config_button)
         card_layout.addLayout(status_row)
+
+        self.ios_deps_container = QWidget(target_card)
+        self.ios_deps_container.setObjectName("iosDepsRow")
+        ios_deps_layout = QHBoxLayout(self.ios_deps_container)
+        ios_deps_layout.setContentsMargins(0, 0, 0, 0)
+        ios_deps_layout.setSpacing(8)
+        self.ios_deps_label = QLabel("", self.ios_deps_container)
+        self.ios_deps_label.setObjectName("iosDepsStatusLabel")
+        self.ios_deps_label.setProperty("role", "sectionSubtitle")
+        self.ios_deps_label.setWordWrap(True)
+        self.ios_deps_button = QPushButton(
+            "检查 iOS 依赖", self.ios_deps_container
+        )
+        self.ios_deps_button.setObjectName("iosDepsButton")
+        self.ios_deps_button.setToolTip(
+            "检查或安装 iOS 17+ 现代采集所需的隔离 Python 依赖环境"
+        )
+        self.ios_deps_button.clicked.connect(self._on_ios_deps_button_clicked)
+        ios_deps_layout.addWidget(self.ios_deps_label, 1)
+        ios_deps_layout.addWidget(self.ios_deps_button)
+        self.ios_deps_container.setVisible(False)
+        card_layout.addWidget(self.ios_deps_container)
 
         card_layout.addWidget(hline(target_card))
 
@@ -395,6 +460,15 @@ class LivePage(QWidget):
             self.unity_card,
         )
         self.unity_options_button.setObjectName("unityOptionsButton")
+        self.unity_helper_button = QPushButton(
+            icons.icon("save", COLORS["text_secondary"], 15),
+            "采集脚本",
+            self.unity_card,
+        )
+        self.unity_helper_button.setObjectName("unityHelperButton")
+        self.unity_helper_button.setToolTip(
+            "下载可选的 Unity Helper 脚本 ZIP（Protocol 模式无需安装）"
+        )
         self.unity_snapshot_button = QPushButton(
             icons.icon("monitor", COLORS["text_secondary"], 15),
             "MemoryProfiler 抓取",
@@ -407,6 +481,7 @@ class LivePage(QWidget):
         unity_row1.addWidget(self.unity_switch)
         unity_row1.addWidget(self.unity_versions_label)
         unity_row1.addStretch(1)
+        unity_row1.addWidget(self.unity_helper_button)
         unity_row1.addWidget(self.unity_options_button)
         unity_row1.addWidget(self.unity_snapshot_button)
         unity_layout.addLayout(unity_row1)
@@ -470,24 +545,29 @@ class LivePage(QWidget):
         self.unity_stats_panel.setVisible(False)
         unity_layout.addWidget(self.unity_stats_panel)
 
-        unity_layout.addWidget(hline(self.unity_card))
+        self.unity_captures_container = QWidget(self.unity_card)
+        self.unity_captures_container.setObjectName("unityCapturesContainer")
+        captures_layout = QVBoxLayout(self.unity_captures_container)
+        captures_layout.setContentsMargins(0, 0, 0, 0)
+        captures_layout.setSpacing(6)
+        captures_layout.addWidget(hline(self.unity_captures_container))
         self.unity_captures_refresh_button = QPushButton(
             icons.icon("refresh", COLORS["text_secondary"], 15),
             "刷新",
-            self.unity_card,
+            self.unity_captures_container,
         )
         self.unity_captures_refresh_button.setObjectName(
             "unityCapturesRefreshButton"
         )
-        unity_layout.addWidget(
+        captures_layout.addWidget(
             section_header(
                 "抓取记录",
                 "MemoryProfiler 快照与 FrameDebugger 渲染帧，双击查看详情",
                 right_widget=self.unity_captures_refresh_button,
-                parent=self.unity_card,
+                parent=self.unity_captures_container,
             )
         )
-        self.unity_capture_list = QListWidget(self.unity_card)
+        self.unity_capture_list = QListWidget(self.unity_captures_container)
         self.unity_capture_list.setObjectName("unityCaptureList")
         self.unity_capture_list.setMaximumHeight(120)
         self.unity_capture_list.setWordWrap(True)
@@ -496,11 +576,12 @@ class LivePage(QWidget):
         )
         self.unity_capture_empty_label = QLabel(
             "暂无抓取记录；连接 Unity 后可抓取内存快照或渲染帧",
-            self.unity_card,
+            self.unity_captures_container,
         )
         self.unity_capture_empty_label.setObjectName("unityCaptureEmpty")
-        unity_layout.addWidget(self.unity_capture_list)
-        unity_layout.addWidget(self.unity_capture_empty_label)
+        captures_layout.addWidget(self.unity_capture_list)
+        captures_layout.addWidget(self.unity_capture_empty_label)
+        unity_layout.addWidget(self.unity_captures_container)
         root.addWidget(self.unity_card)
 
         # --- desktop GPU capture card ---------------------------------------
@@ -605,6 +686,7 @@ class LivePage(QWidget):
         self.unity_button.clicked.connect(self.capture_unity_frame)
         self.unity_switch.toggled.connect(self._on_unity_switch_toggled)
         self.unity_options_button.clicked.connect(self._open_unity_options)
+        self.unity_helper_button.clicked.connect(self._download_unity_helper)
         self.unity_snapshot_button.clicked.connect(self._unity_snapshot)
         self.unity_captures_refresh_button.clicked.connect(
             self._refresh_unity_captures
@@ -690,22 +772,7 @@ class LivePage(QWidget):
     def _capture_options_from_settings(
         self, settings, platform, device, package, process
     ):
-        defaults = {
-            "collectCpu",
-            "collectMemory",
-            "collectNetwork",
-            "collectNetworkWifi",
-            "collectFileIO",
-            "collectFps",
-            "collectFpsSurfaceView",
-            "collectGpu",
-        }
-        metrics = {
-            metric: _setting_enabled(
-                settings, key, key in defaults
-            )
-            for metric, key in METRIC_SETTING_KEYS
-        }
+        metrics = _effective_metric_toggles(settings)
         options = CaptureOptions(
             platform=platform,
             device=device,
@@ -794,6 +861,9 @@ class LivePage(QWidget):
             ("memWarning", "memory"),
             ("fpsWarning", "fps"),
             ("gpuWarning", "gpu"),
+            ("netdataRecvWarning", "network_recv"),
+            ("netdataSendWarning", "network_send"),
+            ("betteryWarning", "battery"),
         ):
             try:
                 value = int(float(settings.get(key) or 0))
@@ -803,20 +873,12 @@ class LivePage(QWidget):
         self._thresholds = result
 
     def _update_metrics_summary(self, settings):
-        defaults = {
-            "collectCpu",
-            "collectMemory",
-            "collectNetwork",
-            "collectNetworkWifi",
-            "collectFileIO",
-            "collectFps",
-            "collectFpsSurfaceView",
-            "collectGpu",
-        }
-        titles = []
-        for metric, key in METRIC_SETTING_KEYS:
-            if _setting_enabled(settings, key, key in defaults):
-                titles.append(METRIC_TITLES.get(metric, metric))
+        toggles = _effective_metric_toggles(settings)
+        titles = [
+            METRIC_TITLES.get(metric, metric)
+            for metric, enabled in toggles.items()
+            if enabled
+        ]
         if _setting_enabled(settings, "collectUnity", False):
             titles.append("Unity")
         text = (
@@ -882,6 +944,35 @@ class LivePage(QWidget):
                 text = "GPU 使用率 {}% 超过告警阈值 {}%".format(
                     self._format_threshold(value), limit
                 )
+        elif name == "network":
+            recv_limit = limits.get("network_recv", 0)
+            send_limit = limits.get("network_send", 0)
+            down = self._value_number(values.get("downflow"))
+            up = self._value_number(values.get("upflow"))
+            parts = []
+            if recv_limit > 0 and down is not None and down >= recv_limit:
+                parts.append(
+                    "下行 {} KB 超过阈值 {} KB".format(
+                        self._format_threshold(down), recv_limit
+                    )
+                )
+            if send_limit > 0 and up is not None and up >= send_limit:
+                parts.append(
+                    "上行 {} KB 超过阈值 {} KB".format(
+                        self._format_threshold(up), send_limit
+                    )
+                )
+            if parts:
+                warning = True
+                text = "网络流量告警: {}".format("；".join(parts))
+        elif name == "battery":
+            limit = limits.get("battery", 0)
+            value = self._value_number(values.get("level"))
+            if limit > 0 and value is not None and value <= limit:
+                warning = True
+                text = "电量 {}% 低于告警阈值 {}%".format(
+                    self._format_threshold(value), limit
+                )
         card.set_warning(warning, text)
 
     @staticmethod
@@ -898,6 +989,9 @@ class LivePage(QWidget):
         connected = bool(self._unity_connected)
         self.unity_switch.setEnabled(android)
         self.unity_options_button.setEnabled(android)
+        self.unity_helper_button.setEnabled(
+            android and self._service_supports("export_unity_helper")
+        )
         self.unity_snapshot_button.setEnabled(
             android
             and self._service_supports("unity_snapshot")
@@ -914,11 +1008,39 @@ class LivePage(QWidget):
         )
         if not android:
             self.unity_stats_panel.setVisible(False)
+        self._update_unity_capture_empty()
 
     def _update_unity_capture_empty(self):
         empty = self.unity_capture_list.count() == 0
         self.unity_capture_list.setVisible(not empty)
         self.unity_capture_empty_label.setVisible(empty)
+        if hasattr(self, "unity_captures_container"):
+            visible = (
+                self.current_platform() == "Android"
+                and (self.unity_switch.isChecked() or not empty)
+            )
+            self.unity_captures_container.setVisible(visible)
+
+    def _update_ios_deps_controls(self):
+        ios = self.current_platform() == "iOS"
+        if hasattr(self, "ios_deps_container"):
+            self.ios_deps_container.setVisible(ios)
+        if not ios:
+            try:
+                self._ios_deps_poll_timer.stop()
+            except Exception:
+                pass
+            return
+        capable = self._service_supports("ios_dependencies_check")
+        self.ios_deps_button.setEnabled(
+            capable
+            and not self._ios_deps_in_flight
+            and not self._ios_deps_installing
+        )
+        if not capable:
+            self.ios_deps_label.setText("当前服务不支持检查 iOS 依赖")
+        elif not self.ios_deps_label.text():
+            self.ios_deps_label.setText("尚未检查 iOS 采集依赖")
 
     def _start_unity_stats_timer(self):
         if (
@@ -936,11 +1058,57 @@ class LivePage(QWidget):
             pass
         self._unity_stats_in_flight = False
 
+    def _auto_refresh_devices(self):
+        if self._closed or self._service_closed():
+            return
+        if self.device_combo.count() == 0:
+            self.refresh_devices()
+
+    def _apply_initial_platform(self):
+        settings = self._read_settings()
+        platform = str(settings.get("platform") or "Android").strip()
+        if platform not in PLATFORMS or platform == self.current_platform():
+            return
+        blocked = self.platform_combo.blockSignals(True)
+        try:
+            self.platform_combo.setCurrentText(platform)
+        finally:
+            self.platform_combo.blockSignals(blocked)
+
+    def apply_saved_settings(self, _values=None):
+        """Reload settings saved from the Settings page into the live page."""
+        if self._closed:
+            return
+        settings = self._read_settings()
+        self._load_thresholds(settings)
+        self._update_metrics_summary(settings)
+        target_platform = str(settings.get("platform") or "").strip()
+        if (
+            target_platform in PLATFORMS
+            and target_platform != self.current_platform()
+            and not self._service_is_active()
+        ):
+            self.platform_combo.setCurrentText(target_platform)
+        old_checked = bool(self.unity_switch.isChecked())
+        new_enabled = _setting_enabled(settings, "collectUnity", False)
+        self._load_unity_settings()
+        if new_enabled != old_checked:
+            self._on_unity_switch_toggled(new_enabled)
+        else:
+            self._update_unity_controls()
+
     def showEvent(self, event):  # noqa: N802 - Qt override
         super().showEvent(event)
         if not self._closed:
             self._load_unity_settings()
             self._update_unity_controls()
+            self._update_ios_deps_controls()
+            if not self._devices_auto_refreshed and self.device_combo.count() == 0:
+                if self._service_supports("list_devices"):
+                    self._devices_auto_refreshed = True
+                    QTimer.singleShot(0, self._auto_refresh_devices)
+            if self.current_platform() == "iOS":
+                self._maybe_check_ios_dependencies()
             if self.unity_switch.isChecked() and self._unity_capable():
                 self._start_unity_stats_timer()
                 self._maybe_arm_unity()
@@ -1236,6 +1404,8 @@ class LivePage(QWidget):
         device = self.current_device()
         if device:
             self._start_device_flow(device, preserve_package=(device == previous))
+            if self.current_platform() == "iOS":
+                self._maybe_check_ios_dependencies()
 
     def _on_devices_error(self, message):
         self._set_status("获取设备失败")
@@ -1257,6 +1427,8 @@ class LivePage(QWidget):
         if self._syncing or self._closed:
             return
         self._start_device_flow(self.current_device())
+        if self.current_platform() == "iOS":
+            self._maybe_check_ios_dependencies()
 
     def _on_platform_changed(self, _text):
         if self._syncing or self._closed:
@@ -1292,6 +1464,9 @@ class LivePage(QWidget):
         elif self.unity_switch.isChecked():
             self._start_unity_stats_timer()
             self._maybe_arm_unity()
+        self._update_ios_deps_controls()
+        if self.current_platform() == "iOS":
+            self._maybe_check_ios_dependencies(force=True)
         self.refresh_devices()
 
     def refresh_packages(self):
@@ -1698,6 +1873,18 @@ class LivePage(QWidget):
             self._log("请选择或输入包名")
             self._set_status("请选择或输入包名")
             return
+        if platform == "iOS" and self._ios_deps_state in (
+            "missing",
+            "failed",
+            "creating",
+            "installing",
+            "verifying",
+        ):
+            self._log(
+                "[提示] iOS 依赖尚未就绪（{}），请先完成依赖检查/安装".format(
+                    self._ios_deps_state
+                )
+            )
 
         self._cancel_process_poll()
         self._remember_selection(package=package, process=process or "")
@@ -1964,6 +2151,264 @@ class LivePage(QWidget):
         self._update_unity_controls()
 
     # ------------------------------------------------------ unity session
+
+    def _download_unity_helper(self):
+        if self._reject_if_closed():
+            return
+        if not self._service_supports("export_unity_helper"):
+            self._log("[错误] 采集脚本导出不可用")
+            return
+        path, _selected = QFileDialog.getSaveFileName(
+            self,
+            "保存 Unity 采集脚本",
+            "perfcattle-unity-capture.zip",
+            "ZIP (*.zip)",
+        )
+        if not path:
+            return
+        self._log("导出 Unity 采集脚本: {}".format(path))
+        self._run_worker(
+            self._service.export_unity_helper,
+            args=(path,),
+            on_result=self._on_unity_helper_result,
+            on_error=lambda message: (
+                self._log("[错误] 导出采集脚本失败: {}".format(message))
+            ),
+        )
+
+    def _on_unity_helper_result(self, result):
+        if self._closed:
+            return
+        if isinstance(result, dict) and result.get("status", 1) == 0:
+            self._log(
+                "[错误] 导出采集脚本失败: {}".format(
+                    result.get("msg") or "unknown error"
+                )
+            )
+            return
+        path = (
+            result.get("path")
+            if isinstance(result, dict)
+            else str(result or "")
+        )
+        self._log("Unity 采集脚本已保存: {}".format(path or ""))
+        self._set_status("采集脚本已保存")
+
+    # ---------------------------------------------------- iOS dependencies
+
+    def _ios_deps_render(self, error=""):
+        state = self._ios_deps_state
+        version = self._ios_deps_version or "iOS"
+        profile = self._ios_deps_profile or "modern"
+        if state == "ready":
+            self.ios_deps_label.setText(
+                "{} 依赖已就绪（{}）".format(version, profile)
+            )
+            self.ios_deps_button.setText("重新检查")
+        elif state in ("creating", "installing", "verifying"):
+            self.ios_deps_label.setText(
+                "正在准备 {} 依赖（{} · {}）…".format(
+                    version, profile, state
+                )
+            )
+            self.ios_deps_button.setText("安装中…")
+        elif state in ("missing", "failed"):
+            suffix = "：{}".format(error) if error else ""
+            self.ios_deps_label.setText(
+                "{} 依赖未就绪（{} · {}）{}".format(
+                    version, profile, state, suffix
+                )
+            )
+            self.ios_deps_button.setText("安装依赖")
+        else:
+            self.ios_deps_label.setText("尚未检查 iOS 采集依赖")
+            self.ios_deps_button.setText("检查 iOS 依赖")
+
+    def _maybe_check_ios_dependencies(self, force=False):
+        ios = self.current_platform() == "iOS"
+        self._update_ios_deps_controls()
+        if not ios or self._closed:
+            return
+        if not self._service_supports("ios_dependencies_check"):
+            self.ios_deps_label.setText("当前服务不支持检查 iOS 依赖")
+            return
+        device = self.current_device()
+        if not device:
+            self.ios_deps_label.setText("选择设备后可检查 iOS 依赖")
+            return
+        if self._ios_deps_in_flight or self._ios_deps_installing:
+            return
+        if (
+            not force
+            and device == self._ios_deps_last_device
+            and self._ios_deps_state == "ready"
+        ):
+            return
+        self._ios_deps_last_device = device
+        self._ios_deps_in_flight = True
+        self.ios_deps_label.setText("正在检查 iOS 依赖…")
+        self.ios_deps_button.setEnabled(False)
+        self._run_worker(
+            self._service.ios_dependencies_check,
+            args=(device,),
+            on_result=self._on_ios_deps_check_result,
+            on_error=self._on_ios_deps_error,
+        )
+
+    def _on_ios_deps_check_result(self, result):
+        self._ios_deps_in_flight = False
+        if self._closed:
+            return
+        if isinstance(result, dict) and result.get("status") == 1:
+            self._ios_deps_version = str(result.get("ios_version") or "")
+            self._ios_deps_profile = str(result.get("profile") or "")
+            self._ios_deps_state = str(result.get("state") or "unknown")
+            self._ios_deps_render(result.get("error") or "")
+            if self._ios_deps_state in ("creating", "installing", "verifying"):
+                self._ios_deps_installing = True
+                if not self._ios_deps_poll_timer.isActive():
+                    self._ios_deps_poll_timer.start()
+        else:
+            message = (
+                result.get("msg") if isinstance(result, dict) else str(result)
+            )
+            self._ios_deps_state = "unknown"
+            self._ios_deps_profile = ""
+            self.ios_deps_label.setText(
+                "iOS 依赖检查失败: {}".format(message or "未知错误")
+            )
+            self.ios_deps_button.setText("重试检查")
+        self._update_ios_deps_controls()
+
+    def _on_ios_deps_button_clicked(self):
+        if self._closed or self._ios_deps_in_flight or self._ios_deps_installing:
+            return
+        if not self._service_supports("ios_dependencies_check"):
+            return
+        if (
+            self._ios_deps_state in ("ready", "unknown")
+            or not self._ios_deps_profile
+        ):
+            self._maybe_check_ios_dependencies(force=True)
+            return
+        if not self._service_supports("ios_dependencies_install"):
+            self._log("[错误] 当前服务不支持安装 iOS 依赖")
+            return
+        profile = self._ios_deps_profile
+        answer = QMessageBox.question(
+            self,
+            "安装 iOS 依赖",
+            "将从 PyPI 创建隔离 Python 环境并安装 iOS {} 采集依赖。\n"
+            "需要网络连接，是否继续？".format(profile),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        self._ios_deps_installing = True
+        self._ios_deps_state = "creating"
+        self.ios_deps_label.setText(
+            "正在安装 iOS 依赖（{}）…".format(profile)
+        )
+        self.ios_deps_button.setEnabled(False)
+        self._log("开始安装 iOS 依赖: {}".format(profile))
+        self._run_worker(
+            self._service.ios_dependencies_install,
+            args=(profile,),
+            on_result=self._on_ios_deps_install_result,
+            on_error=self._on_ios_deps_error,
+        )
+
+    def _on_ios_deps_install_result(self, result):
+        if self._closed:
+            return
+        if isinstance(result, dict) and result.get("status") == 1:
+            self._ios_deps_state = str(result.get("state") or "creating")
+            self._ios_deps_profile = str(
+                result.get("profile") or self._ios_deps_profile
+            )
+            self._ios_deps_render(result.get("error") or "")
+            if self._ios_deps_state in ("creating", "installing", "verifying"):
+                self._ios_deps_installing = True
+                if not self._ios_deps_poll_timer.isActive():
+                    self._ios_deps_poll_timer.start()
+            else:
+                self._ios_deps_installing = False
+        else:
+            message = (
+                result.get("msg") if isinstance(result, dict) else str(result)
+            ) or "unknown error"
+            self._ios_deps_installing = False
+            self._ios_deps_state = "failed"
+            self.ios_deps_label.setText(
+                "iOS 依赖安装失败: {}".format(message)
+            )
+            self.ios_deps_button.setText("重试安装")
+            self._log("[错误] iOS 依赖安装失败: {}".format(message))
+        self._update_ios_deps_controls()
+
+    def _poll_ios_deps_status(self):
+        if (
+            self._closed
+            or self.current_platform() != "iOS"
+            or not self._ios_deps_profile
+            or self._ios_deps_in_flight
+            or not self._service_supports("ios_dependencies_status")
+        ):
+            return
+        self._ios_deps_in_flight = True
+        profile = self._ios_deps_profile
+        self._run_worker(
+            self._service.ios_dependencies_status,
+            args=(profile,),
+            on_result=self._on_ios_deps_status_result,
+            on_error=self._on_ios_deps_error,
+        )
+
+    def _on_ios_deps_status_result(self, result):
+        self._ios_deps_in_flight = False
+        if self._closed:
+            return
+        if isinstance(result, dict) and result.get("status") == 1:
+            state = str(result.get("state") or "unknown")
+            self._ios_deps_state = state
+            if state not in ("creating", "installing", "verifying"):
+                self._ios_deps_installing = False
+                self._ios_deps_poll_timer.stop()
+                if state == "ready":
+                    self._log("iOS 依赖安装完成")
+                elif state == "failed":
+                    self._log(
+                        "[错误] iOS 依赖安装失败: {}".format(
+                            result.get("error") or "unknown error"
+                        )
+                    )
+            self._ios_deps_render(result.get("error") or "")
+        else:
+            message = (
+                result.get("msg") if isinstance(result, dict) else str(result)
+            )
+            self.ios_deps_label.setText(
+                "读取依赖状态失败: {}".format(message or "未知错误")
+            )
+        self._update_ios_deps_controls()
+
+    def _on_ios_deps_error(self, message):
+        self._ios_deps_in_flight = False
+        self._ios_deps_installing = False
+        try:
+            self._ios_deps_poll_timer.stop()
+        except Exception:
+            pass
+        if self._closed:
+            return
+        self._ios_deps_state = "failed"
+        self.ios_deps_label.setText(
+            "iOS 依赖操作失败: {}".format(message)
+        )
+        self.ios_deps_button.setText("重试")
+        self._log("[错误] iOS 依赖操作失败: {}".format(message))
+        self._update_ios_deps_controls()
 
     def _on_unity_switch_toggled(self, checked):
         if self._closed:
@@ -2946,6 +3391,10 @@ class LivePage(QWidget):
         self._cancel_process_poll()
         try:
             self._duration_timer.stop()
+        except Exception:
+            pass
+        try:
+            self._ios_deps_poll_timer.stop()
         except Exception:
             pass
         self._stop_unity_stats_timer()

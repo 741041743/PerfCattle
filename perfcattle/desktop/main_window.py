@@ -156,6 +156,12 @@ class MainWindow(QMainWindow):
         self.reports_page.reportExported.connect(self._on_report_exported)
         self.report_detail_page.backRequested.connect(self._show_reports_list)
         self.report_detail_page.reportExported.connect(self._on_report_exported)
+        self.live_page.openSettingsRequested.connect(
+            lambda: self.nav_list.setCurrentRow(4)
+        )
+        self.settings_page.settingsSaved.connect(
+            self.live_page.apply_saved_settings
+        )
 
     def _on_nav_changed(self, row):
         if row < 0:

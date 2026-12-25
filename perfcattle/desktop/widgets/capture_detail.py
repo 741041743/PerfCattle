@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from perfcattle.desktop.model_utils import format_int as _fmt_int
 from perfcattle.desktop.widgets.gpu_capture_detail import GpuCaptureDetail
 from perfcattle.gpu.schema import (
     CAPTURE_FORMAT,
@@ -31,14 +32,6 @@ from perfcattle.unity.frame_analysis import analyze_frame_debugger
 
 _MISSING = "--"
 
-
-def _fmt_int(value):
-    if value is None or isinstance(value, bool):
-        return _MISSING
-    try:
-        return str(int(value))
-    except (TypeError, ValueError):
-        return _MISSING
 
 
 def _fmt_bytes(value):

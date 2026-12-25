@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from perfcattle.desktop.model_utils import format_int as _fmt_int
 from perfcattle.gpu.schema import capture_thumbnail_info, summarize_capture
 from perfcattle.gpu.store import resolve_thumbnail_path
 
@@ -26,14 +27,6 @@ _THUMBNAIL_PLACEHOLDER = "无缩略图"
 _THUMBNAIL_MAX_WIDTH = 480
 _THUMBNAIL_MAX_HEIGHT = 220
 
-
-def _fmt_int(value):
-    if value is None or isinstance(value, bool):
-        return _MISSING
-    try:
-        return str(int(value))
-    except (TypeError, ValueError):
-        return _MISSING
 
 
 def _fmt_duration(value):

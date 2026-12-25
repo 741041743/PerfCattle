@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
+from perfcattle.desktop.model_utils import field as _field
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
@@ -14,16 +15,6 @@ from PySide6.QtWidgets import (
 
 COLUMNS = ("场景", "应用", "平台", "设备", "创建时间")
 SCENE_ROLE = Qt.UserRole + 1
-
-
-def _field(report, name, default=""):
-    if report is None:
-        return default
-    if isinstance(report, dict):
-        value = report.get(name, default)
-    else:
-        value = getattr(report, name, default)
-    return default if value is None else value
 
 
 class ReportTable(QWidget):

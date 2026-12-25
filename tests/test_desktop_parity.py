@@ -12,11 +12,14 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QObject, QThreadPool, Signal
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from perfcattle.application import DeviceInfo, ReportInfo, SessionInfo, TargetInfo
+from perfcattle.core.selection_cache import ApmSelectionCache
 from perfcattle.core.settings_cache import ApmSettingsCache
+from perfcattle.desktop.pages.compare_page import ComparePage
 from perfcattle.desktop.pages.live_page import LivePage
+from perfcattle.desktop.pages.settings_page import SettingsPage
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -291,6 +294,10 @@ class _UnityCore(_Core):
         self.unity_calls.append(("frame", frames, timeout))
         return dict(self.frame_result)
 
+    def export_unity_helper(self, destination):
+        self.unity_calls.append(("helper", destination))
+        return {"status": 1, "path": destination, "bytes": 100}
+
 
 class _Service(QObject):
     eventReceived = Signal(object)
@@ -399,6 +406,9 @@ def test_live_page_settings_drive_capture_options_duration_and_thresholds(
         memWarning=900,
         fpsWarning=30,
         gpuWarning=70,
+        netdataRecvWarning=50,
+        netdataSendWarning=10,
+        betteryWarning=20,
     )
     monkeypatch.setattr(
         ApmSettingsCache, "CACHE_PATH", str(tmp_path / "apm_settings.json")
@@ -410,7 +420,15 @@ def test_live_page_settings_drive_capture_options_duration_and_thresholds(
         summary = page.metrics_summary_label.text()
         assert "CPU" in summary and "GPU 状态" in summary
         assert "网络" not in summary
-        assert page._thresholds == {"cpu": 80, "memory": 900, "fps": 30, "gpu": 70}
+        assert page._thresholds == {
+            "cpu": 80,
+            "memory": 900,
+            "fps": 30,
+            "gpu": 70,
+            "network_recv": 50,
+            "network_send": 10,
+            "battery": 20,
+        }
 
         page._on_event(
             {
@@ -441,6 +459,27 @@ def test_live_page_settings_drive_capture_options_duration_and_thresholds(
             }
         )
         assert page.metric_grid.card("fps").warning is True
+        page._on_event(
+            {
+                "kind": "metric",
+                "payload": {
+                    "metric": "network",
+                    "values": {"upflow": 12.0, "downflow": 60.0},
+                },
+            }
+        )
+        network_card = page.metric_grid.card("network")
+        assert network_card.warning is True
+        assert "超过阈值" in network_card.toolTip()
+        page._on_event(
+            {
+                "kind": "metric",
+                "payload": {"metric": "battery", "values": {"level": 15.0}},
+            }
+        )
+        battery_card = page.metric_grid.card("battery")
+        assert battery_card.warning is True
+        assert "低于告警阈值" in battery_card.toolTip()
 
         page.start_capture()
         assert _wait_until(lambda: len(core.start_options) == 1)
@@ -652,5 +691,163 @@ def test_live_page_ios_selection_persists_targets_and_passes_process_start(
         assert _wait_until(lambda: len(core.start_options) == 1)
         assert core.start_options[0].process_start == "start-1"
         assert core.start_options[0].process == "7:com.demo.ios"
+    finally:
+        page.close()
+
+
+class _IOSDepsCore(_IOSCore):
+    def __init__(self):
+        super().__init__()
+        self.deps_check_calls = []
+        self.deps_install_calls = []
+        self.deps_state = "missing"
+
+    def ios_dependencies_check(self, device):
+        self.deps_check_calls.append(device)
+        return {
+            "status": 1,
+            "ios_version": "17.5",
+            "profile": "modern",
+            "state": self.deps_state,
+            "error": "",
+        }
+
+    def ios_dependencies_install(self, profile):
+        self.deps_install_calls.append(profile)
+        self.deps_state = "installing"
+        return {"status": 1, "state": "installing", "profile": profile}
+
+    def ios_dependencies_status(self, profile):
+        return {"status": 1, "state": "ready", "profile": profile}
+
+
+def test_live_page_ios_dependency_check_and_install_flow(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        ApmSettingsCache, "CACHE_PATH", str(tmp_path / "apm_settings.json")
+    )
+    ApmSettingsCache.save_all(_settings_values())
+    core = _IOSDepsCore()
+    page, service = _make_page(tmp_path, monkeypatch, core)
+    try:
+        page.platform_combo.setCurrentText("iOS")
+        assert _wait_until(
+            lambda: core.deps_check_calls
+            and "依赖未就绪" in page.ios_deps_label.text()
+        )
+        assert page.ios_deps_button.text() == "安装依赖"
+        assert page.ios_deps_container.isVisible() or not page.isVisible()
+
+        monkeypatch.setattr(
+            QMessageBox, "question", lambda *args, **kwargs: QMessageBox.Yes
+        )
+        page.ios_deps_button.click()
+        assert _wait_until(
+            lambda: core.deps_install_calls == ["modern"]
+            and "正在准备" in page.ios_deps_label.text()
+        )
+        page._poll_ios_deps_status()
+        assert _wait_until(
+            lambda: "依赖已就绪" in page.ios_deps_label.text()
+            and page.ios_deps_button.text() == "重新检查"
+        )
+    finally:
+        page.close()
+
+
+def test_live_page_unity_helper_download(tmp_path, monkeypatch):
+    core = _UnityCore(str(tmp_path))
+    monkeypatch.setattr(
+        ApmSettingsCache, "CACHE_PATH", str(tmp_path / "apm_settings.json")
+    )
+    ApmSettingsCache.save_all(_settings_values())
+    page, service = _make_page(tmp_path, monkeypatch, core)
+    try:
+        target = tmp_path / "helper.zip"
+        monkeypatch.setattr(
+            QFileDialog,
+            "getSaveFileName",
+            lambda *args, **kwargs: (str(target), "ZIP (*.zip)"),
+        )
+        page.unity_helper_button.click()
+        assert _wait_until(
+            lambda: ("helper", str(target)) in core.unity_calls
+            and "Unity 采集脚本已保存" in page.log_panel.text()
+        )
+    finally:
+        page.close()
+
+
+def test_settings_page_new_thresholds_and_select_all(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        ApmSettingsCache, "CACHE_PATH", str(tmp_path / "apm_settings.json")
+    )
+    monkeypatch.setattr(
+        ApmSelectionCache,
+        "CACHE_PATH",
+        str(tmp_path / "apm_selection.json"),
+    )
+    page = SettingsPage()
+    try:
+        page.net_recv_warning_spin.setValue(55)
+        page.net_send_warning_spin.setValue(15)
+        page.battery_warning_spin.setValue(25)
+        page._set_all_collect_checks(True)
+        assert all(check.isChecked() for check in page.collect_checks.values())
+        page._set_all_collect_checks(False)
+        assert not any(
+            check.isChecked() for check in page.collect_checks.values()
+        )
+        page.collect_checks["collectCpu"].setChecked(True)
+        assert page.save() is True
+        stored = json.loads(
+            (tmp_path / "apm_settings.json").read_text(encoding="utf-8")
+        )
+        assert stored["netdataRecvWarning"] == 55
+        assert stored["netdataSendWarning"] == 15
+        assert stored["betteryWarning"] == 25
+        assert stored["collectCpu"] == "1"
+        assert stored["collectGpu"] == "0"
+    finally:
+        page.close()
+
+
+def test_live_page_auto_refreshes_devices_on_first_show(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        ApmSettingsCache, "CACHE_PATH", str(tmp_path / "apm_settings.json")
+    )
+    ApmSettingsCache.save_all(_settings_values(platform="iOS"))
+    core = _Core()
+    page = LivePage(_Service(core))
+    try:
+        assert page.platform_combo.currentText() == "iOS"
+        page.show()
+        assert _wait_until(
+            lambda: page.device_combo.count() > 0
+            and page.package_combo.count() > 0
+        )
+    finally:
+        page.close()
+
+
+def test_compare_select_all_and_clear_buttons():
+    page = ComparePage(_Service(_Core()))
+    try:
+        reports = [
+            {"scene": "scene_{}".format(index), "app": "com.demo.game",
+             "platform": "Android", "devices": "serial-1",
+             "ctime": "2026-12-25-10-00-00"}
+            for index in range(10)
+        ]
+        page._populate_report_list(reports)
+        page.select_all_button.click()
+        selected = page._selected_scenes()
+        assert len(selected) == 8
+        assert selected == ["scene_{}".format(i) for i in range(8)]
+        assert "最多选择" in page.status_label.text()
+        page.clear_selection_button.click()
+        assert page._selected_scenes() == []
+        assert "已清空" in page.status_label.text()
     finally:
         page.close()

@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from perfcattle.desktop import icons
+from perfcattle.desktop.model_utils import field as _field
 from perfcattle.desktop.series_data import (
     METRIC_SPECS,
     extract_metric,
@@ -38,16 +39,6 @@ from perfcattle.desktop.theme import (
 from perfcattle.desktop.widgets.charts import LineChartWidget
 from perfcattle.desktop.widgets.log_panel import LogPanel
 from perfcattle.desktop.workers import ServiceWorker, format_exception
-
-
-def _field(obj, name, default=""):
-    if obj is None:
-        return default
-    if isinstance(obj, dict):
-        value = obj.get(name, default)
-    else:
-        value = getattr(obj, name, default)
-    return default if value is None else value
 
 
 class ComparePage(QWidget):
@@ -133,9 +124,22 @@ class ComparePage(QWidget):
 
         splitter = QSplitter(Qt.Horizontal, self)
         left_card = Card(splitter, margins=(12, 10, 12, 12), spacing=8)
+        left_header = QHBoxLayout()
+        left_header.setContentsMargins(0, 0, 0, 0)
+        left_header.setSpacing(6)
         left_title = QLabel("选择报告 (2-8)", left_card)
         left_title.setProperty("role", "sectionTitle")
-        left_card.layout().addWidget(left_title)
+        self.select_all_button = QPushButton("全选", left_card)
+        self.select_all_button.setObjectName("compareSelectAllButton")
+        set_variant(self.select_all_button, "link")
+        self.clear_selection_button = QPushButton("清空", left_card)
+        self.clear_selection_button.setObjectName("compareClearSelectionButton")
+        set_variant(self.clear_selection_button, "link")
+        left_header.addWidget(left_title)
+        left_header.addStretch(1)
+        left_header.addWidget(self.select_all_button)
+        left_header.addWidget(self.clear_selection_button)
+        left_card.layout().addLayout(left_header)
         self.report_list = QListWidget(left_card)
         self.report_list.setObjectName("compareReportList")
         self.report_list.setAlternatingRowColors(True)
@@ -192,6 +196,42 @@ class ComparePage(QWidget):
         self.compare_button.clicked.connect(lambda: self.compare())
         self.metric_combo.currentIndexChanged.connect(self._on_metric_changed)
         self.report_list.itemChanged.connect(self._on_item_changed)
+        self.select_all_button.clicked.connect(self._select_all_reports)
+        self.clear_selection_button.clicked.connect(
+            self._clear_report_selection
+        )
+
+    def _select_all_reports(self):
+        limit = 8
+        checked = 0
+        self._syncing = True
+        self.report_list.blockSignals(True)
+        try:
+            for row in range(self.report_list.count()):
+                item = self.report_list.item(row)
+                if item is None:
+                    continue
+                if checked < limit:
+                    item.setCheckState(Qt.Checked)
+                    checked += 1
+                else:
+                    item.setCheckState(Qt.Unchecked)
+        finally:
+            self.report_list.blockSignals(False)
+            self._syncing = False
+        total = self.report_list.count()
+        if total > limit:
+            message = "最多选择 {} 个报告，已选择前 {} 个".format(
+                limit, checked
+            )
+            self._set_status("最多选择 8 个报告")
+            self._log(message)
+        else:
+            self._set_status("已选择 {} 个报告".format(checked))
+
+    def _clear_report_selection(self):
+        self.set_scene_selection([])
+        self._set_status("已清空选择")
 
     # ---------------------------------------------------------------- helpers
 

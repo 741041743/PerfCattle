@@ -10,6 +10,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 
@@ -2356,6 +2357,105 @@ class PerfCattleService:
             "data": data,
             "report_dir": self._report_dir(),
         }
+
+    def export_unity_helper(self, destination):
+        """Write the optional Unity helper scripts ZIP to ``destination``."""
+        destination = str(destination or "").strip()
+        if not destination:
+            raise ValueError("destination is required")
+        import zipfile
+
+        package_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        repo_root = os.path.dirname(package_root)
+        assets_dir = os.path.join(package_root, "assets", "unity")
+        files = [
+            (os.path.join(assets_dir, name), name)
+            for name in (
+                "PerfCattleCapture.cs",
+                "PerfCattleCaptureRunner.cs",
+                "README.md",
+            )
+        ]
+        doc = os.path.join(repo_root, "docs", "UNITY_CAPTURE.md")
+        if os.path.isfile(doc):
+            files.append((doc, "UNITY_CAPTURE.md"))
+        target = os.path.abspath(os.path.expanduser(destination))
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as bundle:
+            for path, arcname in files:
+                if os.path.isfile(path):
+                    bundle.write(path, arcname)
+        return {
+            "status": 1,
+            "path": target,
+            "bytes": os.path.getsize(target),
+        }
+
+    # ---------------------------------------------------- iOS dependencies
+
+    def ios_dependencies_check(self, device):
+        device = str(device or "").strip()
+        if not device:
+            return {"status": 0, "msg": "device is required"}
+        if getattr(sys, "frozen", False):
+            return {
+                "status": 0,
+                "msg": "打包版无法创建 iOS 依赖运行环境；请使用源码环境或预先准备 .runtime",
+            }
+        try:
+            from perfcattle.service.ios_dependencies import (
+                IOSDependencies,
+                ios_dependencies,
+            )
+
+            version = IOSDependencies.device_version(device, timeout=12)
+            major = int(str(version).split(".")[0])
+            profile = "modern" if major >= 17 else "legacy"
+            manager = ios_dependencies.get(profile)
+            if manager is None:
+                return {"status": 0, "msg": "Unknown dependency profile."}
+            result = manager.check()
+            payload = {"status": 1, "ios_version": version, "profile": profile}
+            payload.update(result if isinstance(result, dict) else {})
+            return payload
+        except Exception as exc:
+            logger.debug("iOS dependency check failed: %s", exc)
+            return {"status": 0, "msg": str(exc)}
+
+    def ios_dependencies_status(self, profile):
+        try:
+            from perfcattle.service.ios_dependencies import ios_dependencies
+
+            manager = ios_dependencies.get(str(profile or ""))
+            if manager is None:
+                return {"status": 0, "msg": "Unknown dependency profile."}
+            payload = {"status": 1}
+            snapshot = manager.snapshot()
+            if isinstance(snapshot, dict):
+                payload.update(snapshot)
+            payload["log"] = manager.log_tail()
+            return payload
+        except Exception as exc:
+            logger.debug("iOS dependency status failed: %s", exc)
+            return {"status": 0, "msg": str(exc)}
+
+    def ios_dependencies_install(self, profile):
+        try:
+            from perfcattle.service.ios_dependencies import ios_dependencies
+
+            manager = ios_dependencies.get(str(profile or ""))
+            if manager is None:
+                return {"status": 0, "msg": "Unknown dependency profile."}
+            payload = {"status": 1}
+            snapshot = manager.start()
+            if isinstance(snapshot, dict):
+                payload.update(snapshot)
+            return payload
+        except Exception as exc:
+            logger.debug("iOS dependency install failed: %s", exc)
+            return {"status": 0, "msg": str(exc)}
 
     # -------------------------------------------------------------- gpu
 
