@@ -103,6 +103,9 @@ void STDMETHODCALLTYPE Hook_ClearRenderTargetView(
     return;
   }
   g_orig_clear_rtv(self, rtv, color);
+  if (d3d11_internal_call_suppressed()) {
+    return;
+  }
   try {
     global_d3d11_capture_state().record_clear_rtv(
         resource_id_for_pointer(rtv), color);
@@ -117,6 +120,9 @@ void STDMETHODCALLTYPE Hook_ClearDepthStencilView(
     return;
   }
   g_orig_clear_dsv(self, dsv, clear_flags, depth, stencil);
+  if (d3d11_internal_call_suppressed()) {
+    return;
+  }
   try {
     global_d3d11_capture_state().record_clear_dsv(
         resource_id_for_pointer(dsv), clear_flags, depth, stencil);
@@ -131,6 +137,9 @@ void STDMETHODCALLTYPE Hook_OMSetRenderTargets(
     return;
   }
   g_orig_om_set_render_targets(self, num_views, rtvs, dsv);
+  if (d3d11_internal_call_suppressed()) {
+    return;
+  }
   try {
     std::vector<uint32_t> ids;
     ids.reserve(num_views);
@@ -149,6 +158,9 @@ void STDMETHODCALLTYPE Hook_IASetInputLayout(ID3D11DeviceContext* self,
     return;
   }
   g_orig_ia_set_input_layout(self, layout);
+  if (d3d11_internal_call_suppressed()) {
+    return;
+  }
   try {
     global_d3d11_capture_state().bind_input_layout(
         resource_id_for_pointer(layout));
@@ -164,6 +176,9 @@ void STDMETHODCALLTYPE Hook_IASetVertexBuffers(
   }
   g_orig_ia_set_vertex_buffers(self, start_slot, num_buffers, buffers, strides,
                                offsets);
+  if (d3d11_internal_call_suppressed()) {
+    return;
+  }
   try {
     std::vector<D3D11VertexBufferBinding> bindings;
     bindings.reserve(num_buffers);
@@ -188,6 +203,9 @@ void STDMETHODCALLTYPE Hook_IASetIndexBuffer(ID3D11DeviceContext* self,
     return;
   }
   g_orig_ia_set_index_buffer(self, buffer, format, offset);
+  if (d3d11_internal_call_suppressed()) {
+    return;
+  }
   try {
     global_d3d11_capture_state().bind_index_buffer(
         resource_id_for_pointer(buffer), static_cast<uint32_t>(format), offset);
@@ -202,6 +220,9 @@ void STDMETHODCALLTYPE Hook_VSSetShader(
     return;
   }
   g_orig_vs_set_shader(self, shader, class_instances, num_class_instances);
+  if (d3d11_internal_call_suppressed()) {
+    return;
+  }
   try {
     global_d3d11_capture_state().bind_vertex_shader(
         resource_id_for_pointer(shader));
@@ -216,6 +237,9 @@ void STDMETHODCALLTYPE Hook_PSSetShader(
     return;
   }
   g_orig_ps_set_shader(self, shader, class_instances, num_class_instances);
+  if (d3d11_internal_call_suppressed()) {
+    return;
+  }
   try {
     global_d3d11_capture_state().bind_pixel_shader(
         resource_id_for_pointer(shader));
@@ -230,6 +254,9 @@ void STDMETHODCALLTYPE Hook_CSSetShader(
     return;
   }
   g_orig_cs_set_shader(self, shader, class_instances, num_class_instances);
+  if (d3d11_internal_call_suppressed()) {
+    return;
+  }
   try {
     global_d3d11_capture_state().bind_compute_shader(
         resource_id_for_pointer(shader));
@@ -244,6 +271,9 @@ void STDMETHODCALLTYPE Hook_PSSetShaderResources(
     return;
   }
   g_orig_ps_set_shader_resources(self, start_slot, num_views, views);
+  if (d3d11_internal_call_suppressed()) {
+    return;
+  }
   try {
     std::vector<uint32_t> ids;
     ids.reserve(num_views);
@@ -262,6 +292,9 @@ void STDMETHODCALLTYPE Hook_CSSetShaderResources(
     return;
   }
   g_orig_cs_set_shader_resources(self, start_slot, num_views, views);
+  if (d3d11_internal_call_suppressed()) {
+    return;
+  }
   try {
     std::vector<uint32_t> ids;
     ids.reserve(num_views);
@@ -279,6 +312,9 @@ void STDMETHODCALLTYPE Hook_Draw(ID3D11DeviceContext* self,
     return;
   }
   g_orig_draw(self, vertex_count, start_vertex);
+  if (d3d11_internal_call_suppressed()) {
+    return;
+  }
   try {
     global_d3d11_capture_state().record_draw(
         "Draw", vertex_count, 0u, start_vertex, 0u, 0, 1u, 0u);
@@ -293,6 +329,9 @@ void STDMETHODCALLTYPE Hook_DrawIndexed(ID3D11DeviceContext* self,
     return;
   }
   g_orig_draw_indexed(self, index_count, start_index, base_vertex);
+  if (d3d11_internal_call_suppressed()) {
+    return;
+  }
   try {
     global_d3d11_capture_state().record_draw(
         "DrawIndexed", 0u, index_count, 0u, start_index, base_vertex, 1u, 0u);
@@ -310,6 +349,9 @@ void STDMETHODCALLTYPE Hook_DrawInstanced(ID3D11DeviceContext* self,
   }
   g_orig_draw_instanced(self, vertex_count, instance_count, start_vertex,
                         start_instance);
+  if (d3d11_internal_call_suppressed()) {
+    return;
+  }
   try {
     global_d3d11_capture_state().record_draw("DrawInstanced", vertex_count, 0u,
                                              start_vertex, 0u, 0,
@@ -326,6 +368,9 @@ void STDMETHODCALLTYPE Hook_DrawIndexedInstanced(
   }
   g_orig_draw_indexed_instanced(self, index_count, instance_count, start_index,
                                 base_vertex, start_instance);
+  if (d3d11_internal_call_suppressed()) {
+    return;
+  }
   try {
     global_d3d11_capture_state().record_draw(
         "DrawIndexedInstanced", 0u, index_count, 0u, start_index, base_vertex,
@@ -340,6 +385,9 @@ void STDMETHODCALLTYPE Hook_Dispatch(ID3D11DeviceContext* self, UINT x, UINT y,
     return;
   }
   g_orig_dispatch(self, x, y, z);
+  if (d3d11_internal_call_suppressed()) {
+    return;
+  }
   try {
     global_d3d11_capture_state().record_dispatch("Dispatch", x, y, z);
   } catch (...) {
@@ -352,6 +400,9 @@ void STDMETHODCALLTYPE Hook_IASetPrimitiveTopology(
     return;
   }
   g_orig_ia_set_primitive_topology(self, topology);
+  if (d3d11_internal_call_suppressed()) {
+    return;
+  }
   try {
     global_d3d11_capture_state().bind_primitive_topology(
         static_cast<uint32_t>(topology));

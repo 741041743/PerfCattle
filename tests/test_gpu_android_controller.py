@@ -96,6 +96,7 @@ class FakeAdb:
         setting_delete_ignores=(),
         setting_put_ignores=(),
         prop_clear_ignores=(),
+        extra_files=None,
     ):
         self.serial = serial
         self.devices = devices if devices is not None else [serial]
@@ -116,6 +117,7 @@ class FakeAdb:
         })
         self.capture_document = capture_document if capture_document is not _DEFAULT else _document()
         self.pccap = pccap
+        self.extra_files = dict(extra_files or {})
         self.json_ready_after = json_ready_after
         self.json_poll_count = 0
         self.fail = fail or (lambda args, command: None)
@@ -153,10 +155,13 @@ class FakeAdb:
         return "\n".join(lines) + "\n"
 
     def _files(self):
-        return {
+        files = {
             f"{REMOTE_DIR}/capture.json": json.dumps(self.capture_document).encode(),
             f"{REMOTE_DIR}/capture.pccap": self.pccap,
         }
+        for name, data in self.extra_files.items():
+            files[f"{REMOTE_DIR}/{name}"] = data
+        return files
 
     def __call__(self, args, timeout=None):
         args = list(args)
@@ -199,6 +204,9 @@ class FakeAdb:
                     return Result(0, self.pccap, "")
                 if "capture.json" in command:
                     return Result(0, json.dumps(self.capture_document).encode(), "")
+                for name, data in self.extra_files.items():
+                    if command.endswith("/" + name):
+                        return Result(0, data, "")
             return Result(1, b"", b"unsupported exec-out")
         if verb == "shell":
             command = rest[1] if len(rest) > 1 else " ".join(rest[1:])
@@ -263,6 +271,9 @@ class FakeAdb:
                     return Result(0, json.dumps(self.capture_document).encode(), "")
                 if target.endswith("capture.pccap"):
                     return Result(0, self.pccap, "")
+                for name, data in self.extra_files.items():
+                    if target.endswith(name):
+                        return Result(0, data, "")
                 return Result(1, b"", b"No such file")
             return Result(1, "", f"unsupported run-as command: {command}")
         if parts[0] == "am":
@@ -1339,3 +1350,101 @@ def test_remote_dir_validation_rejects_unsafe_values(tmp_path, apks):
                 SERIAL, PACKAGE, layer, tmp_path / "out", remote_dir=bad
             )
     assert fake.calls == []
+
+
+def test_gles_capture_pulls_thumbnail_and_rejects_traversal(tmp_path, gles_apks):
+    layer, app = gles_apks
+    rgba = bytes(
+        [10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255]
+    )
+    doc = _gles_document(
+        thumbnail={
+            "file": "thumbnail.rgba",
+            "width": 2,
+            "height": 2,
+            "format": "rgba8",
+        }
+    )
+    pccap = encode_capture_binary(doc)
+    fake = FakeAdb(
+        capture_document=doc,
+        pccap=pccap,
+        extra_files={"thumbnail.rgba": rgba},
+    )
+    out = tmp_path / "out"
+    controller = AndroidGpuController(
+        api="gles", runner=fake, sleep=lambda _s: None
+    )
+    result = controller.capture(
+        SERIAL, GLES_PACKAGE, layer, out, app_apk=app, frames=1, timeout=5.0
+    )
+    assert result.complete is True
+    assert (out / "thumbnail.rgba").read_bytes() == rgba
+    joined = [" ".join(call) for call in fake.calls]
+    assert any(
+        "rm -f" in call and "thumbnail.rgba" in call and "thumbnail.png" in call
+        for call in joined
+    )
+
+    # PNG thumbnail path.
+    png_doc = _gles_document(
+        thumbnail={
+            "file": "thumbnail.png",
+            "width": 2,
+            "height": 2,
+            "format": "png",
+        }
+    )
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"0" * 16
+    fake_png = FakeAdb(
+        capture_document=png_doc,
+        pccap=encode_capture_binary(png_doc),
+        extra_files={"thumbnail.png": png_bytes},
+    )
+    out_png = tmp_path / "out_png"
+    controller_png = AndroidGpuController(
+        api="gles", runner=fake_png, sleep=lambda _s: None
+    )
+    result_png = controller_png.capture(
+        SERIAL,
+        GLES_PACKAGE,
+        layer,
+        out_png,
+        app_apk=app,
+        frames=1,
+        timeout=5.0,
+    )
+    assert result_png.complete is True
+    assert (out_png / "thumbnail.png").read_bytes() == png_bytes
+
+    # A traversal name in thumbnail metadata is never pulled or written.
+    traversal_doc = _gles_document(
+        thumbnail={
+            "file": "../evil.png",
+            "width": 2,
+            "height": 2,
+            "format": "png",
+        }
+    )
+    fake_bad = FakeAdb(
+        capture_document=traversal_doc,
+        pccap=encode_capture_binary(traversal_doc),
+        extra_files={"evil.png": b"evil"},
+    )
+    out_bad = tmp_path / "bad" / "out"
+    controller_bad = AndroidGpuController(
+        api="gles", runner=fake_bad, sleep=lambda _s: None
+    )
+    result_bad = controller_bad.capture(
+        SERIAL,
+        GLES_PACKAGE,
+        layer,
+        out_bad,
+        app_apk=app,
+        frames=1,
+        timeout=5.0,
+    )
+    assert result_bad.complete is True
+    assert not (tmp_path / "bad" / "evil.png").exists()
+    assert not (out_bad / "evil.png").exists()
+    assert all("evil.png" not in " ".join(call) for call in fake_bad.calls)

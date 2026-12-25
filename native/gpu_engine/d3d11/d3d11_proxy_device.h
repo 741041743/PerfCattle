@@ -133,6 +133,19 @@ void install_context_hooks(ID3D11DeviceContext* context);
 std::string wide_to_utf8(const wchar_t* text);
 const char* dxgi_format_name(DXGI_FORMAT format) noexcept;
 
+/* Thread-local guard used while the hook itself performs internal D3D11 work
+ * (backbuffer thumbnail readback). While active, hook observers skip
+ * recording/installing so internal COM objects and calls never appear in the
+ * capture or recurse into interception. Nests safely. */
+bool d3d11_internal_call_suppressed() noexcept;
+class ScopedD3D11InternalCall {
+ public:
+  ScopedD3D11InternalCall() noexcept;
+  ~ScopedD3D11InternalCall();
+  ScopedD3D11InternalCall(const ScopedD3D11InternalCall&) = delete;
+  ScopedD3D11InternalCall& operator=(const ScopedD3D11InternalCall&) = delete;
+};
+
 }  // namespace perfcattle
 
 #endif  // PERFCATTLE_GPU_D3D11_PROXY_DEVICE_H

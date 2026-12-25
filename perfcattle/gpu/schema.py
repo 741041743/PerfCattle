@@ -13,8 +13,14 @@ the ``capture.json`` sidecar written by ``CaptureWriter::finish()``:
       "resources": [],
       "events": [],
       "warnings": [],
-      "complete": true
+      "complete": true,
+      "thumbnail": {"file": "thumbnail.rgba", "width": 480, "height": 270,
+                    "format": "rgba8"}
     }
+
+``thumbnail`` is optional (old captures omit it). Raw RGBA8 files are stored
+top-down, 4 bytes per pixel; archived captures convert them to ``thumbnail.png``
+and update ``format`` to ``"png"``.
 
 Forward compatibility: unknown/extra fields at any level are ignored by
 ``validate_capture`` and preserved untouched in the document. A capture with
@@ -43,6 +49,10 @@ CAPTURE_BINARY_MAGIC = b"PCGPUCAP"
 CAPTURE_BINARY_HEADER_SIZE = 16
 CAPTURE_API_CODES = {"d3d11": 1, "vulkan": 2, "gles": 3, "d3d12": 4}
 CAPTURE_API_NAMES = {code: name for name, code in CAPTURE_API_CODES.items()}
+THUMBNAIL_RGBA_FILENAME = "thumbnail.rgba"
+THUMBNAIL_PNG_FILENAME = "thumbnail.png"
+THUMBNAIL_FORMATS = ("rgba8", "png")
+THUMBNAIL_MAX_WIDTH = 480
 RECORD_TYPE_RESOURCE = 1
 RECORD_TYPE_EVENT = 2
 RECORD_TYPE_WARNING = 3
@@ -190,6 +200,70 @@ def _validate_event(event: Any, index: int, errors: list[str]) -> None:
     _check_optional_object(event, "details", f"{prefix}.details", errors)
 
 
+def _validate_thumbnail(document: dict, errors: list[str]) -> None:
+    if "thumbnail" not in document:
+        return
+    thumbnail = document["thumbnail"]
+    if thumbnail is None:
+        # Tolerate an explicit null as "no thumbnail" for forward compatibility.
+        return
+    if not isinstance(thumbnail, dict):
+        errors.append(
+            f"thumbnail must be a JSON object, got {type(thumbnail).__name__}"
+        )
+        return
+    _check_str(thumbnail, "file", "thumbnail.file", errors, allow_empty=False)
+    _check_int(
+        thumbnail, "width", "thumbnail.width", errors, minimum=1,
+        maximum=UINT32_MAX,
+    )
+    _check_int(
+        thumbnail, "height", "thumbnail.height", errors, minimum=1,
+        maximum=UINT32_MAX,
+    )
+    _check_str(
+        thumbnail, "format", "thumbnail.format", errors, allow_empty=False
+    )
+    fmt = thumbnail.get("format")
+    if isinstance(fmt, str) and fmt and fmt not in THUMBNAIL_FORMATS:
+        errors.append(
+            "thumbnail.format must be one of {}; got {!r}".format(
+                ", ".join(THUMBNAIL_FORMATS), fmt
+            )
+        )
+
+
+def capture_thumbnail_info(document: Any) -> dict | None:
+    """Return normalized thumbnail metadata for ``document`` or ``None``.
+
+    Only the schema fields (file/width/height/format) are returned; unknown
+    extra fields are ignored. Malformed or absent metadata returns ``None``.
+    """
+    if not isinstance(document, dict):
+        return None
+    thumbnail = document.get("thumbnail")
+    if not isinstance(thumbnail, dict):
+        return None
+    file_name = thumbnail.get("file")
+    width = thumbnail.get("width")
+    height = thumbnail.get("height")
+    fmt = thumbnail.get("format")
+    if not isinstance(file_name, str) or not file_name:
+        return None
+    if not _is_int(width) or width <= 0 or width > UINT32_MAX:
+        return None
+    if not _is_int(height) or height <= 0 or height > UINT32_MAX:
+        return None
+    if not isinstance(fmt, str) or fmt not in THUMBNAIL_FORMATS:
+        return None
+    return {
+        "file": file_name,
+        "width": width,
+        "height": height,
+        "format": fmt,
+    }
+
+
 def validate_capture(document: Any) -> list[str]:
     """Return a list of human-readable schema errors (empty means valid)."""
     if not isinstance(document, dict):
@@ -237,6 +311,7 @@ def validate_capture(document: Any) -> list[str]:
 
     _validate_adapter(document, errors)
     _validate_frame(document, errors)
+    _validate_thumbnail(document, errors)
 
     if "resources" in document:
         resources = document["resources"]
@@ -364,6 +439,7 @@ def summarize_capture(document: Any) -> dict:
 
     event_counts = _count_by_kind(events)
     resource_counts = _count_by_kind(resources)
+    thumbnail_info = capture_thumbnail_info(document)
 
     frame = document.get("frame")
     frame_index: Any = None
@@ -396,6 +472,8 @@ def summarize_capture(document: Any) -> dict:
         "resource_count": len(resources),
         "resource_counts": resource_counts,
         "warning_count": len(warnings),
+        "has_thumbnail": thumbnail_info is not None,
+        "thumbnail": thumbnail_info,
     }
 
 

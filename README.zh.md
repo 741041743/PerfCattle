@@ -81,7 +81,10 @@ python -m perfcattle.desktop --self-test
 - **Android Vulkan / GLES/EGL：** `perfcattle.gpu.android_controller` 通过 adb
   部署原生 layer APK 抓取一帧，并在所有退出路径恢复 GPU 调试设置/属性和设备文件。
 - GPU 抓帧会显示在报告详情中，并包含在报告 ZIP 与对比导出（`gpu/**`）里；
-  二进制/sidecar 截断、缺失或不一致时判定为不完整/无效。
+  二进制/sidecar 截断、缺失或不一致时判定为不完整/无效。D3D11 与 Android GLES
+  抓帧还会保存可选的 backbuffer **缩略图**（抓帧目录中的 `thumbnail.rgba`，归档时
+  转为 `thumbnail.png`，最大宽度 480 px），在 GPU 抓帧详情中显示；D3D12 与
+  Vulkan 抓帧暂不生成缩略图。
 
 ### 旧版 Web/Flask 兼容入口（桌面应用为默认界面）
 
@@ -183,7 +186,7 @@ target in ['cpu','memory','memory_detail','network','fps','battery','gpu']
 * **Unity FrameDebugger 一键捕获:** 直接通过 PlayerConnection 协议捕获当前 Unity 设备帧（可选一次抓取 1–10 帧），无需 Unity Editor 或 Wireshark。采集事件列表和逐事件详情（Shader/Pass、Mesh、顶点/索引数、渲染目标、混合/深度/光栅状态、Shader 属性、关键字和纹理），自动对齐实时跳变的 frame hash、剥离大体积预览像素，并将 `frame_debugger_*.frame-debugger.raw` / `.json` 写入场景报告的 `unity/` 目录，随报告 ZIP 导出供离线分析和 AI 使用。工程内放入 Helper 脚本后，抓帧会自动 `pause` 游戏、多帧之间 `step 1` 逐帧推进再 `resume`，因此滑动过程中的连续帧也能抓到完整详情。
 * **原生帧抓取增强（性能牛内部实现，无外部依赖）:** 直接基于 Unity PlayerConnection FrameDebugger 在性能牛内完成深度帧分析，无需 Unity Editor、RenderDoc 或额外连接/环境：解析并保存 **当前帧渲染目标截图 PNG** 与 **逐事件渲染目标缩略图**，计算 **Mesh 顶点包围盒/子网格**，展开 **Shader 属性/关键字/纹理绑定** 与逐事件混合/深度/模板/光栅状态；按渲染目标/清屏变化划分 **渲染 Pass 分组**，汇总 Shader/渲染目标/纹理/网格资源；报告详情支持帧截图、逐事件缩略图、Pass 筛选和管线状态展开。分析写入 `frame_debugger_*.frame-debugger.json` 的 `analysis` 字段，PNG 资产随报告 ZIP 与离线 HTML 一起导出，全部数据来自游戏自身调试协议，不虚构 GPU 字节数或耗时。
 * **对比报告导出:** 对比页可导出 ZIP，内含 `compare.xls` / `compare.json` 对比汇总，以及每份报告的原始 Excel、元信息、Unity Profiler 离线 JSON、`.raw` / `.snap` / `.snapshot` 二进制文件与帧截图/缩略图 PNG。
-* **原生 GPU 抓帧（D3D11/D3D12 + Android Vulkan/GLES）:** Windows 桌面应用通过注入的只观察 hook DLL 抓取本地 Direct3D 目标（D3D11 覆盖 `D3D11CreateDevice` 后经 DXGI 工厂创建 swapchain 的路径；D3D12 覆盖 `D3D12CreateDevice` 等），以版本化抓帧格式保存到 `report/<scene>/gpu/`；Android Vulkan 与 GLES/EGL 通过 adb 部署 layer 并完整快照/恢复设备状态。报告 ZIP 与对比导出包含 `gpu/**`；截断、缺失或不匹配的抓帧会被判定为不完整。详见 [native/README.md](native/README.md)。
+* **原生 GPU 抓帧（D3D11/D3D12 + Android Vulkan/GLES）:** Windows 桌面应用通过注入的只观察 hook DLL 抓取本地 Direct3D 目标（D3D11 覆盖 `D3D11CreateDevice` 后经 DXGI 工厂创建 swapchain 的路径；D3D12 覆盖 `D3D12CreateDevice` 等），以版本化抓帧格式保存到 `report/<scene>/gpu/`；D3D11 与 Android GLES 还会保存可选的 backbuffer 缩略图（`thumbnail.rgba` → 归档时转为 `thumbnail.png`），在抓帧详情中预览并随报告导出。Android Vulkan 与 GLES/EGL 通过 adb 部署 layer 并完整快照/恢复设备状态。报告 ZIP 与对比导出包含 `gpu/**`；截断、缺失或不匹配的抓帧会被判定为不完整。详见 [native/README.md](native/README.md)。
 * **对比报告 HTML 导出:** 对比页的「导出 HTML」生成一份自包含的 `compare_<app>_<time>.html`，摘要表与全部曲线数据内嵌在文件里，用浏览器直接打开即可离线查看，不需要运行 PerfCattle；字段与对比页/导出包一致。
 * **Deep Profiler / Profiler Modules:** 像 Unity Profiler 一样勾选要采集的 Module，并支持 Deep Profiler 开关；协议模式下可在采集中热切换（Deep Profiler 需构建时开启 Deep Profiling Support）。
 * **Unity 游戏面板:** Protocol 模式直接解析原始 Profiler 流（Unity 2022.2+），也可选用工程内脚本；显示 CPU/GPU 帧耗时、Draw Calls、SetPass Calls、Batches、三角面、顶点数、GC Alloc、已用内存，以及 Render Textures、Used Buffers、顶点/索引缓冲上传（数量 + 内存），并与系统 CPU 按同一时间轴写入报告和对比分析。

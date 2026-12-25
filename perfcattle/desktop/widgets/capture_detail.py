@@ -444,7 +444,7 @@ class CaptureDetail(QWidget):
         elif kind == "memory":
             self._render_memory(data)
         elif kind == "gpu":
-            self._render_gpu(data)
+            self._render_gpu(data, path)
         else:
             self._show_error("未知抓取类型: {}".format(kind))
             return
@@ -729,7 +729,7 @@ class CaptureDetail(QWidget):
 
     # -------------------------------------------------------------------- gpu
 
-    def _render_gpu(self, data):
+    def _render_gpu(self, data, path=None):
         self.tabs.setHidden(True)
         self.preview_label.clear()
         self.preview_label.setHidden(True)
@@ -737,7 +737,13 @@ class CaptureDetail(QWidget):
         self.preview_meta_label.setHidden(True)
         self.notes_label.setText("")
         self.notes_label.setHidden(True)
-        self.gpu_detail.set_document(data)
+        capture_dir = ""
+        if path:
+            try:
+                capture_dir = os.path.dirname(os.path.abspath(str(path)))
+            except (TypeError, ValueError, OSError):
+                capture_dir = ""
+        self.gpu_detail.set_document(data, capture_dir=capture_dir or None)
         self.gpu_detail.setHidden(False)
         self.summary = dict(self.gpu_detail.summary)
         self.event_count = self.gpu_detail.events_table.rowCount()

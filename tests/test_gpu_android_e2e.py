@@ -64,6 +64,44 @@ def _raw_adb(adb: str, serial: str, *args: str) -> str:
     return result.stdout.decode("utf-8", errors="replace").strip()
 
 
+def _pixel_at(data: bytes, width: int, x: int, y: int) -> tuple[int, int, int, int]:
+    offset = (y * width + x) * 4
+    return tuple(data[offset : offset + 4])
+
+
+def _near_color(pixel, expected, tolerance=4) -> bool:
+    return all(abs(int(a) - int(b)) <= tolerance for a, b in zip(pixel, expected))
+
+
+def _assert_gles_thumbnail(output_dir: Path, document: dict) -> None:
+    thumbnail = document.get("thumbnail")
+    assert isinstance(thumbnail, dict), document.get("warnings")
+    assert thumbnail["file"] == "thumbnail.rgba"
+    assert thumbnail["format"] == "rgba8"
+    width = thumbnail["width"]
+    height = thumbnail["height"]
+    assert width > 0 and height > 0
+    assert width <= 480, thumbnail
+    thumbnail_path = output_dir / thumbnail["file"]
+    assert thumbnail_path.is_file()
+    pixels = thumbnail_path.read_bytes()
+    assert len(pixels) == width * height * 4
+
+    # First rendered frame: glClearColor(0.1, 0.2, 0.3, 1.0). The top-left
+    # corner is outside the triangle and must match the clear color (tolerance
+    # accounts for UNORM rounding and driver conversion).
+    clear = (26, 51, 77, 255)
+    corner = _pixel_at(pixels, width, 0, 0)
+    assert _near_color(corner, clear, 4), f"corner={corner}"
+    # The center is covered by the triangle (0.2, 0.8, 0.4, 1.0); accept the
+    # clear color too in case a driver samples just outside the coverage edge.
+    center = _pixel_at(pixels, width, width // 2, height // 2)
+    triangle = (51, 204, 102, 255)
+    assert _near_color(center, triangle, 10) or _near_color(
+        center, clear, 10
+    ), f"center={center}"
+
+
 def test_android_vulkan_capture_end_to_end(tmp_path):
     if shutil.which("adb") is None:
         pytest.skip("adb is not available on PATH")
@@ -353,6 +391,10 @@ def test_android_gles_capture_end_to_end(tmp_path, swap_mode, expected_swap):
             assert document["adapter"]["vendor_id"] == 0
             assert document["adapter"]["device_id"] == 0
             assert document["frame"]["end_ns"] > document["frame"]["begin_ns"]
+
+            # GLES backbuffer thumbnail: raw RGBA8 file plus metadata and a
+            # pixel check against the test app's known clear color.
+            _assert_gles_thumbnail(output_dir, document)
 
             # gpu_replay export accepts GLES captures with an explicit GLES warning.
             if GPU_REPLAY.is_file():

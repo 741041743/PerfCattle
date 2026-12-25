@@ -26,11 +26,13 @@ from perfcattle.gpu.bridge import (
 from perfcattle.gpu.schema import (
     CAPTURE_SIDECAR_FILENAME,
     CaptureSchemaError,
+    capture_thumbnail_info,
     load_capture_json,
     summarize_capture,
     validate_capture,
     validate_capture_files,
 )
+from perfcattle.gpu.store import resolve_thumbnail_path
 
 GPU_ACTION_CAPTURE = "gpu_capture"
 GPU_ACTION_PROBE = "gpu_probe"
@@ -88,6 +90,8 @@ class GpuCapture:
     temporary: bool = False
     verification: str = ""
     replay_error: str = ""
+    thumbnail: dict | None = None
+    thumbnail_path: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -509,6 +513,14 @@ class GpuCaptureController:
                 candidate = replay.get("error")
                 replay_error = candidate if isinstance(candidate, str) else ""
         complete = document.get("complete") is True
+        thumbnail = capture_thumbnail_info(document)
+        thumbnail_path = ""
+        if thumbnail is not None:
+            resolved_thumbnail = resolve_thumbnail_path(
+                session.output_dir, thumbnail
+            )
+            if resolved_thumbnail is not None:
+                thumbnail_path = str(resolved_thumbnail)
         return GpuCapture(
             **base,
             complete=complete,
@@ -520,6 +532,8 @@ class GpuCaptureController:
             replay=replay if isinstance(replay, dict) else None,
             verification=verification if isinstance(verification, str) else "",
             replay_error=replay_error if isinstance(replay_error, str) else "",
+            thumbnail=thumbnail,
+            thumbnail_path=thumbnail_path,
             error="" if complete else "GPU capture is incomplete",
         )
 

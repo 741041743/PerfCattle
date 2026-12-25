@@ -6,19 +6,26 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 namespace perfcattle {
 
 /* Writes a GPU capture directory containing:
  *   capture.pccap - length-prefixed binary records (schema version 1)
  *   capture.json  - full JSON sidecar document, finalized by finish()
+ *   thumbnail.rgba - optional top-down RGBA8 backbuffer thumbnail
  *
- * open() creates the directory if needed and writes the 16-byte binary header.
+ * open() creates the directory if needed, writes the 16-byte binary header and
+ * removes stale sidecar/thumbnail files from a reused directory.
  * finish() appends the end record and writes the sidecar. If finish() is never
  * called the directory is left without a sidecar/end record so CaptureReader
  * reports it as incomplete rather than silently accepting it. */
 class CaptureWriter {
  public:
+  /* Maximum width of the stored thumbnail. Larger buffers are nearest-neighbour
+   * downscaled by an integer step (the Python archival helper mirrors this). */
+  static constexpr uint32_t kThumbnailMaxWidth = 480u;
+
   CaptureWriter();
   ~CaptureWriter();
 
@@ -32,6 +39,11 @@ class CaptureWriter {
   bool write_resource(const ResourceRecord& resource);
   bool write_event(const EventRecord& event);
   bool write_warning(const std::string& message);
+  /* Stores a top-down RGBA8 backbuffer thumbnail as thumbnail.rgba (atomically)
+   * and records its metadata in the sidecar document. Failure is non-fatal for
+   * the capture: a warning is recorded and false is returned. */
+  bool write_thumbnail_rgba(uint32_t width, uint32_t height,
+                            const std::vector<uint8_t>& rgba);
   bool finish(bool complete);
 
   bool is_open() const noexcept;

@@ -112,6 +112,7 @@ void D3D11CaptureState::clear_capture_state_locked() {
   topology_ = 0;
   ps_shader_resources_.clear();
   cs_shader_resources_.clear();
+  thumbnail_recorded_ = false;
   injected_write_failure_.clear();
 }
 
@@ -229,6 +230,7 @@ bool D3D11CaptureState::begin_capture(uint32_t frames) {
   last_timestamp_ns_ = 0;
   any_present_ = false;
   write_failed_ = false;
+  thumbnail_recorded_ = false;
   injected_write_failure_.clear();
   last_error_.clear();
   return true;
@@ -570,6 +572,34 @@ void D3D11CaptureState::record_present(uint32_t swapchain_id,
   } else {
     ++frame_index_;
   }
+}
+
+bool D3D11CaptureState::thumbnail_due() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return active_ && writer_ && !thumbnail_recorded_ && remaining_frames_ == 1u;
+}
+
+bool D3D11CaptureState::record_thumbnail_rgba(
+    uint32_t width, uint32_t height, const std::vector<uint8_t>& rgba) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!active_ || !writer_ || thumbnail_recorded_) {
+    return false;
+  }
+  thumbnail_recorded_ = true;
+  // Thumbnail is optional: a write failure records a warning in the capture
+  // but must not mark the capture itself as failed/incomplete.
+  return writer_->write_thumbnail_rgba(width, height, rgba);
+}
+
+void D3D11CaptureState::note_thumbnail_unavailable(const std::string& reason) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!active_ || !writer_ || thumbnail_recorded_) {
+    return;
+  }
+  thumbnail_recorded_ = true;
+  const std::string message =
+      "thumbnail unavailable: " + (reason.empty() ? "unknown reason" : reason);
+  (void)writer_->write_warning(message);
 }
 
 }  // namespace perfcattle

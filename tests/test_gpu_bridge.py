@@ -1408,6 +1408,226 @@ def test_store_wraps_bare_replay_section_into_valid_document(tmp_path):
     assert resolve_capture_file(scene_dir, "cap") == replay_path
 
 
+def _thumbnail_rgba(width, height):
+    data = bytearray()
+    for y in range(height):
+        for x in range(width):
+            data.extend(
+                (
+                    (x * 37 + 5) & 0xFF,
+                    (y * 53 + 7) & 0xFF,
+                    ((x + y) * 29 + 11) & 0xFF,
+                    0xFF,
+                )
+            )
+    return bytes(data)
+
+
+def test_store_archive_converts_rgba_thumbnail_to_png_and_updates_metadata(
+    tmp_path,
+):
+    from perfcattle.unity.frame_assets import encode_png
+
+    scene_dir = tmp_path / "scene"
+    scene_dir.mkdir()
+    doc = make_document()
+    width, height = 3, 2
+    doc["thumbnail"] = {
+        "file": "thumbnail.rgba",
+        "width": width,
+        "height": height,
+        "format": "rgba8",
+    }
+    source = write_capture_dir(tmp_path / "raw", doc)
+    raw = _thumbnail_rgba(width, height)
+    (source / "thumbnail.rgba").write_bytes(raw)
+    replay_doc = {**doc, "replay": {"supported": False, "thumbnail": None}}
+    capture = GpuCapture(
+        capture_dir=str(source),
+        json_path=str(source / "capture.json"),
+        complete=True,
+        api="d3d11",
+        summary=summarize_capture(doc),
+        events=doc["events"],
+        resources=doc["resources"],
+        warnings=doc["warnings"],
+        replay=replay_doc,
+        thumbnail=doc["thumbnail"],
+    )
+    entry = archive_gpu_capture(scene_dir, capture, name="thumb_cap")
+    dest = scene_dir / "gpu" / "thumb_cap"
+    assert (dest / "thumbnail.png").is_file()
+    assert not (dest / "thumbnail.rgba").exists()
+    assert (dest / "thumbnail.png").read_bytes() == encode_png(
+        raw, width, height
+    )
+    expected = {
+        "file": "thumbnail.png",
+        "width": width,
+        "height": height,
+        "format": "png",
+    }
+    archived = load_capture_json(dest / "capture.json")
+    assert validate_capture(archived) == []
+    assert archived["thumbnail"] == expected
+    archived_replay = load_capture_json(dest / "replay.json")
+    assert archived_replay["thumbnail"] == expected
+    assert entry["has_thumbnail"] is True
+    assert entry["thumbnail"] == expected
+    assert entry["summary"]["has_thumbnail"] is True
+    assert entry["summary"]["thumbnail"] == expected
+    manifest = load_manifest(scene_dir)
+    saved = [item for item in manifest["captures"] if item["name"] == "thumb_cap"]
+    assert saved and saved[0]["thumbnail"] == expected
+    assert saved[0]["has_thumbnail"] is True
+    listed = list_gpu_report_captures(scene_dir)
+    assert listed[0]["thumbnail"] == expected
+    assert listed[0]["has_thumbnail"] is True
+
+
+def test_store_archive_copies_png_thumbnail_and_keeps_dims(tmp_path):
+    from perfcattle.unity.frame_assets import encode_png
+
+    scene_dir = tmp_path / "scene"
+    scene_dir.mkdir()
+    doc = make_document()
+    doc["thumbnail"] = {
+        "file": "thumbnail.png",
+        "width": 2,
+        "height": 2,
+        "format": "png",
+    }
+    source = write_capture_dir(tmp_path / "raw", doc)
+    png = encode_png(_thumbnail_rgba(2, 2), 2, 2)
+    (source / "thumbnail.png").write_bytes(png)
+    capture = GpuCapture(
+        capture_dir=str(source),
+        complete=True,
+        api="d3d11",
+        summary=summarize_capture(doc),
+        events=doc["events"],
+        resources=doc["resources"],
+        warnings=doc["warnings"],
+    )
+    entry = archive_gpu_capture(scene_dir, capture, name="png_cap")
+    dest = scene_dir / "gpu" / "png_cap"
+    assert (dest / "thumbnail.png").read_bytes() == png
+    assert load_capture_json(dest / "capture.json")["thumbnail"] == doc["thumbnail"]
+    assert entry["thumbnail"] == doc["thumbnail"]
+
+
+def test_store_archive_rejects_traversal_thumbnail_name(tmp_path):
+    scene_dir = tmp_path / "scene"
+    scene_dir.mkdir()
+    doc = make_document()
+    doc["thumbnail"] = {
+        "file": "../outside.png",
+        "width": 2,
+        "height": 2,
+        "format": "png",
+    }
+    source = write_capture_dir(tmp_path / "raw", doc)
+    (tmp_path / "outside.png").write_bytes(b"secret")
+    capture = GpuCapture(
+        capture_dir=str(source),
+        complete=True,
+        api="d3d11",
+        summary=summarize_capture(doc),
+        events=doc["events"],
+        resources=doc["resources"],
+        warnings=doc["warnings"],
+    )
+    entry = archive_gpu_capture(scene_dir, capture, name="bad_thumb")
+    dest = scene_dir / "gpu" / "bad_thumb"
+    assert not (dest / "thumbnail.png").exists()
+    assert not (dest / "outside.png").exists()
+    assert entry["has_thumbnail"] is False
+    assert entry["thumbnail"] is None
+    archived = load_capture_json(dest / "capture.json")
+    assert "thumbnail" not in archived
+
+
+def test_store_archive_skips_thumbnail_for_invalid_capture(tmp_path):
+    scene_dir = tmp_path / "scene"
+    scene_dir.mkdir()
+    doc = make_document()
+    doc["thumbnail"] = {
+        "file": "thumbnail.rgba",
+        "width": 2,
+        "height": 2,
+        "format": "rgba8",
+    }
+    source = write_capture_dir(
+        tmp_path / "raw",
+        doc,
+        binary_bytes=encode_capture_binary(doc, truncate=8),
+    )
+    (source / "thumbnail.rgba").write_bytes(_thumbnail_rgba(2, 2))
+    capture = GpuCapture(
+        capture_dir=str(source),
+        complete=True,
+        api="d3d11",
+        summary=summarize_capture(doc),
+        events=doc["events"],
+        resources=doc["resources"],
+        warnings=doc["warnings"],
+    )
+    entry = archive_gpu_capture(scene_dir, capture, name="invalid_thumb")
+    dest = scene_dir / "gpu" / "invalid_thumb"
+    assert entry["complete"] is False
+    assert entry["valid"] is False
+    assert not (dest / "thumbnail.png").exists()
+    assert not (dest / "thumbnail.rgba").exists()
+    assert entry["has_thumbnail"] is False
+    archived = load_capture_json(dest / "capture.json")
+    assert "thumbnail" not in archived
+
+
+def test_controller_load_capture_exposes_thumbnail_metadata_and_path(tmp_path):
+    doc = make_document()
+    doc["thumbnail"] = {
+        "file": "thumbnail.rgba",
+        "width": 2,
+        "height": 2,
+        "format": "rgba8",
+    }
+    source = write_capture_dir(tmp_path / "raw", doc)
+    (source / "thumbnail.rgba").write_bytes(_thumbnail_rgba(2, 2))
+    controller = GpuCaptureController(bridge=object())
+    session = GpuSession(
+        session_id=1, exe="game.exe", output_dir=str(source)
+    )
+    capture = controller._load_capture(session)
+    assert capture.complete is True
+    assert capture.thumbnail == doc["thumbnail"]
+    assert Path(capture.thumbnail_path) == source / "thumbnail.rgba"
+
+    # A missing thumbnail file keeps the metadata but exposes no path.
+    (source / "thumbnail.rgba").unlink()
+    capture = controller._load_capture(session)
+    assert capture.complete is True
+    assert capture.thumbnail == doc["thumbnail"]
+    assert capture.thumbnail_path == ""
+
+    # Traversal names never resolve, even when the target exists.
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"png")
+    traversal_doc = make_document()
+    traversal_doc["thumbnail"] = {
+        "file": "../outside.png",
+        "width": 2,
+        "height": 2,
+        "format": "png",
+    }
+    traversal_source = write_capture_dir(tmp_path / "raw_traversal", traversal_doc)
+    session2 = GpuSession(
+        session_id=2, exe="game.exe", output_dir=str(traversal_source)
+    )
+    capture = controller._load_capture(session2)
+    assert capture.thumbnail == traversal_doc["thumbnail"]
+    assert capture.thumbnail_path == ""
+
+
 def test_store_manifest_ignores_unsafe_entries(tmp_path):
     scene_dir = tmp_path / "scene"
     (scene_dir / "gpu").mkdir(parents=True)

@@ -538,6 +538,12 @@ AndroidCleanupResult AndroidAdbController::Cleanup(
                             run_as_dir + "/capture.pccap " + run_as_dir +
                             "/capture.json"),
       30000);
+  Run(BuildShellCommand(adb_, cleanup.serial,
+                        "run-as " + AndroidShellQuote(package) + " rm -f " +
+                            run_as_dir + "/" + kCaptureThumbnailRgbaFilename +
+                            " " + run_as_dir + "/" +
+                            kCaptureThumbnailPngFilename),
+      30000);
 
   size_t verify_index = 0;
   for (const std::string& key : plan.snapshot_settings) {
@@ -935,6 +941,48 @@ AndroidCaptureResult AndroidAdbController::Capture(
         if (document.frame.end_ns >= document.frame.begin_ns) {
           result.frame_duration_ns =
               document.frame.end_ns - document.frame.begin_ns;
+        }
+        // Optional backbuffer thumbnail referenced by the sidecar (best
+        // effort; a missing/failed thumbnail never fails the capture).
+        if (document.thumbnail.has_value()) {
+          const std::string& thumb_file = document.thumbnail->file;
+          const bool supported_name =
+              thumb_file == kCaptureThumbnailRgbaFilename ||
+              thumb_file == kCaptureThumbnailPngFilename;
+          if (supported_name) {
+            const std::vector<std::string> pull_thumbnail =
+                BuildExecOutCommand(
+                    adb_, plan.serial,
+                    "run-as " + plan.package + " cat " +
+                        AndroidShellQuote(plan.remote_dir + "/" + thumb_file));
+            const AndroidCommandResult thumb_result =
+                Run(pull_thumbnail, std::max(options.command_timeout_ms, 30000));
+            if (thumb_result.launched && !thumb_result.timed_out &&
+                thumb_result.exit_code == 0 &&
+                !thumb_result.stdout_data.empty()) {
+              bool size_ok = true;
+              if (document.thumbnail->format == "rgba8") {
+                const uint64_t needed =
+                    static_cast<uint64_t>(document.thumbnail->width) *
+                    static_cast<uint64_t>(document.thumbnail->height) * 4u;
+                size_ok = document.thumbnail->width > 0u &&
+                          document.thumbnail->height > 0u &&
+                          thumb_result.stdout_data.size() >= needed;
+              }
+              if (size_ok) {
+                std::string thumb_error;
+                const std::filesystem::path temp_thumb =
+                    temp_dir.path / thumb_file;
+                const std::filesystem::path final_thumb =
+                    output_root / thumb_file;
+                if (WriteBinaryFile(temp_thumb, thumb_result.stdout_data,
+                                    &thumb_error)) {
+                  (void)ReplaceFileAtomic(temp_thumb, final_thumb,
+                                          &thumb_error);
+                }
+              }
+            }
+          }
         }
       }
     } catch (const std::exception& parse_error) {

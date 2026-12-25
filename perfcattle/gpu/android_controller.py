@@ -61,12 +61,16 @@ from perfcattle.gpu.schema import (
     CAPTURE_BINARY_FILENAME,
     CAPTURE_SIDECAR_FILENAME,
     CaptureSchemaError,
+    THUMBNAIL_PNG_FILENAME,
+    THUMBNAIL_RGBA_FILENAME,
+    capture_thumbnail_info,
     load_capture_json,
     parse_capture_binary,
     summarize_capture,
     validate_capture,
     validate_capture_pair,
 )
+from perfcattle.gpu.store import is_safe_component
 
 SUPPORTED_ANDROID_APIS = ("vulkan", "gles")
 DEFAULT_ANDROID_API = "vulkan"
@@ -764,6 +768,15 @@ class AndroidGpuController:
                 f"{_shell_quote(relative_dir + '/capture.json')}",
             )
         )
+        run_silent(
+            self._adb_args(
+                selected,
+                "shell",
+                f"run-as {package_text} rm -f "
+                f"{_shell_quote(relative_dir + '/' + THUMBNAIL_RGBA_FILENAME)} "
+                f"{_shell_quote(relative_dir + '/' + THUMBNAIL_PNG_FILENAME)}",
+            )
+        )
 
         verified_settings = {}
         verified_props = {}
@@ -1009,6 +1022,48 @@ class AndroidGpuController:
                 f"invalid capture: failed to load capture.json: {exc}",
                 stage="validate",
             ) from exc
+
+        # Optional backbuffer thumbnail referenced by the sidecar. Pull failures
+        # never fail an otherwise valid capture.
+        thumbnail = capture_thumbnail_info(document)
+        if thumbnail is not None:
+            thumbnail_name = thumbnail.get("file")
+            if is_safe_component(thumbnail_name):
+                remote_thumbnail = (
+                    f"run-as {package} cat "
+                    f"{_shell_quote(remote_dir + '/' + thumbnail_name)}"
+                )
+                thumbnail_result = self._run(
+                    self._adb_args(serial, "exec-out", remote_thumbnail),
+                    timeout=max(self.command_timeout, 30.0),
+                    stage="pull",
+                    allow_failure=True,
+                )
+                if int(getattr(thumbnail_result, "returncode", 1)) == 0:
+                    thumbnail_bytes = _to_bytes(
+                        getattr(thumbnail_result, "stdout", b"")
+                    )
+                    needed = 0
+                    if thumbnail.get("format") == "rgba8":
+                        needed = int(thumbnail["width"]) * int(thumbnail["height"]) * 4
+                    if thumbnail_bytes and len(thumbnail_bytes) >= needed:
+                        thumbnail_path = output_dir / thumbnail_name
+                        temp_thumbnail = thumbnail_path.with_name(
+                            thumbnail_name + ".tmp"
+                        )
+                        temp_thumbnail.write_bytes(thumbnail_bytes)
+                        os.replace(temp_thumbnail, thumbnail_path)
+                    else:
+                        logger.warning(
+                            "pulled capture thumbnail %s has unexpected size %d",
+                            thumbnail_name,
+                            len(thumbnail_bytes),
+                        )
+                else:
+                    logger.warning(
+                        "optional capture thumbnail %s could not be pulled",
+                        thumbnail_name,
+                    )
         return document, binary
 
     def capture(
@@ -1104,6 +1159,15 @@ class AndroidGpuController:
                 f"run-as {package_text} rm -f "
                 f"{_shell_quote(relative_dir + '/' + CAPTURE_BINARY_FILENAME)} "
                 f"{_shell_quote(relative_dir + '/' + CAPTURE_SIDECAR_FILENAME)}",
+                timeout=self.command_timeout,
+                stage=stage,
+                allow_failure=True,
+            )
+            self._shell(
+                selected,
+                f"run-as {package_text} rm -f "
+                f"{_shell_quote(relative_dir + '/' + THUMBNAIL_RGBA_FILENAME)} "
+                f"{_shell_quote(relative_dir + '/' + THUMBNAIL_PNG_FILENAME)}",
                 timeout=self.command_timeout,
                 stage=stage,
                 allow_failure=True,

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
@@ -15,9 +18,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from perfcattle.gpu.schema import summarize_capture
+from perfcattle.gpu.schema import capture_thumbnail_info, summarize_capture
+from perfcattle.gpu.store import resolve_thumbnail_path
 
 _MISSING = "--"
+_THUMBNAIL_PLACEHOLDER = "无缩略图"
+_THUMBNAIL_MAX_WIDTH = 480
+_THUMBNAIL_MAX_HEIGHT = 220
 
 
 def _fmt_int(value):
@@ -128,6 +135,14 @@ def _document_from_capture(capture) -> dict:
             document["replay"] = replay["replay"]
         else:
             document["replay"] = replay
+    thumbnail = getattr(capture, "thumbnail", None)
+    if isinstance(thumbnail, dict):
+        document["thumbnail"] = dict(thumbnail)
+    elif isinstance(summary, dict) and isinstance(summary.get("thumbnail"), dict):
+        document["thumbnail"] = dict(summary["thumbnail"])
+    capture_dir = getattr(capture, "capture_dir", "")
+    if capture_dir:
+        document["_capture_dir"] = str(capture_dir)
     return document
 
 
@@ -155,6 +170,14 @@ class GpuCaptureDetail(QWidget):
         self.summary_label.setObjectName("gpuCaptureSummary")
         self.summary_label.setWordWrap(True)
         layout.addWidget(self.summary_label)
+
+        self.thumbnail_label = QLabel(_THUMBNAIL_PLACEHOLDER, self)
+        self.thumbnail_label.setObjectName("gpuCaptureThumbnail")
+        self.thumbnail_label.setAlignment(Qt.AlignCenter)
+        self.thumbnail_label.setMinimumHeight(72)
+        self.thumbnail_label.setMaximumHeight(_THUMBNAIL_MAX_HEIGHT)
+        self.thumbnail_label.setWordWrap(True)
+        layout.addWidget(self.thumbnail_label)
 
         self.notes_label = QLabel("", self)
         self.notes_label.setObjectName("gpuCaptureNotes")
@@ -186,11 +209,93 @@ class GpuCaptureDetail(QWidget):
         self.document = None
         self.summary = {}
         self.notes = []
+        self.thumbnail = None
+        self.thumbnail_pixmap = None
         self.status_label.setText("GPU 抓帧")
         self.summary_label.setText("")
         self.notes_label.setText("")
         self.notes_label.setHidden(True)
+        self._clear_thumbnail()
         self._fill_empty_tables()
+
+    def _clear_thumbnail(self):
+        self.thumbnail = None
+        self.thumbnail_pixmap = None
+        self.thumbnail_label.setPixmap(QPixmap())
+        self.thumbnail_label.setText(_THUMBNAIL_PLACEHOLDER)
+        self.thumbnail_label.setToolTip("")
+
+    def _set_thumbnail_pixmap(self, pixmap, metadata=None):
+        if pixmap is None or pixmap.isNull():
+            self._clear_thumbnail()
+            return
+        scaled = pixmap.scaled(
+            _THUMBNAIL_MAX_WIDTH,
+            _THUMBNAIL_MAX_HEIGHT,
+            Qt.KeepAspectRatio,
+            Qt.SmoothTransformation,
+        )
+        self.thumbnail = dict(metadata) if isinstance(metadata, dict) else None
+        self.thumbnail_pixmap = pixmap
+        self.thumbnail_label.setText("")
+        self.thumbnail_label.setPixmap(scaled)
+        if self.thumbnail:
+            self.thumbnail_label.setToolTip(
+                "{} ({}×{}, {})".format(
+                    self.thumbnail.get("file", ""),
+                    self.thumbnail.get("width", "?"),
+                    self.thumbnail.get("height", "?"),
+                    self.thumbnail.get("format", "?"),
+                )
+            )
+
+    def _render_thumbnail(self, document, capture_dir="", thumbnail_path=""):
+        metadata = capture_thumbnail_info(document)
+        if metadata is None:
+            self._clear_thumbnail()
+            return
+        try:
+            path = None
+            if capture_dir:
+                path = resolve_thumbnail_path(capture_dir, metadata)
+            elif thumbnail_path:
+                candidate = Path(str(thumbnail_path))
+                if candidate.is_file() and not candidate.is_symlink():
+                    path = candidate
+            if path is None:
+                self._clear_thumbnail()
+                return
+            fmt = metadata["format"]
+            if fmt == "rgba8":
+                width = int(metadata["width"])
+                height = int(metadata["height"])
+                needed = width * height * 4
+                raw = path.read_bytes()
+                if needed <= 0 or len(raw) < needed:
+                    self._clear_thumbnail()
+                    return
+                image = QImage(
+                    raw[:needed],
+                    width,
+                    height,
+                    width * 4,
+                    QImage.Format_RGBA8888,
+                )
+                if image.isNull():
+                    self._clear_thumbnail()
+                    return
+                pixmap = QPixmap.fromImage(image.copy())
+            elif fmt == "png":
+                pixmap = QPixmap(str(path))
+            else:
+                self._clear_thumbnail()
+                return
+            if pixmap.isNull():
+                self._clear_thumbnail()
+                return
+            self._set_thumbnail_pixmap(pixmap, metadata)
+        except Exception:
+            self._clear_thumbnail()
 
     def _fill_empty_tables(self):
         _fill_table(self.events_table, ["#", "Kind", "名称", "时间 (ns)", "详情"], [])
@@ -208,15 +313,17 @@ class GpuCaptureDetail(QWidget):
         self.summary_label.setText("")
         self.notes_label.setText("")
         self.notes_label.setHidden(True)
+        self._clear_thumbnail()
         self._fill_empty_tables()
         self.status_label.setText("GPU 抓帧失败: {}".format(self.error))
 
-    def set_document(self, data):
+    def set_document(self, data, capture_dir=None):
         self.clear()
         if not isinstance(data, dict):
             self.show_error("无效的 GPU 抓帧数据")
             return
         try:
+            resolved_dir = capture_dir
             if (
                 "format" not in data
                 and "events" in data
@@ -246,9 +353,23 @@ class GpuCaptureDetail(QWidget):
                 }
                 if precomputed:
                     document["_precomputed_summary"] = dict(precomputed)
+                if isinstance(mapping.get("thumbnail"), dict):
+                    document["thumbnail"] = dict(mapping["thumbnail"])
+                if not resolved_dir:
+                    resolved_dir = (
+                        mapping.get("_capture_dir")
+                        or mapping.get("capture_dir")
+                        or None
+                    )
             else:
                 document = dict(data)
-            self._render(document)
+                if not resolved_dir:
+                    resolved_dir = (
+                        document.get("_capture_dir")
+                        or document.get("capture_dir")
+                        or None
+                    )
+            self._render(document, capture_dir=resolved_dir)
         except Exception as exc:
             self.show_error(
                 "无法渲染 GPU 抓帧: {}: {}".format(type(exc).__name__, exc)
@@ -266,7 +387,13 @@ class GpuCaptureDetail(QWidget):
             self.show_error("无效的 GPU 抓帧对象")
             return
         try:
-            self._render(_document_from_capture(capture))
+            capture_dir = getattr(capture, "capture_dir", "") or ""
+            thumbnail_path = getattr(capture, "thumbnail_path", "") or ""
+            self._render(
+                _document_from_capture(capture),
+                capture_dir=capture_dir,
+                thumbnail_path=thumbnail_path,
+            )
         except Exception as exc:
             self.show_error(
                 "无法渲染 GPU 抓帧: {}: {}".format(type(exc).__name__, exc)
@@ -274,7 +401,7 @@ class GpuCaptureDetail(QWidget):
 
     # ------------------------------------------------------------- rendering
 
-    def _render(self, document: dict):
+    def _render(self, document: dict, capture_dir=None, thumbnail_path=""):
         self.error = ""
         replay_value = document.get("replay")
         if isinstance(replay_value, dict) and isinstance(
@@ -350,11 +477,21 @@ class GpuCaptureDetail(QWidget):
             replay_warnings = replay.get("warnings")
             if isinstance(replay_warnings, list):
                 notes.extend(str(item) for item in replay_warnings if item)
-            if "thumbnail" in replay and replay.get("thumbnail") is None:
+            if (
+                "thumbnail" in replay
+                and replay.get("thumbnail") is None
+                and capture_thumbnail_info(document) is None
+            ):
                 notes.append("缩略图: 无 (capture format v1 不存储像素数据)")
         self.notes = notes
         self.notes_label.setText("\n".join(notes))
         self.notes_label.setHidden(not bool(notes))
+
+        self._render_thumbnail(
+            document,
+            capture_dir=capture_dir or "",
+            thumbnail_path=thumbnail_path,
+        )
 
         events = document.get("events")
         events = events if isinstance(events, list) else []

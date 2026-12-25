@@ -86,6 +86,55 @@ std::string read_text_file(const std::filesystem::path& path) {
                      std::istreambuf_iterator<char>());
 }
 
+std::vector<uint8_t> read_binary_file(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in.is_open()) {
+    return {};
+  }
+  return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+}
+
+bool near_u8(uint8_t actual, int expected, int tolerance = 3) {
+  return std::abs(static_cast<int>(actual) - expected) <= tolerance;
+}
+
+std::string pixel_text(const std::vector<uint8_t>& pixels, uint32_t width,
+                       uint32_t x, uint32_t y) {
+  const size_t offset = (static_cast<size_t>(y) * width + x) * 4u;
+  if (offset + 4u > pixels.size()) {
+    return "<out of range>";
+  }
+  return "(" + std::to_string(pixels[offset]) + "," +
+         std::to_string(pixels[offset + 1]) + "," +
+         std::to_string(pixels[offset + 2]) + "," +
+         std::to_string(pixels[offset + 3]) + ")";
+}
+
+void expect_thumbnail_pixels(const std::vector<uint8_t>& pixels, uint32_t width,
+                             uint32_t height, const char* context) {
+  ASSERT_EQ(pixels.size(), static_cast<size_t>(width) * height * 4u)
+      << context;
+  // d3d11_triangle clears to (0.1, 0.2, 0.3, 1.0) and draws an orange
+  // (1.0, 0.25, 0.1, 1.0) triangle over the center.
+  const size_t corner_offset = 0;
+  EXPECT_TRUE(near_u8(pixels[corner_offset + 0], 26) &&
+              near_u8(pixels[corner_offset + 1], 51) &&
+              near_u8(pixels[corner_offset + 2], 77) &&
+              pixels[corner_offset + 3] == 255)
+      << context << " corner=" << pixel_text(pixels, width, 0, 0);
+  const uint32_t center_x = width / 2u;
+  const uint32_t center_y = height / 2u;
+  const size_t center_offset =
+      (static_cast<size_t>(center_y) * width + center_x) * 4u;
+  EXPECT_TRUE(near_u8(pixels[center_offset + 0], 255) &&
+              near_u8(pixels[center_offset + 1], 64) &&
+              near_u8(pixels[center_offset + 2], 26) &&
+              pixels[center_offset + 3] == 255)
+      << context
+      << " center=" << pixel_text(pixels, width, center_x, center_y);
+}
+
 std::wstring quote_arg(const std::filesystem::path& path) {
   return L"\"" + path.wstring() + L"\"";
 }
@@ -394,6 +443,21 @@ TEST_F(D3D11E2ECapture, CapturesClearDrawPresentFromSyntheticTriangle) {
   EXPECT_EQ(backbuffer->width, 256u);
   EXPECT_EQ(backbuffer->height, 256u);
   EXPECT_EQ(rtv->details.at("texture_id").get<uint32_t>(), backbuffer->id);
+
+  // Backbuffer thumbnail: metadata in capture.json plus raw RGBA8 pixels from
+  // the frame that the completing Present displayed.
+  ASSERT_TRUE(doc.thumbnail.has_value())
+      << "warnings: " << nlohmann::json(doc.warnings).dump();
+  EXPECT_EQ(doc.thumbnail->file, "thumbnail.rgba");
+  EXPECT_EQ(doc.thumbnail->format, "rgba8");
+  EXPECT_EQ(doc.thumbnail->width, 256u);
+  EXPECT_EQ(doc.thumbnail->height, 256u);
+  const std::filesystem::path thumbnail_path =
+      capture_dir / doc.thumbnail->file;
+  ASSERT_TRUE(std::filesystem::is_regular_file(thumbnail_path));
+  const std::vector<uint8_t> thumb_pixels = read_binary_file(thumbnail_path);
+  expect_thumbnail_pixels(thumb_pixels, doc.thumbnail->width,
+                          doc.thumbnail->height, "initial capture");
 }
 
 TEST_F(D3D11E2ECapture, CapturesSwapChainCreatedViaDxgiFactoryForD3D11Device) {
@@ -453,6 +517,19 @@ TEST_F(D3D11E2ECapture, CapturesSwapChainCreatedViaDxgiFactoryForD3D11Device) {
     EXPECT_GE(index_of_kind(doc, "draw"), 0);
     EXPECT_GE(index_of_kind(doc, "present"), 0);
     EXPECT_NE(find_kind(doc, "swapchain"), nullptr) << dump_resources(doc);
+    ASSERT_TRUE(doc.thumbnail.has_value())
+        << mode << " warnings: " << nlohmann::json(doc.warnings).dump();
+    EXPECT_EQ(doc.thumbnail->file, "thumbnail.rgba");
+    EXPECT_EQ(doc.thumbnail->format, "rgba8");
+    EXPECT_EQ(doc.thumbnail->width, 256u);
+    EXPECT_EQ(doc.thumbnail->height, 256u);
+    const std::vector<uint8_t> thumb_pixels =
+        read_binary_file(mode_dir / doc.thumbnail->file);
+    expect_thumbnail_pixels(thumb_pixels, doc.thumbnail->width,
+                            doc.thumbnail->height,
+                            std::wstring(mode) == L"factory"
+                                ? "factory mode"
+                                : "getparent mode");
     std::error_code ec;
     std::filesystem::remove(mode_log, ec);
   }

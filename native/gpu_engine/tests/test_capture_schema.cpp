@@ -6,6 +6,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <vector>
 
 namespace fs = std::filesystem;
 using perfcattle::AdapterInfo;
@@ -26,6 +28,7 @@ using perfcattle::CaptureWriter;
 using perfcattle::EventRecord;
 using perfcattle::FrameInfo;
 using perfcattle::ResourceRecord;
+using perfcattle::ThumbnailInfo;
 
 namespace {
 
@@ -803,5 +806,173 @@ TEST(CaptureSchema, GeneratesCrossLanguageFixtureWhenRequested) {
                 fs::path(fixture_dir) / "gpu_capture_v1.json",
                 fs::copy_options::overwrite_existing, ec);
   ASSERT_FALSE(ec) << ec.message();
+}
+
+TEST(CaptureSchema, ThumbnailRoundTripsAndValidationRejectsBadFields) {
+  ThumbnailInfo info;
+  info.file = "thumbnail.rgba";
+  info.width = 320;
+  info.height = 180;
+  info.format = "rgba8";
+  const nlohmann::json encoded = perfcattle::to_json(info);
+  EXPECT_EQ(encoded.at("file"), "thumbnail.rgba");
+  EXPECT_EQ(encoded.at("width"), 320u);
+  EXPECT_EQ(encoded.at("height"), 180u);
+  EXPECT_EQ(encoded.at("format"), "rgba8");
+  const ThumbnailInfo decoded = perfcattle::thumbnail_from_json(encoded);
+  EXPECT_EQ(decoded.file, info.file);
+  EXPECT_EQ(decoded.width, info.width);
+  EXPECT_EQ(decoded.height, info.height);
+  EXPECT_EQ(decoded.format, info.format);
+
+  nlohmann::json png = encoded;
+  png["format"] = "png";
+  EXPECT_EQ(perfcattle::thumbnail_from_json(png).format, "png");
+
+  auto rejects = [](nlohmann::json value) {
+    EXPECT_THROW(perfcattle::thumbnail_from_json(value), std::runtime_error);
+  };
+  rejects(nlohmann::json::array());
+  rejects(nlohmann::json{{"width", 1}, {"height", 1}, {"format", "rgba8"}});
+  rejects(
+      nlohmann::json{{"file", ""}, {"width", 1}, {"height", 1},
+                     {"format", "rgba8"}});
+  rejects(
+      nlohmann::json{{"file", 5}, {"width", 1}, {"height", 1},
+                     {"format", "rgba8"}});
+  rejects(
+      nlohmann::json{{"file", "t.rgba"}, {"width", 0}, {"height", 1},
+                     {"format", "rgba8"}});
+  rejects(
+      nlohmann::json{{"file", "t.rgba"}, {"width", 1}, {"height", 0},
+                     {"format", "rgba8"}});
+  rejects(
+      nlohmann::json{{"file", "t.rgba"}, {"width", -1}, {"height", 1},
+                     {"format", "rgba8"}});
+  rejects(
+      nlohmann::json{{"file", "t.rgba"}, {"width", 1}, {"height", 1},
+                     {"format", "jpeg"}});
+  rejects(nlohmann::json{{"file", "t.rgba"}, {"width", 1}, {"height", 1}});
+
+  // Document-level: optional thumbnail is serialized only when present, and a
+  // null thumbnail is tolerated as absent for forward/backward compatibility.
+  CaptureDocument document;
+  document.format = perfcattle::kCaptureFormat;
+  document.api = Api::D3D11;
+  document.complete = true;
+  nlohmann::json without = perfcattle::to_json(document);
+  EXPECT_FALSE(without.contains("thumbnail"));
+  document.thumbnail = info;
+  nlohmann::json with = perfcattle::to_json(document);
+  ASSERT_TRUE(with.contains("thumbnail"));
+  const CaptureDocument parsed = perfcattle::document_from_json(with);
+  ASSERT_TRUE(parsed.thumbnail.has_value());
+  EXPECT_EQ(parsed.thumbnail->file, "thumbnail.rgba");
+  EXPECT_EQ(parsed.thumbnail->width, 320u);
+  nlohmann::json null_thumbnail = without;
+  null_thumbnail["thumbnail"] = nullptr;
+  EXPECT_FALSE(
+      perfcattle::document_from_json(null_thumbnail).thumbnail.has_value());
+}
+
+TEST(CaptureWriter, ThumbnailIsStoredDownscaledAndRoundTrips) {
+  TempDir dir("writer_thumbnail");
+  CaptureWriter writer;
+  ASSERT_TRUE(writer.open(dir.path(), Api::D3D11)) << writer.last_error();
+
+  constexpr uint32_t kWidth = 640;
+  constexpr uint32_t kHeight = 480;
+  std::vector<uint8_t> pixels(static_cast<size_t>(kWidth) * kHeight * 4u);
+  for (uint32_t y = 0u; y < kHeight; ++y) {
+    for (uint32_t x = 0u; x < kWidth; ++x) {
+      uint8_t* p = pixels.data() + (static_cast<size_t>(y) * kWidth + x) * 4u;
+      p[0] = static_cast<uint8_t>(x & 0xFFu);
+      p[1] = static_cast<uint8_t>(y & 0xFFu);
+      p[2] = static_cast<uint8_t>((x ^ y) & 0xFFu);
+      p[3] = 0xFFu;
+    }
+  }
+  ASSERT_TRUE(writer.write_thumbnail_rgba(kWidth, kHeight, pixels))
+      << writer.last_error();
+  // Max width 480 with an integer nearest-neighbour step of 2 -> 320x240.
+  ASSERT_TRUE(writer.finish(true)) << writer.last_error();
+
+  const nlohmann::json sidecar =
+      nlohmann::json::parse(read_file(dir.path() / "capture.json"));
+  ASSERT_TRUE(sidecar.contains("thumbnail"));
+  EXPECT_EQ(sidecar.at("thumbnail").at("file"), "thumbnail.rgba");
+  EXPECT_EQ(sidecar.at("thumbnail").at("width"), 320u);
+  EXPECT_EQ(sidecar.at("thumbnail").at("height"), 240u);
+  EXPECT_EQ(sidecar.at("thumbnail").at("format"), "rgba8");
+
+  const std::string thumb = read_file(dir.path() / "thumbnail.rgba");
+  ASSERT_EQ(thumb.size(), 320u * 240u * 4u);
+  auto pixel_at = [&thumb](uint32_t x, uint32_t y) {
+    const size_t offset = (static_cast<size_t>(y) * 320u + x) * 4u;
+    return std::array<uint8_t, 4>{
+        static_cast<uint8_t>(thumb[offset]),
+        static_cast<uint8_t>(thumb[offset + 1]),
+        static_cast<uint8_t>(thumb[offset + 2]),
+        static_cast<uint8_t>(thumb[offset + 3])};
+  };
+  auto source_at = [&pixels](uint32_t x, uint32_t y) {
+    const size_t offset = (static_cast<size_t>(y) * 640u + x) * 4u;
+    return std::array<uint8_t, 4>{
+        pixels[offset], pixels[offset + 1], pixels[offset + 2],
+        pixels[offset + 3]};
+  };
+  // Nearest-neighbour sampling picks source (x*2, y*2).
+  EXPECT_EQ(pixel_at(0, 0), source_at(0, 0));
+  EXPECT_EQ(pixel_at(7, 9), source_at(14, 18));
+  EXPECT_EQ(pixel_at(319, 239), source_at(638, 478));
+
+  const CaptureDocument doc = CaptureReader::read(dir.path());
+  EXPECT_TRUE(doc.complete);
+  ASSERT_TRUE(doc.thumbnail.has_value());
+  EXPECT_EQ(doc.thumbnail->file, "thumbnail.rgba");
+  EXPECT_EQ(doc.thumbnail->width, 320u);
+  EXPECT_EQ(doc.thumbnail->height, 240u);
+  EXPECT_EQ(doc.thumbnail->format, "rgba8");
+}
+
+TEST(CaptureWriter, OpenRemovesStaleThumbnailFilesFromPreviousCapture) {
+  TempDir dir("stale_thumbnail_open");
+  write_file(dir.path() / "thumbnail.rgba", "stale-rgba");
+  write_file(dir.path() / "thumbnail.png", "stale-png");
+
+  CaptureWriter writer;
+  ASSERT_TRUE(writer.open(dir.path(), Api::D3D11)) << writer.last_error();
+  EXPECT_FALSE(fs::exists(dir.path() / "thumbnail.rgba"));
+  EXPECT_FALSE(fs::exists(dir.path() / "thumbnail.png"));
+
+  std::vector<uint8_t> pixels(4u * 4u * 4u, 0x7Fu);
+  ASSERT_TRUE(writer.write_thumbnail_rgba(4u, 4u, pixels))
+      << writer.last_error();
+  ASSERT_TRUE(writer.finish(true)) << writer.last_error();
+  EXPECT_TRUE(fs::exists(dir.path() / "thumbnail.rgba"));
+  EXPECT_FALSE(fs::exists(dir.path() / "thumbnail.png"));
+}
+
+TEST(CaptureWriter, ThumbnailFailureWarnsWithoutFailingCapture) {
+  TempDir dir("thumbnail_failure_warning");
+  CaptureWriter writer;
+  ASSERT_TRUE(writer.open(dir.path(), Api::D3D11)) << writer.last_error();
+  ASSERT_FALSE(writer.write_thumbnail_rgba(4u, 4u, std::vector<uint8_t>(3u)));
+  ASSERT_TRUE(writer.finish(true)) << writer.last_error();
+
+  const nlohmann::json sidecar =
+      nlohmann::json::parse(read_file(dir.path() / "capture.json"));
+  EXPECT_EQ(sidecar.at("complete"), true);
+  EXPECT_FALSE(sidecar.contains("thumbnail"));
+  ASSERT_TRUE(sidecar.at("warnings").is_array());
+  bool found = false;
+  for (const auto& warning : sidecar.at("warnings")) {
+    if (warning.is_string() &&
+        warning.get<std::string>().find("thumbnail") != std::string::npos) {
+      found = true;
+    }
+  }
+  EXPECT_TRUE(found) << sidecar.at("warnings").dump();
+  EXPECT_FALSE(fs::exists(dir.path() / "thumbnail.rgba"));
 }
 

@@ -529,3 +529,110 @@ def test_validate_capture_files_detects_missing_and_mismatched_binary(tmp_path):
         "complete=true" in error
         for error in validate_capture_files(stale_complete, {**doc, "complete": False})
     )
+
+
+# ------------------------------------------------------------- thumbnails
+
+
+def test_valid_thumbnail_metadata_is_accepted_and_summarized():
+    doc = make_document()
+    doc["thumbnail"] = {
+        "file": "thumbnail.rgba",
+        "width": 480,
+        "height": 270,
+        "format": "rgba8",
+        "extra_field": "ignored",
+    }
+    assert validate_capture(doc) == []
+    require_valid_capture(doc)
+    summary = summarize_capture(doc)
+    assert summary["has_thumbnail"] is True
+    assert summary["thumbnail"] == {
+        "file": "thumbnail.rgba",
+        "width": 480,
+        "height": 270,
+        "format": "rgba8",
+    }
+    assert schema.capture_thumbnail_info(doc) == summary["thumbnail"]
+
+    doc["thumbnail"] = {
+        "file": "thumbnail.png",
+        "width": 320,
+        "height": 180,
+        "format": "png",
+    }
+    assert validate_capture(doc) == []
+    assert summarize_capture(doc)["thumbnail"]["format"] == "png"
+
+
+def test_thumbnail_is_optional_and_null_is_tolerated():
+    doc = make_document()
+    summary = summarize_capture(doc)
+    assert summary["has_thumbnail"] is False
+    assert summary["thumbnail"] is None
+    assert schema.capture_thumbnail_info(doc) is None
+
+    doc["thumbnail"] = None
+    assert validate_capture(doc) == []
+    summary = summarize_capture(doc)
+    assert summary["has_thumbnail"] is False
+    assert summary["thumbnail"] is None
+
+
+@pytest.mark.parametrize(
+    "thumbnail, token",
+    [
+        ("thumbnail", "thumbnail must be a JSON object"),
+        ({"width": 1, "height": 1, "format": "rgba8"}, "thumbnail.file"),
+        ({"file": "", "width": 1, "height": 1, "format": "rgba8"}, "thumbnail.file"),
+        ({"file": 5, "width": 1, "height": 1, "format": "rgba8"}, "thumbnail.file"),
+        ({"file": "t.rgba", "height": 1, "format": "rgba8"}, "thumbnail.width"),
+        ({"file": "t.rgba", "width": 0, "height": 1, "format": "rgba8"}, "thumbnail.width"),
+        ({"file": "t.rgba", "width": -1, "height": 1, "format": "rgba8"}, "thumbnail.width"),
+        ({"file": "t.rgba", "width": True, "height": 1, "format": "rgba8"}, "thumbnail.width"),
+        ({"file": "t.rgba", "width": 2**32, "height": 1, "format": "rgba8"}, "thumbnail.width"),
+        ({"file": "t.rgba", "width": 1, "format": "rgba8"}, "thumbnail.height"),
+        ({"file": "t.rgba", "width": 1, "height": 0, "format": "rgba8"}, "thumbnail.height"),
+        ({"file": "t.rgba", "width": 1, "height": "2", "format": "rgba8"}, "thumbnail.height"),
+        ({"file": "t.rgba", "width": 1, "height": 1}, "thumbnail.format"),
+        ({"file": "t.rgba", "width": 1, "height": 1, "format": 1}, "thumbnail.format"),
+        ({"file": "t.rgba", "width": 1, "height": 1, "format": "jpeg"}, "thumbnail.format"),
+    ],
+)
+def test_invalid_thumbnail_metadata_is_rejected(thumbnail, token):
+    doc = make_document()
+    doc["thumbnail"] = thumbnail
+    errors = validate_capture(doc)
+    assert errors
+    assert any(token in error for error in errors), errors
+    assert schema.capture_thumbnail_info(doc) is None
+
+
+def test_validate_and_summarize_do_not_mutate_thumbnail():
+    doc = make_document()
+    doc["thumbnail"] = {
+        "file": "thumbnail.rgba",
+        "width": 4,
+        "height": 2,
+        "format": "rgba8",
+        "extra_field": 1,
+    }
+    before = copy.deepcopy(doc)
+    validate_capture(doc)
+    summarize_capture(doc)
+    assert doc == before
+
+
+def test_native_generated_thumbnail_fixture_if_present():
+    # The C++ writer fixture does not carry a thumbnail unless regenerated;
+    # any fixture with one must still validate and summarize consistently.
+    fixture_path = Path(__file__).resolve().parent / "fixtures" / "gpu_capture_v1.json"
+    loaded = load_capture_json(fixture_path)
+    assert validate_capture(loaded) == []
+    summary = summarize_capture(loaded)
+    if "thumbnail" in loaded:
+        assert summary["has_thumbnail"] is True
+        assert summary["thumbnail"]["file"] == loaded["thumbnail"]["file"]
+    else:
+        assert summary["has_thumbnail"] is False
+        assert summary["thumbnail"] is None

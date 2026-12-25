@@ -648,3 +648,238 @@ def test_capture_detail_rejects_truncated_or_missing_gpu_binary(tmp_path):
         assert detail.kind is None
     finally:
         detail.close()
+
+
+# ------------------------------------------------------- GPU thumbnail UI
+
+
+def _rgba_thumb(width=2, height=2):
+    data = bytearray()
+    for y in range(height):
+        for x in range(width):
+            data.extend(((x * 80 + 20) & 0xFF, (y * 90 + 30) & 0xFF, 77, 255))
+    return bytes(data)
+
+
+def test_gpu_capture_detail_renders_rgba_png_and_live_thumbnails(tmp_path):
+    from perfcattle.gpu.schema import capture_thumbnail_info
+    from perfcattle.unity.frame_assets import encode_png
+
+    # Raw RGBA thumbnail resolved relative to capture_dir.
+    rgba_dir = tmp_path / "rgba"
+    rgba_dir.mkdir()
+    rgba = _rgba_thumb(3, 2)
+    (rgba_dir / "thumbnail.rgba").write_bytes(rgba)
+    doc = _document(
+        thumbnail={
+            "file": "thumbnail.rgba",
+            "width": 3,
+            "height": 2,
+            "format": "rgba8",
+        }
+    )
+    widget = GpuCaptureDetail()
+    try:
+        widget.set_document(doc, capture_dir=str(rgba_dir))
+        assert widget.error == ""
+        assert widget.thumbnail == capture_thumbnail_info(doc)
+        assert widget.thumbnail_pixmap is not None
+        assert not widget.thumbnail_pixmap.isNull()
+        assert widget.thumbnail_pixmap.width() == 3
+        assert widget.thumbnail_pixmap.height() == 2
+        assert widget.thumbnail_label.text() == ""
+        assert not widget.thumbnail_label.pixmap().isNull()
+        assert "thumbnail.rgba" in widget.thumbnail_label.toolTip()
+        # The document may also carry its capture directory inline.
+        widget.set_document({**doc, "_capture_dir": str(rgba_dir)})
+        assert widget.thumbnail_pixmap is not None
+        assert not widget.thumbnail_pixmap.isNull()
+
+        # GpuCapture-shaped mapping and live GpuCapture object.
+        mapping = {
+            "api": "d3d11",
+            "complete": True,
+            "events": doc["events"],
+            "resources": doc["resources"],
+            "warnings": [],
+            "summary": {"api": "d3d11", "complete": True},
+            "capture_dir": str(rgba_dir),
+            "thumbnail": doc["thumbnail"],
+        }
+        widget.set_document(mapping)
+        assert widget.thumbnail_pixmap is not None
+        assert not widget.thumbnail_pixmap.isNull()
+
+        live = _capture(rgba_dir)
+        live.thumbnail = dict(doc["thumbnail"])
+        live.thumbnail_path = str(rgba_dir / "thumbnail.rgba")
+        widget.set_capture(live)
+        assert widget.thumbnail_pixmap is not None
+        assert not widget.thumbnail_pixmap.isNull()
+        assert widget.thumbnail["file"] == "thumbnail.rgba"
+    finally:
+        widget.close()
+
+    # PNG thumbnail.
+    png_dir = tmp_path / "png"
+    png_dir.mkdir()
+    png_doc = _document(
+        thumbnail={
+            "file": "thumbnail.png",
+            "width": 2,
+            "height": 2,
+            "format": "png",
+        }
+    )
+    (png_dir / "thumbnail.png").write_bytes(encode_png(_rgba_thumb(2, 2), 2, 2))
+    widget = GpuCaptureDetail()
+    try:
+        widget.set_document(png_doc, capture_dir=str(png_dir))
+        assert widget.error == ""
+        assert widget.thumbnail_pixmap is not None
+        assert not widget.thumbnail_pixmap.isNull()
+        assert widget.thumbnail_pixmap.width() == 2
+        assert widget.thumbnail_pixmap.height() == 2
+        assert widget.thumbnail_label.text() == ""
+    finally:
+        widget.close()
+
+
+def test_gpu_capture_detail_thumbnail_placeholder_missing_corrupt_traversal(
+    tmp_path,
+):
+    widget = GpuCaptureDetail()
+    try:
+        # Absent from document (old capture).
+        widget.set_document(_document(), capture_dir=str(tmp_path))
+        assert widget.thumbnail is None
+        assert widget.thumbnail_pixmap is None
+        assert widget.thumbnail_label.text() == "无缩略图"
+        assert widget.thumbnail_label.pixmap().isNull()
+
+        cap_dir = tmp_path / "cap"
+        cap_dir.mkdir()
+
+        # Missing file.
+        missing = _document(
+            thumbnail={
+                "file": "thumbnail.png",
+                "width": 2,
+                "height": 2,
+                "format": "png",
+            }
+        )
+        widget.set_document(missing, capture_dir=str(cap_dir))
+        assert widget.thumbnail is None
+        assert widget.thumbnail_label.text() == "无缩略图"
+
+        # Corrupt PNG.
+        (cap_dir / "thumbnail.png").write_bytes(b"not a valid png")
+        widget.set_document(missing, capture_dir=str(cap_dir))
+        assert widget.thumbnail is None
+        assert widget.thumbnail_label.text() == "无缩略图"
+        assert widget.thumbnail_label.pixmap().isNull()
+
+        # Corrupt (truncated) RGBA.
+        (cap_dir / "thumbnail.rgba").write_bytes(b"\x01\x02\x03")
+        truncated = _document(
+            thumbnail={
+                "file": "thumbnail.rgba",
+                "width": 2,
+                "height": 2,
+                "format": "rgba8",
+            }
+        )
+        widget.set_document(truncated, capture_dir=str(cap_dir))
+        assert widget.thumbnail is None
+        assert widget.thumbnail_label.text() == "无缩略图"
+
+        # Path traversal in thumbnail.file is rejected even when the target
+        # exists next to the capture directory.
+        outside = tmp_path / "outside.png"
+        outside.write_bytes(b"outside")
+        traversal = _document(
+            thumbnail={
+                "file": "../outside.png",
+                "width": 2,
+                "height": 2,
+                "format": "png",
+            }
+        )
+        widget.set_document(traversal, capture_dir=str(cap_dir))
+        assert widget.thumbnail is None
+        assert widget.thumbnail_label.text() == "无缩略图"
+        assert widget.thumbnail_pixmap is None
+
+        # Symlink escape is rejected when the platform allows creating symlinks.
+        link = cap_dir / "link.png"
+        try:
+            os.symlink(str(outside), str(link))
+        except (OSError, NotImplementedError):
+            link = None
+        if link is not None:
+            linked = _document(
+                thumbnail={
+                    "file": "link.png",
+                    "width": 2,
+                    "height": 2,
+                    "format": "png",
+                }
+            )
+            widget.set_document(linked, capture_dir=str(cap_dir))
+            assert widget.thumbnail is None
+            assert widget.thumbnail_label.text() == "无缩略图"
+    finally:
+        widget.close()
+
+
+def test_capture_detail_shows_archived_gpu_thumbnail_preview(tmp_path):
+    from perfcattle.unity.frame_assets import encode_png
+
+    scene = "gpu_thumb_scene"
+    scene_dir = tmp_path / scene
+    scene_dir.mkdir(parents=True)
+    (scene_dir / "result.json").write_text(
+        json.dumps(
+            {
+                "app": "demo",
+                "platform": "Windows",
+                "model": "gpu",
+                "devices": "local",
+                "ctime": "2026-01-01-00-00-00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    cap_dir = scene_dir / "gpu" / "gpu_cap"
+    doc = _document(
+        thumbnail={
+            "file": "thumbnail.png",
+            "width": 2,
+            "height": 2,
+            "format": "png",
+        }
+    )
+    write_capture_files(cap_dir, doc, replay=_replay())
+    (cap_dir / "thumbnail.png").write_bytes(encode_png(_rgba_thumb(2, 2), 2, 2))
+    report = ReportData(
+        scene=scene,
+        path=str(scene_dir),
+        metadata={"app": "demo"},
+        result={},
+        logs={},
+        captures=[{"name": "gpu_cap", "kind": "gpu", "size": 100}],
+    )
+    detail = CaptureDetail()
+    try:
+        detail.set_capture(report, "gpu_cap")
+        assert detail.error == ""
+        assert detail.kind == "gpu"
+        preview = detail.gpu_detail.thumbnail_pixmap
+        assert preview is not None
+        assert not preview.isNull()
+        assert preview.width() == 2
+        assert preview.height() == 2
+        assert detail.gpu_detail.thumbnail["file"] == "thumbnail.png"
+    finally:
+        detail.close()

@@ -278,3 +278,53 @@ def test_collect_rebuilds_legacy_profiler_json_without_options(
     assert len(calls) == 1
     rebuilt = json.loads(json_path.read_text(encoding="utf-8"))
     assert rebuilt["options"]["max_frames"] == 1000
+
+
+def test_export_package_includes_gpu_thumbnail(tmp_path):
+    from tests.gpu_capture_helpers import write_capture_files
+
+    report_dir = tmp_path / "report"
+    scene = "apm_gpu_thumb"
+    scene_dir = report_dir / scene
+    scene_dir.mkdir(parents=True)
+    (scene_dir / "result.json").write_text(
+        json.dumps({"app": "com.example", "platform": "Android"}),
+        encoding="utf-8",
+    )
+    (scene_dir / "fps.log").write_text("10:00:00=60\n", encoding="utf-8")
+    doc = {
+        "format": "perfcattle-gpu-capture",
+        "format_version": 1,
+        "api": "d3d11",
+        "adapter": {"vendor_id": 0, "device_id": 0, "description": "GPU"},
+        "frame": {"index": 0, "begin_ns": 0, "end_ns": 1},
+        "resources": [],
+        "events": [],
+        "warnings": [],
+        "complete": True,
+        "thumbnail": {
+            "file": "thumbnail.png",
+            "width": 2,
+            "height": 2,
+            "format": "png",
+        },
+    }
+    cap_dir = scene_dir / "gpu" / "cap"
+    write_capture_files(cap_dir, doc)
+    (cap_dir / "thumbnail.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+
+    exporter = ReportPackageExporter(_LogIO(report_dir))
+    collected = exporter.collect("Android", scene)
+    assert collected["has_gpu"] is True
+    assert any(
+        path.endswith("gpu/cap/thumbnail.png") for path in collected["gpu_files"]
+    )
+    result = exporter.export("Android", scene)
+    assert result["status"] == 1
+    with zipfile.ZipFile(result["path"]) as bundle:
+        root = scene + "_export/"
+        names = set(bundle.namelist())
+        assert root + "gpu/cap/thumbnail.png" in names
+        readme = bundle.read(root + "EXPORT_README.txt").decode("utf-8")
+        assert "thumbnail.png" in readme
+        assert "GPU 抓帧缩略图" in readme

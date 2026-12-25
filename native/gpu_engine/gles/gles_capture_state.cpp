@@ -118,6 +118,7 @@ void GlesCaptureState::clear_capture_state_locked() {
   next_resource_id_ = 1;
   reset_bindings_locked();
   context_id_ = 0;
+  thumbnail_recorded_ = false;
   injected_write_failure_.clear();
 }
 
@@ -235,6 +236,7 @@ bool GlesCaptureState::begin_capture(uint32_t frames) {
   last_timestamp_ns_ = 0;
   any_present_ = false;
   write_failed_ = false;
+  thumbnail_recorded_ = false;
   injected_write_failure_.clear();
   last_error_.clear();
   return true;
@@ -540,6 +542,34 @@ void GlesCaptureState::record_present(const char* name, uint32_t surface_id,
   } else {
     ++frame_index_;
   }
+}
+
+bool GlesCaptureState::thumbnail_due() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return active_ && writer_ && !thumbnail_recorded_ && remaining_frames_ == 1u;
+}
+
+bool GlesCaptureState::record_thumbnail_rgba(
+    uint32_t width, uint32_t height, const std::vector<uint8_t>& rgba) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!active_ || !writer_ || thumbnail_recorded_) {
+    return false;
+  }
+  thumbnail_recorded_ = true;
+  // Thumbnail is optional: a write failure records a warning in the capture
+  // but must not mark the capture itself as failed/incomplete.
+  return writer_->write_thumbnail_rgba(width, height, rgba);
+}
+
+void GlesCaptureState::note_thumbnail_unavailable(const std::string& reason) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!active_ || !writer_ || thumbnail_recorded_) {
+    return;
+  }
+  thumbnail_recorded_ = true;
+  const std::string message =
+      "thumbnail unavailable: " + (reason.empty() ? "unknown reason" : reason);
+  (void)writer_->write_warning(message);
 }
 
 }  // namespace perfcattle

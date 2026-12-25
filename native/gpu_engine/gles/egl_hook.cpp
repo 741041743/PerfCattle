@@ -49,8 +49,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "capture_schema.h"
 #include "gles_capture_state.h"
@@ -85,6 +87,9 @@ typedef void (*PFN_glDrawElementsInstanced)(GLenum, GLsizei, GLenum,
                                             const void*, GLsizei);
 typedef EGLBoolean (*PFN_eglQuerySurface)(EGLDisplay, EGLSurface, EGLint,
                                           EGLint*);
+typedef EGLContext (*PFN_eglGetCurrentContext)(void);
+typedef void (*PFN_glReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum,
+                                 GLenum, void*);
 typedef EGLSurface (*PFN_eglCreateWindowSurface)(EGLDisplay, EGLConfig,
                                                  EGLNativeWindowType,
                                                  const EGLint*);
@@ -114,6 +119,9 @@ void* (*g_next_layer_proc)(void*, const char*) = nullptr;
 
 std::atomic<PFN_glGetString> g_next_glGetString{nullptr};
 std::atomic<PFN_eglQuerySurface> g_next_eglQuerySurface{nullptr};
+std::atomic<PFN_eglGetCurrentContext> g_next_eglGetCurrentContext{nullptr};
+std::atomic<PFN_glReadPixels> g_next_glReadPixels{nullptr};
+thread_local bool g_thumbnail_readback_in_progress = false;
 std::atomic<PFN_glClear> g_next_glClear{nullptr};
 std::atomic<PFN_glClearColor> g_next_glClearColor{nullptr};
 std::atomic<PFN_glClearDepthf> g_next_glClearDepthf{nullptr};
@@ -797,9 +805,133 @@ void record_present_guarded(const char* name, EGLDisplay display,
   }
 }
 
+PFN_eglQuerySurface resolve_egl_query_surface() {
+  PFN_eglQuerySurface query =
+      g_next_eglQuerySurface.load(std::memory_order_acquire);
+  if (query == nullptr) {
+    query = reinterpret_cast<PFN_eglQuerySurface>(
+        const_cast<void*>(resolve_next_proc("eglQuerySurface")));
+    if (query != nullptr) {
+      g_next_eglQuerySurface.store(query, std::memory_order_release);
+    }
+  }
+  return query;
+}
+
+PFN_eglGetCurrentContext resolve_egl_get_current_context() {
+  PFN_eglGetCurrentContext current =
+      g_next_eglGetCurrentContext.load(std::memory_order_acquire);
+  if (current == nullptr) {
+    current = reinterpret_cast<PFN_eglGetCurrentContext>(
+        const_cast<void*>(resolve_next_proc("eglGetCurrentContext")));
+    if (current != nullptr) {
+      g_next_eglGetCurrentContext.store(current, std::memory_order_release);
+    }
+  }
+  return current;
+}
+
+PFN_glReadPixels resolve_gl_read_pixels() {
+  PFN_glReadPixels read = g_next_glReadPixels.load(std::memory_order_acquire);
+  if (read == nullptr) {
+    read = reinterpret_cast<PFN_glReadPixels>(
+        const_cast<void*>(resolve_next_proc("glReadPixels")));
+    if (read != nullptr) {
+      g_next_glReadPixels.store(read, std::memory_order_release);
+    }
+  }
+  return read;
+}
+
+/* Captures the default-framebuffer backbuffer as a top-down RGBA8 thumbnail
+ * immediately before the real swap call. Readback is strictly best-effort:
+ * every failure is recorded as a capture warning and logged, and rendering
+ * continues unchanged. */
+void capture_swap_thumbnail_guarded(EGLDisplay display, EGLSurface surface) {
+  try {
+    if (!layer_enabled() || !state().thumbnail_due()) {
+      return;
+    }
+    if (g_thumbnail_readback_in_progress) {
+      return;
+    }
+    g_thumbnail_readback_in_progress = true;
+    struct ReadbackReset {
+      ~ReadbackReset() { g_thumbnail_readback_in_progress = false; }
+    } reset;
+    auto skip = [](const std::string& reason) {
+      state().note_thumbnail_unavailable(reason);
+      log_error("thumbnail readback skipped: " + reason);
+    };
+    if (display == EGL_NO_DISPLAY || surface == EGL_NO_SURFACE) {
+      skip("invalid display or surface");
+      return;
+    }
+    PFN_eglGetCurrentContext current = resolve_egl_get_current_context();
+    if (current == nullptr) {
+      skip("eglGetCurrentContext is unavailable");
+      return;
+    }
+    if (current() == EGL_NO_CONTEXT) {
+      skip("no current GL context at swap");
+      return;
+    }
+    PFN_eglQuerySurface query = resolve_egl_query_surface();
+    if (query == nullptr) {
+      skip("eglQuerySurface is unavailable");
+      return;
+    }
+    EGLint width = 0;
+    EGLint height = 0;
+    if (query(display, surface, EGL_WIDTH, &width) != EGL_TRUE ||
+        query(display, surface, EGL_HEIGHT, &height) != EGL_TRUE ||
+        width <= 0 || height <= 0) {
+      skip("surface dimensions are unavailable");
+      return;
+    }
+    const uint64_t pixel_bytes = static_cast<uint64_t>(width) *
+                                 static_cast<uint64_t>(height) * 4u;
+    if (pixel_bytes > static_cast<uint64_t>(
+                          std::numeric_limits<size_t>::max())) {
+      skip("surface is too large for a thumbnail");
+      return;
+    }
+    PFN_glReadPixels read = resolve_gl_read_pixels();
+    if (read == nullptr) {
+      skip("glReadPixels is unavailable");
+      return;
+    }
+    std::vector<unsigned char> bottom_up(static_cast<size_t>(pixel_bytes));
+    read(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, bottom_up.data());
+
+    // glReadPixels returns bottom-up rows; the capture schema stores top-down
+    // RGBA8 rows.
+    const size_t row_bytes = static_cast<size_t>(width) * 4u;
+    std::vector<uint8_t> top_down(static_cast<size_t>(pixel_bytes));
+    for (EGLint y = 0; y < height; ++y) {
+      const unsigned char* src =
+          bottom_up.data() +
+          static_cast<size_t>(height - 1 - y) * row_bytes;
+      unsigned char* dst =
+          top_down.data() + static_cast<size_t>(y) * row_bytes;
+      std::memcpy(dst, src, row_bytes);
+    }
+    if (!state().record_thumbnail_rgba(static_cast<uint32_t>(width),
+                                       static_cast<uint32_t>(height),
+                                       top_down)) {
+      log_error("thumbnail write failed");
+    }
+  } catch (...) {
+    log_error("thumbnail readback failed");
+  }
+}
+
 EGLBoolean Wrapper_eglSwapBuffers(EGLDisplay display, EGLSurface surface) {
   PFN_eglSwapBuffers next =
       g_next_eglSwapBuffers.load(std::memory_order_acquire);
+  if (next != nullptr) {
+    capture_swap_thumbnail_guarded(display, surface);
+  }
   EGLBoolean result =
       next != nullptr ? next(display, surface) : static_cast<EGLBoolean>(0);
   if (next != nullptr && result == EGL_TRUE) {
@@ -814,6 +946,9 @@ EGLBoolean Wrapper_eglSwapBuffersWithDamageKHR(EGLDisplay display,
                                                EGLint n_rects) {
   PFN_eglSwapBuffersWithDamageKHR next =
       g_next_eglSwapBuffersWithDamageKHR.load(std::memory_order_acquire);
+  if (next != nullptr) {
+    capture_swap_thumbnail_guarded(display, surface);
+  }
   EGLBoolean result =
       next != nullptr ? next(display, surface, rects, n_rects)
                       : static_cast<EGLBoolean>(0);
@@ -875,6 +1010,23 @@ extern "C" PERFCATTLE_GLES_EXPORT void* AndroidGLESLayer_GetProcAddress(
       }
       g_next_eglQuerySurface.store(reinterpret_cast<PFN_eglQuerySurface>(next),
                                    std::memory_order_release);
+      return next;
+    }
+    if (std::strcmp(name, "eglGetCurrentContext") == 0) {
+      if (next == nullptr) {
+        return nullptr;
+      }
+      g_next_eglGetCurrentContext.store(
+          reinterpret_cast<PFN_eglGetCurrentContext>(next),
+          std::memory_order_release);
+      return next;
+    }
+    if (std::strcmp(name, "glReadPixels") == 0) {
+      if (next == nullptr) {
+        return nullptr;
+      }
+      g_next_glReadPixels.store(reinterpret_cast<PFN_glReadPixels>(next),
+                                std::memory_order_release);
       return next;
     }
 #define PERFCATTLE_GLES_INTERCEPT(NAME, TYPE, SLOT, WRAPPER)              \
@@ -993,6 +1145,9 @@ extern "C" void PerfCattleGlesLayer_ResetForTesting() {
   g_next_layer_proc = nullptr;
   g_next_glGetString.store(nullptr, std::memory_order_release);
   g_next_eglQuerySurface.store(nullptr, std::memory_order_release);
+  g_next_eglGetCurrentContext.store(nullptr, std::memory_order_release);
+  g_next_glReadPixels.store(nullptr, std::memory_order_release);
+  g_thumbnail_readback_in_progress = false;
   g_next_glClear.store(nullptr, std::memory_order_release);
   g_next_glClearColor.store(nullptr, std::memory_order_release);
   g_next_glClearDepthf.store(nullptr, std::memory_order_release);

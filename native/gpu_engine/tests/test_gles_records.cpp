@@ -8,6 +8,8 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -77,6 +79,12 @@ CaptureDocument read_document(const fs::path& dir) {
   CaptureDocument doc;
   EXPECT_NO_THROW(doc = CaptureReader::read(dir));
   return doc;
+}
+
+std::string read_file(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
 }
 
 }  // namespace
@@ -573,4 +581,58 @@ TEST(GlesCaptureState, SecondTriggerAfterCaptureOrStopIsRejected) {
   EXPECT_FALSE(stopped.begin_capture(1u));
   EXPECT_NE(stopped.last_error().find("only one capture"), std::string::npos)
       << stopped.last_error();
+}
+
+TEST(GlesCaptureState, ThumbnailIsRecordedOnceOnCompletingSwap) {
+  TempDir dir;
+  GlesCaptureState state;
+  state.set_capture_directory(dir.path);
+  EXPECT_FALSE(state.thumbnail_due());
+
+  ASSERT_TRUE(state.begin_capture(2u));
+  EXPECT_FALSE(state.thumbnail_due());
+  state.record_clear(kGlColorBufferBit);
+  state.record_present("eglSwapBuffers", 0x10u, 0u);
+  EXPECT_TRUE(state.thumbnail_due());
+
+  const std::vector<uint8_t> pixels = {1, 2, 3, 255, 4, 5, 6, 255,
+                                       7, 8, 9, 255, 10, 11, 12, 255};
+  ASSERT_TRUE(state.record_thumbnail_rgba(2u, 2u, pixels)) << state.last_error();
+  EXPECT_FALSE(state.thumbnail_due());
+  EXPECT_FALSE(state.record_thumbnail_rgba(2u, 2u, pixels));
+
+  state.record_present("eglSwapBuffers", 0x10u, 0u);
+  EXPECT_FALSE(state.capture_active());
+  EXPECT_TRUE(state.capture_complete());
+
+  const CaptureDocument doc = read_document(dir.path);
+  EXPECT_TRUE(doc.complete);
+  EXPECT_EQ(doc.api, Api::GLES);
+  ASSERT_TRUE(doc.thumbnail.has_value());
+  EXPECT_EQ(doc.thumbnail->file, "thumbnail.rgba");
+  EXPECT_EQ(doc.thumbnail->width, 2u);
+  EXPECT_EQ(doc.thumbnail->height, 2u);
+  EXPECT_EQ(doc.thumbnail->format, "rgba8");
+  const std::string bytes = read_file(dir.path / "thumbnail.rgba");
+  ASSERT_EQ(bytes.size(), pixels.size());
+  EXPECT_EQ(std::vector<uint8_t>(bytes.begin(), bytes.end()), pixels);
+}
+
+TEST(GlesCaptureState, UnavailableThumbnailWarnsWithoutFailingCapture) {
+  TempDir dir;
+  GlesCaptureState state;
+  state.set_capture_directory(dir.path);
+  ASSERT_TRUE(state.begin_capture(1u));
+  EXPECT_TRUE(state.thumbnail_due());
+  state.note_thumbnail_unavailable("no current GL context at swap");
+  EXPECT_FALSE(state.thumbnail_due());
+  state.record_present("eglSwapBuffersWithDamageKHR", 0x10u, 1u);
+  EXPECT_TRUE(state.capture_complete());
+
+  const CaptureDocument doc = read_document(dir.path);
+  EXPECT_TRUE(doc.complete);
+  EXPECT_FALSE(doc.thumbnail.has_value());
+  ASSERT_FALSE(doc.warnings.empty());
+  EXPECT_NE(doc.warnings.front().find("no current GL context"),
+            std::string::npos);
 }

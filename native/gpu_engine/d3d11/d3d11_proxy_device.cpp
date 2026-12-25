@@ -9,9 +9,12 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstring>
+#include <memory>
 #include <mutex>
 #include <system_error>
 #include <unordered_map>
+#include <vector>
 
 namespace perfcattle {
 namespace {
@@ -73,6 +76,18 @@ std::mutex g_vtable_mutex;
 std::mutex g_teardown_warning_mutex;
 std::vector<std::string> g_teardown_warnings;
 std::atomic<bool> g_hooks_enabled{true};
+thread_local int g_internal_call_depth = 0;
+
+template <typename T>
+struct ComDeleter {
+  void operator()(T* pointer) const noexcept {
+    if (pointer != nullptr) {
+      pointer->Release();
+    }
+  }
+};
+template <typename T>
+using ComPtr = std::unique_ptr<T, ComDeleter<T>>;
 
 struct VtablePatch {
   void** hooked_vtable = nullptr;
@@ -350,7 +365,8 @@ HRESULT STDMETHODCALLTYPE Hook_CreateBuffer(
   }
   const HRESULT hr =
       g_orig_create_buffer(self, desc, initial_data, ppBuffer);
-  if (SUCCEEDED(hr) && ppBuffer != nullptr && *ppBuffer != nullptr) {
+  if (SUCCEEDED(hr) && ppBuffer != nullptr && *ppBuffer != nullptr &&
+      !d3d11_internal_call_suppressed()) {
     try {
       register_buffer_resource(*ppBuffer, desc);
     } catch (...) {
@@ -367,7 +383,8 @@ HRESULT STDMETHODCALLTYPE Hook_CreateTexture2D(
   }
   const HRESULT hr =
       g_orig_create_texture2d(self, desc, initial_data, ppTexture);
-  if (SUCCEEDED(hr) && ppTexture != nullptr && *ppTexture != nullptr) {
+  if (SUCCEEDED(hr) && ppTexture != nullptr && *ppTexture != nullptr &&
+      !d3d11_internal_call_suppressed()) {
     try {
       register_texture2d_resource(*ppTexture, desc);
     } catch (...) {
@@ -384,7 +401,8 @@ HRESULT STDMETHODCALLTYPE Hook_CreateShaderResourceView(
     return E_FAIL;
   }
   const HRESULT hr = g_orig_create_srv(self, resource, desc, ppView);
-  if (SUCCEEDED(hr) && ppView != nullptr && *ppView != nullptr) {
+  if (SUCCEEDED(hr) && ppView != nullptr && *ppView != nullptr &&
+      !d3d11_internal_call_suppressed()) {
     try {
       record_created_srv(*ppView, resource);
     } catch (...) {
@@ -401,7 +419,8 @@ HRESULT STDMETHODCALLTYPE Hook_CreateRenderTargetView(
     return E_FAIL;
   }
   const HRESULT hr = g_orig_create_rtv(self, resource, desc, ppView);
-  if (SUCCEEDED(hr) && ppView != nullptr && *ppView != nullptr) {
+  if (SUCCEEDED(hr) && ppView != nullptr && *ppView != nullptr &&
+      !d3d11_internal_call_suppressed()) {
     try {
       record_created_rtv(*ppView, resource);
     } catch (...) {
@@ -418,7 +437,8 @@ HRESULT STDMETHODCALLTYPE Hook_CreateDepthStencilView(
     return E_FAIL;
   }
   const HRESULT hr = g_orig_create_dsv(self, resource, desc, ppView);
-  if (SUCCEEDED(hr) && ppView != nullptr && *ppView != nullptr) {
+  if (SUCCEEDED(hr) && ppView != nullptr && *ppView != nullptr &&
+      !d3d11_internal_call_suppressed()) {
     try {
       record_created_dsv(*ppView, resource);
     } catch (...) {
@@ -437,7 +457,8 @@ HRESULT STDMETHODCALLTYPE Hook_CreateInputLayout(
   const HRESULT hr = g_orig_create_input_layout(
       self, elements, element_count, shader_bytecode, shader_bytecode_length,
       ppLayout);
-  if (SUCCEEDED(hr) && ppLayout != nullptr && *ppLayout != nullptr) {
+  if (SUCCEEDED(hr) && ppLayout != nullptr && *ppLayout != nullptr &&
+      !d3d11_internal_call_suppressed()) {
     try {
       record_created_input_layout(*ppLayout, elements, element_count);
     } catch (...) {
@@ -454,7 +475,8 @@ HRESULT STDMETHODCALLTYPE Hook_CreateVertexShader(
   }
   const HRESULT hr = g_orig_create_vertex_shader(
       self, bytecode, bytecode_length, class_linkage, ppShader);
-  if (SUCCEEDED(hr) && ppShader != nullptr && *ppShader != nullptr) {
+  if (SUCCEEDED(hr) && ppShader != nullptr && *ppShader != nullptr &&
+      !d3d11_internal_call_suppressed()) {
     try {
       record_created_shader(*ppShader, "vertex", bytecode, bytecode_length);
     } catch (...) {
@@ -471,7 +493,8 @@ HRESULT STDMETHODCALLTYPE Hook_CreatePixelShader(
   }
   const HRESULT hr = g_orig_create_pixel_shader(
       self, bytecode, bytecode_length, class_linkage, ppShader);
-  if (SUCCEEDED(hr) && ppShader != nullptr && *ppShader != nullptr) {
+  if (SUCCEEDED(hr) && ppShader != nullptr && *ppShader != nullptr &&
+      !d3d11_internal_call_suppressed()) {
     try {
       record_created_shader(*ppShader, "pixel", bytecode, bytecode_length);
     } catch (...) {
@@ -488,7 +511,8 @@ HRESULT STDMETHODCALLTYPE Hook_CreateComputeShader(
   }
   const HRESULT hr = g_orig_create_compute_shader(
       self, bytecode, bytecode_length, class_linkage, ppShader);
-  if (SUCCEEDED(hr) && ppShader != nullptr && *ppShader != nullptr) {
+  if (SUCCEEDED(hr) && ppShader != nullptr && *ppShader != nullptr &&
+      !d3d11_internal_call_suppressed()) {
     try {
       record_created_shader(*ppShader, "compute", bytecode, bytecode_length);
     } catch (...) {
@@ -506,11 +530,159 @@ void STDMETHODCALLTYPE Hook_GetImmediateContext(
     return;
   }
   g_orig_get_immediate_context(self, ppContext);
-  if (ppContext != nullptr && *ppContext != nullptr) {
+  if (ppContext != nullptr && *ppContext != nullptr &&
+      !d3d11_internal_call_suppressed()) {
     try {
       install_context_hooks(*ppContext);
     } catch (...) {
     }
+  }
+}
+
+/* Reads back the swapchain backbuffer into a top-down RGBA8 thumbnail before
+ * the real Present call. All internal D3D11 calls are made under
+ * ScopedD3D11InternalCall so the staging texture / device calls are never
+ * recorded as resources/events or re-enter the hook installers. Never throws;
+ * failures are recorded as a capture warning via the capture state. */
+void capture_swapchain_thumbnail(IDXGISwapChain* swapchain) {
+  D3D11CaptureState& state = global_d3d11_capture_state();
+  if (swapchain == nullptr || !state.thumbnail_due()) {
+    return;
+  }
+  try {
+    ScopedD3D11InternalCall internal_guard;
+    auto skip = [&state](const std::string& reason) {
+      state.note_thumbnail_unavailable(reason);
+    };
+
+    ID3D11Device* raw_device = nullptr;
+    if (FAILED(swapchain->GetDevice(
+            IID_ID3D11Device, reinterpret_cast<void**>(&raw_device))) ||
+        raw_device == nullptr) {
+      skip("swapchain device is unavailable");
+      return;
+    }
+    ComPtr<ID3D11Device> device(raw_device);
+
+    UINT buffer_index = 0u;
+    IDXGISwapChain3* swapchain3 = nullptr;
+    if (SUCCEEDED(swapchain->QueryInterface(
+            IID_IDXGISwapChain3,
+            reinterpret_cast<void**>(&swapchain3))) &&
+        swapchain3 != nullptr) {
+      buffer_index = swapchain3->GetCurrentBackBufferIndex();
+      swapchain3->Release();
+    }
+
+    ID3D11Texture2D* raw_backbuffer = nullptr;
+    HRESULT buffer_hr = swapchain->GetBuffer(
+        buffer_index, IID_ID3D11Texture2D,
+        reinterpret_cast<void**>(&raw_backbuffer));
+    if ((FAILED(buffer_hr) || raw_backbuffer == nullptr) &&
+        buffer_index != 0u) {
+      buffer_hr = swapchain->GetBuffer(
+          0u, IID_ID3D11Texture2D, reinterpret_cast<void**>(&raw_backbuffer));
+      buffer_index = 0u;
+    }
+    if (FAILED(buffer_hr) || raw_backbuffer == nullptr) {
+      skip("swapchain backbuffer is unavailable");
+      return;
+    }
+    ComPtr<ID3D11Texture2D> backbuffer(raw_backbuffer);
+
+    D3D11_TEXTURE2D_DESC desc{};
+    backbuffer->GetDesc(&desc);
+    if (desc.Width == 0u || desc.Height == 0u) {
+      skip("backbuffer has zero dimensions");
+      return;
+    }
+    if (desc.SampleDesc.Count > 1u) {
+      skip("MSAA backbuffer (sample_count=" +
+           std::to_string(desc.SampleDesc.Count) + ") is not supported");
+      return;
+    }
+    bool swizzle_bgra = false;
+    switch (desc.Format) {
+      case DXGI_FORMAT_B8G8R8A8_UNORM:
+      case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        swizzle_bgra = true;
+        break;
+      case DXGI_FORMAT_R8G8B8A8_UNORM:
+      case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        swizzle_bgra = false;
+        break;
+      default:
+        skip("unsupported backbuffer format " +
+             std::string(dxgi_format_name(desc.Format)));
+        return;
+    }
+
+    ID3D11DeviceContext* raw_context = nullptr;
+    device->GetImmediateContext(&raw_context);
+    if (raw_context == nullptr) {
+      skip("immediate context is unavailable");
+      return;
+    }
+    ComPtr<ID3D11DeviceContext> context(raw_context);
+
+    D3D11_TEXTURE2D_DESC staging_desc{};
+    staging_desc.Width = desc.Width;
+    staging_desc.Height = desc.Height;
+    staging_desc.MipLevels = 1u;
+    staging_desc.ArraySize = 1u;
+    staging_desc.Format = desc.Format;
+    staging_desc.SampleDesc.Count = 1u;
+    staging_desc.SampleDesc.Quality = 0u;
+    staging_desc.Usage = D3D11_USAGE_STAGING;
+    staging_desc.BindFlags = 0u;
+    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    staging_desc.MiscFlags = 0u;
+    ID3D11Texture2D* raw_staging = nullptr;
+    HRESULT hr =
+        device->CreateTexture2D(&staging_desc, nullptr, &raw_staging);
+    if (FAILED(hr) || raw_staging == nullptr) {
+      skip("failed to create backbuffer staging texture");
+      return;
+    }
+    ComPtr<ID3D11Texture2D> staging(raw_staging);
+
+    context->CopyResource(staging.get(), backbuffer.get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    hr = context->Map(staging.get(), 0u, D3D11_MAP_READ, 0u, &mapped);
+    if (FAILED(hr) || mapped.pData == nullptr) {
+      skip("failed to map backbuffer staging texture");
+      return;
+    }
+
+    std::vector<uint8_t> rgba;
+    try {
+      const size_t row_bytes = static_cast<size_t>(desc.Width) * 4u;
+      rgba.resize(row_bytes * static_cast<size_t>(desc.Height));
+      for (UINT y = 0u; y < desc.Height; ++y) {
+        const uint8_t* src = static_cast<const uint8_t*>(mapped.pData) +
+                             static_cast<size_t>(y) * mapped.RowPitch;
+        uint8_t* dst = rgba.data() + static_cast<size_t>(y) * row_bytes;
+        if (swizzle_bgra) {
+          for (UINT x = 0u; x < desc.Width; ++x) {
+            dst[x * 4u + 0u] = src[x * 4u + 2u];
+            dst[x * 4u + 1u] = src[x * 4u + 1u];
+            dst[x * 4u + 2u] = src[x * 4u + 0u];
+            dst[x * 4u + 3u] = src[x * 4u + 3u];
+          }
+        } else {
+          std::memcpy(dst, src, row_bytes);
+        }
+      }
+    } catch (...) {
+      context->Unmap(staging.get(), 0u);
+      skip("failed to allocate thumbnail pixel buffer");
+      return;
+    }
+    context->Unmap(staging.get(), 0u);
+
+    state.record_thumbnail_rgba(desc.Width, desc.Height, rgba);
+  } catch (...) {
+    // Thumbnail capture is strictly best-effort; never fail Present.
   }
 }
 
@@ -519,6 +691,12 @@ HRESULT STDMETHODCALLTYPE Hook_SwapChainPresent(IDXGISwapChain* self,
                                                 UINT flags) {
   if (g_orig_swapchain_present == nullptr) {
     return E_FAIL;
+  }
+  try {
+    if (global_d3d11_capture_state().thumbnail_due()) {
+      capture_swapchain_thumbnail(self);
+    }
+  } catch (...) {
   }
   const HRESULT hr = g_orig_swapchain_present(self, sync_interval, flags);
   try {
@@ -602,6 +780,18 @@ HRESULT STDMETHODCALLTYPE Hook_FactoryCreateSwapChainForComposition(
 }
 
 }  // namespace
+
+bool d3d11_internal_call_suppressed() noexcept {
+  return g_internal_call_depth > 0;
+}
+
+ScopedD3D11InternalCall::ScopedD3D11InternalCall() noexcept {
+  ++g_internal_call_depth;
+}
+
+ScopedD3D11InternalCall::~ScopedD3D11InternalCall() {
+  --g_internal_call_depth;
+}
 
 D3D11CaptureState& global_d3d11_capture_state() {
   static D3D11CaptureState state;

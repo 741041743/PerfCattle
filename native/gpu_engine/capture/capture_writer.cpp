@@ -10,6 +10,7 @@
 #include <windows.h>
 #endif
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <limits>
@@ -87,8 +88,8 @@ bool CaptureWriter::open(const std::filesystem::path& dir, Api api) {
     return fail("capture path is not a directory: " + dir.string());
   }
 
-  // A stale sidecar from a previous capture in the same directory must never
-  // be paired with the fresh (truncated) capture.pccap below.
+  // A stale sidecar or thumbnail from a previous capture in the same
+  // directory must never be paired with the fresh capture.pccap below.
   const std::filesystem::path stale_sidecar =
       dir / kCaptureSidecarFilename;
   std::error_code stale_ec;
@@ -103,6 +104,26 @@ bool CaptureWriter::open(const std::filesystem::path& dir, Api api) {
     if (remove_ec || std::filesystem::exists(stale_sidecar)) {
       return fail("failed to remove stale capture sidecar '" +
                   stale_sidecar.string() + "': " + remove_ec.message());
+    }
+  }
+  for (const char* thumbnail_name :
+       {kCaptureThumbnailRgbaFilename, kCaptureThumbnailPngFilename}) {
+    const std::filesystem::path stale_thumbnail = dir / thumbnail_name;
+    std::error_code inspect_ec;
+    const bool has_stale_thumbnail =
+        std::filesystem::exists(stale_thumbnail, inspect_ec);
+    if (inspect_ec) {
+      return fail("failed to inspect stale capture thumbnail '" +
+                  stale_thumbnail.string() + "': " + inspect_ec.message());
+    }
+    if (!has_stale_thumbnail) {
+      continue;
+    }
+    std::error_code remove_ec;
+    std::filesystem::remove(stale_thumbnail, remove_ec);
+    if (remove_ec || std::filesystem::exists(stale_thumbnail)) {
+      return fail("failed to remove stale capture thumbnail '" +
+                  stale_thumbnail.string() + "': " + remove_ec.message());
     }
   }
 
@@ -169,6 +190,99 @@ bool CaptureWriter::write_warning(const std::string& message) {
     return false;
   }
   document_.warnings.push_back(message);
+  return true;
+}
+
+bool CaptureWriter::write_thumbnail_rgba(uint32_t width, uint32_t height,
+                                         const std::vector<uint8_t>& rgba) {
+  if (!open_ || finished_) {
+    fail("capture writer is not open");
+    return false;
+  }
+  auto thumbnail_failure = [this](const std::string& reason) {
+    const std::string warning = "thumbnail capture failed: " + reason;
+    (void)write_warning(warning);
+    return false;
+  };
+  if (width == 0u || height == 0u) {
+    return thumbnail_failure("invalid dimensions");
+  }
+  const uint64_t expected_bytes =
+      static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4u;
+  if (rgba.size() < expected_bytes) {
+    return thumbnail_failure("pixel buffer is smaller than width * height * 4");
+  }
+
+  uint32_t step = 1u;
+  if (width > kThumbnailMaxWidth) {
+    step = (width + kThumbnailMaxWidth - 1u) / kThumbnailMaxWidth;
+  }
+  const uint32_t out_width = std::max<uint32_t>(1u, width / step);
+  const uint32_t out_height = std::max<uint32_t>(1u, height / step);
+
+  std::vector<uint8_t> pixels;
+  const size_t out_bytes =
+      static_cast<size_t>(out_width) * static_cast<size_t>(out_height) * 4u;
+  if (step == 1u && out_width == width && out_height == height) {
+    pixels.assign(rgba.begin(), rgba.begin() + static_cast<std::ptrdiff_t>(out_bytes));
+  } else {
+    pixels.resize(out_bytes);
+    for (uint32_t y = 0u; y < out_height; ++y) {
+      const uint8_t* src_row =
+          rgba.data() +
+          static_cast<size_t>(y) * static_cast<size_t>(step) * width * 4u;
+      uint8_t* dst_row = pixels.data() + static_cast<size_t>(y) * out_width * 4u;
+      for (uint32_t x = 0u; x < out_width; ++x) {
+        const uint8_t* src =
+            src_row + static_cast<size_t>(x) * static_cast<size_t>(step) * 4u;
+        uint8_t* dst = dst_row + static_cast<size_t>(x) * 4u;
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        dst[3] = src[3];
+      }
+    }
+  }
+
+  const std::filesystem::path target =
+      directory_ / kCaptureThumbnailRgbaFilename;
+  const std::filesystem::path temp = target.string() + ".tmp";
+  {
+    std::ofstream stream(temp, std::ios::binary | std::ios::trunc);
+    if (!stream.is_open()) {
+      return thumbnail_failure("failed to open '" + temp.string() + "'");
+    }
+    stream.write(reinterpret_cast<const char*>(pixels.data()),
+                 static_cast<std::streamsize>(pixels.size()));
+    if (!stream.good()) {
+      stream.close();
+      std::error_code ignored;
+      std::filesystem::remove(temp, ignored);
+      return thumbnail_failure("failed to write '" + temp.string() + "'");
+    }
+    stream.flush();
+    if (!stream.good()) {
+      stream.close();
+      std::error_code ignored;
+      std::filesystem::remove(temp, ignored);
+      return thumbnail_failure("failed to flush '" + temp.string() + "'");
+    }
+    stream.close();
+  }
+  std::string replace_error;
+  if (!replace_file_atomically(temp, target, &replace_error)) {
+    std::error_code ignored;
+    std::filesystem::remove(temp, ignored);
+    return thumbnail_failure("failed to finalize '" + target.string() +
+                             "': " + replace_error);
+  }
+
+  ThumbnailInfo info;
+  info.file = kCaptureThumbnailRgbaFilename;
+  info.width = out_width;
+  info.height = out_height;
+  info.format = "rgba8";
+  document_.thumbnail = info;
   return true;
 }
 

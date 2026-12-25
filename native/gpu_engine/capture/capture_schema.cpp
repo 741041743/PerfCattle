@@ -277,6 +277,37 @@ EventRecord event_from_json(const nlohmann::json& source) {
   return event;
 }
 
+nlohmann::json to_json(const ThumbnailInfo& thumbnail) {
+  nlohmann::json out = nlohmann::json::object();
+  out["file"] = thumbnail.file;
+  out["width"] = thumbnail.width;
+  out["height"] = thumbnail.height;
+  out["format"] = thumbnail.format;
+  return out;
+}
+
+ThumbnailInfo thumbnail_from_json(const nlohmann::json& source) {
+  if (!source.is_object()) {
+    throw std::runtime_error("thumbnail must be a JSON object");
+  }
+  ThumbnailInfo thumbnail;
+  thumbnail.file = required_string(source, "file", "thumbnail.file", false);
+  thumbnail.width = required_u32(source, "width", "thumbnail.width");
+  if (thumbnail.width == 0u) {
+    throw std::runtime_error("thumbnail.width must be greater than zero");
+  }
+  thumbnail.height = required_u32(source, "height", "thumbnail.height");
+  if (thumbnail.height == 0u) {
+    throw std::runtime_error("thumbnail.height must be greater than zero");
+  }
+  thumbnail.format = required_string(source, "format", "thumbnail.format");
+  if (thumbnail.format != "rgba8" && thumbnail.format != "png") {
+    throw std::runtime_error("unsupported thumbnail format: " +
+                             thumbnail.format);
+  }
+  return thumbnail;
+}
+
 nlohmann::json to_json(const CaptureDocument& document) {
   nlohmann::json out = nlohmann::json::object();
   out["format"] = document.format;
@@ -294,6 +325,9 @@ nlohmann::json to_json(const CaptureDocument& document) {
   }
   out["warnings"] = document.warnings;
   out["complete"] = document.complete;
+  if (document.thumbnail.has_value()) {
+    out["thumbnail"] = to_json(*document.thumbnail);
+  }
   return out;
 }
 
@@ -354,6 +388,11 @@ CaptureDocument document_from_json(const nlohmann::json& source) {
   }
 
   document.complete = required_bool(source, "complete", "complete");
+
+  const auto thumbnail_it = source.find("thumbnail");
+  if (thumbnail_it != source.end() && !thumbnail_it->is_null()) {
+    document.thumbnail = thumbnail_from_json(*thumbnail_it);
+  }
   return document;
 }
 

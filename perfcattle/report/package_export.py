@@ -25,6 +25,7 @@ ZIP 内固定有一层与包同名的根目录，解压时不会把文件散落�
             gpu/<capture>/capture.pccap GPU 抓帧二进制记录
             gpu/<capture>/capture.json  GPU 抓帧元数据与事件/资源摘要
             gpu/<capture>/replay.json   GPU 抓帧分析/回放导出 JSON
+            gpu/<capture>/thumbnail.png GPU 抓帧回拷缩略图（backbuffer 预览，可选）
 
 对比导出（``/apm/export/compare``）在此基础上生成一份对比汇总，并把每份
 报告的导出内容放在 ``scenes/<scene>/`` 下，便于离线查看和二次分析：
@@ -102,8 +103,9 @@ Unity 采集文件与 GPU 抓帧文件（gpu/ 目录）。下面按包内实际�
 - unity/frame_debugger_*.screenshot.png / *.event_*.png：性能牛从 FrameDebugger 详情解析出的当前帧截图与逐事件渲染目标缩略图。
 - gpu/manifest.json：场景内 GPU 抓帧清单（抓帧名称、API、完整性、摘要）。
 - gpu/<capture>/capture.pccap：原生 GPU 引擎写出的二进制抓帧记录（格式 v1，不含命令流/像素数据）。
-- gpu/<capture>/capture.json：GPU 抓帧元数据、事件与资源记录。
+- gpu/<capture>/capture.json：GPU 抓帧元数据、事件与资源记录；如提供缩略图则包含 thumbnail 字段。
 - gpu/<capture>/replay.json：GPU 抓帧分析导出 JSON（显式声明 replay 不支持，不伪造像素或命令回放）。
+- gpu/<capture>/thumbnail.png：GPU 抓帧回拷缩略图（backbuffer 预览，归档时由 RGBA 转为 PNG；旧抓帧或 Vulkan/D3D12 可能没有）。
 - .json：用任意文本编辑器或脚本读取，不需要安装 Unity。
 
 JSON 说明
@@ -149,7 +151,7 @@ ZIP 内所有文件都位于 {root} 下，直接解压即可，不会散落到�
 - scenes/<scene>/unity/frame_debugger_*.frame-debugger.raw：FrameDebugger Player 消息原始载荷（预览像素已省略）。
 - scenes/<scene>/unity/frame_debugger_*.frame-debugger.json：FrameDebugger 当前帧事件、渲染详情与原生分析 JSON。
 - scenes/<scene>/unity/frame_debugger_*.screenshot.png / *.event_*.png：帧截图与逐事件渲染目标缩略图。
-- scenes/<scene>/gpu/manifest.json、gpu/<capture>/capture.pccap、capture.json、replay.json：该报告的 GPU 抓帧清单、二进制记录、元数据与分析导出。
+- scenes/<scene>/gpu/manifest.json、gpu/<capture>/capture.pccap、capture.json、replay.json、thumbnail.png（可选）：该报告的 GPU 抓帧清单、二进制记录、元数据、分析导出与 backbuffer 缩略图。
 
 说明
 ----
@@ -187,6 +189,10 @@ def _describe_member(relative):
             return "GPU 抓帧元数据", "抓帧 API、帧信息、资源与事件记录"
         if lower == "replay.json":
             return "GPU 抓帧分析 JSON", "显式声明 replay 不支持并给出事件/资源摘要，不伪造回放或缩略图"
+        if lower == "thumbnail.png":
+            return "GPU 抓帧缩略图", "backbuffer 回拷预览图（PNG）"
+        if lower == "thumbnail.rgba":
+            return "GPU 抓帧缩略图原始像素", "backbuffer 回拷预览（RGBA8 原始像素，归档时会转换为 PNG）"
         return "GPU 抓帧文件", ""
     if relative == "compare.xls":
         return "对比汇总（Excel）", "指标为行、报告为列；Scenes 工作表列出每份报告的信息"

@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace perfcattle {
 
@@ -99,6 +100,18 @@ class GlesCaptureState {
   void record_present(const char* name, uint32_t surface_id,
                       uint32_t damage_rect_count);
 
+  /* True when an active capture will be completed by the next swap and no
+   * thumbnail has been stored yet. */
+  bool thumbnail_due() const;
+  /* Stores the backbuffer thumbnail (top-down RGBA8) for the frame that the
+   * next swap will complete. Only the first call per capture records one;
+   * thumbnail failures are warnings and never fail the capture. */
+  bool record_thumbnail_rgba(uint32_t width, uint32_t height,
+                             const std::vector<uint8_t>& rgba);
+  /* Marks the thumbnail as unavailable for this capture and records a warning
+   * (without failing the capture). Only the first call is recorded. */
+  void note_thumbnail_unavailable(const std::string& reason);
+
  private:
   void reset_bindings_locked();
   uint64_t start_event_locked(const std::string& kind, const std::string& name,
@@ -131,6 +144,7 @@ class GlesCaptureState {
   uint64_t last_timestamp_ns_ = 0;
   bool any_present_ = false;
   bool write_failed_ = false;
+  bool thumbnail_recorded_ = false;
   std::string injected_write_failure_;
 
   uint64_t context_id_ = 0;

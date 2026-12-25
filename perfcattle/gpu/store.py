@@ -11,6 +11,7 @@ Layout::
                 capture.pccap
                 capture.json
                 replay.json          (optional)
+                thumbnail.png        (optional backbuffer preview)
 
 Manifest entries are relative to the scene directory and validated again on
 read so a hand-edited manifest cannot escape ``gpu/``.
@@ -21,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import time
 from pathlib import Path
 
@@ -31,10 +33,14 @@ from perfcattle.gpu.schema import (
     CAPTURE_FORMAT,
     CAPTURE_FORMAT_VERSION,
     CAPTURE_SIDECAR_FILENAME,
+    THUMBNAIL_PNG_FILENAME,
+    THUMBNAIL_RGBA_FILENAME,
+    capture_thumbnail_info,
     load_capture_json,
     summarize_capture,
     validate_capture_files,
 )
+from perfcattle.unity.frame_assets import encode_png
 
 GPU_DIRNAME = "gpu"
 MANIFEST_FILENAME = "manifest.json"
@@ -205,6 +211,36 @@ def resolve_capture_file(scene_dir, name) -> Path | None:
     return None
 
 
+def resolve_thumbnail_path(capture_dir, metadata) -> Path | None:
+    """Resolve ``metadata['file']`` safely inside ``capture_dir``.
+
+    Returns the thumbnail path only when the file name is a single safe path
+    component, is a regular non-symlink file, and resolves directly inside the
+    capture directory. Traversal names and symlink escapes return ``None``.
+    """
+    if not isinstance(metadata, dict):
+        return None
+    name = metadata.get("file")
+    if not is_safe_component(name):
+        return None
+    root = Path(os.path.abspath(str(capture_dir)))
+    if not root.is_dir():
+        return None
+    candidate = root / name
+    try:
+        if not candidate.is_file() or _is_link(candidate):
+            return None
+        root_real = os.path.realpath(str(root))
+        candidate_real = os.path.realpath(str(candidate))
+    except OSError:
+        return None
+    if os.path.normcase(os.path.dirname(candidate_real)) != os.path.normcase(
+        root_real
+    ):
+        return None
+    return candidate
+
+
 def _directory_size(directory: Path) -> int:
     total = 0
     try:
@@ -319,6 +355,11 @@ def _entry_from_directory(scene_dir, name: str) -> dict | None:
         entry["replay_error"] = replay_error_text
     if entry_warnings:
         entry["warnings"] = entry_warnings
+    thumbnail = capture_thumbnail_info(meta_document)
+    if thumbnail is None:
+        thumbnail = capture_thumbnail_info(document)
+    entry["has_thumbnail"] = thumbnail is not None
+    entry["thumbnail"] = thumbnail
     return entry
 
 
@@ -422,6 +463,189 @@ def _atomic_write_text(path: Path, text: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` via a sibling temp file + atomic replace."""
+    target = Path(path)
+    temp = target.with_name(target.name + ".tmp")
+    try:
+        temp.write_bytes(data)
+        os.replace(temp, target)
+    except Exception:
+        try:
+            if temp.exists():
+                temp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _png_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Return (width, height) from a PNG IHDR chunk, or None if malformed."""
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+        return None
+    width, height = struct.unpack(">II", data[16:24])
+    if width <= 0 or height <= 0:
+        return None
+    return width, height
+
+
+def _resolve_thumbnail_source(source: Path, metadata: dict | None) -> Path | None:
+    """Return a safe, non-symlink thumbnail file inside ``source`` or None."""
+    candidates: list[str] = []
+    if isinstance(metadata, dict):
+        file_name = metadata.get("file")
+        if is_safe_component(file_name):
+            candidates.append(file_name)
+    for name in (THUMBNAIL_RGBA_FILENAME, THUMBNAIL_PNG_FILENAME):
+        if name not in candidates:
+            candidates.append(name)
+    try:
+        source_real = os.path.realpath(str(source))
+    except OSError:
+        return None
+    for name in candidates:
+        candidate = source / name
+        try:
+            if not candidate.is_file() or _is_link(candidate):
+                continue
+            candidate_real = os.path.realpath(str(candidate))
+        except OSError:
+            continue
+        if os.path.normcase(os.path.dirname(candidate_real)) != os.path.normcase(
+            source_real
+        ):
+            continue
+        return candidate
+    return None
+
+
+def _archive_thumbnail(
+    source: Path, dest_dir: Path, fallback_metadata=None
+) -> dict | None:
+    """Copy/convert a capture thumbnail into ``dest_dir`` as thumbnail.png.
+
+    Returns normalized thumbnail metadata (``file: thumbnail.png``,
+    ``format: png``) or None when no usable thumbnail exists. Errors never
+    fail the archive; the capture simply remains thumbnail-less.
+    """
+    metadata = None
+    sidecar = source / CAPTURE_SIDECAR_FILENAME
+    if sidecar.is_file() and not sidecar.is_symlink():
+        try:
+            metadata = capture_thumbnail_info(load_capture_json(sidecar))
+        except Exception:
+            metadata = None
+    if metadata is None:
+        replay = source / REPLAY_FILENAME
+        if replay.is_file() and not replay.is_symlink():
+            try:
+                metadata = capture_thumbnail_info(load_capture_json(replay))
+            except Exception:
+                metadata = None
+    if metadata is None and isinstance(fallback_metadata, dict):
+        metadata = capture_thumbnail_info({"thumbnail": fallback_metadata})
+
+    source_file = _resolve_thumbnail_source(source, metadata)
+    if source_file is None:
+        return None
+    try:
+        raw = source_file.read_bytes()
+    except OSError:
+        logger.debug("failed to read GPU thumbnail %s", source_file, exc_info=True)
+        return None
+
+    source_format = ""
+    if source_file.suffix.lower() == ".png":
+        source_format = "png"
+    elif source_file.suffix.lower() == ".rgba":
+        source_format = "rgba8"
+    elif isinstance(metadata, dict):
+        source_format = str(metadata.get("format") or "")
+    if not source_format:
+        source_format = "png" if _png_dimensions(raw) is not None else "rgba8"
+
+    dest_file = dest_dir / THUMBNAIL_PNG_FILENAME
+    if source_format == "rgba8":
+        width = metadata.get("width") if isinstance(metadata, dict) else None
+        height = metadata.get("height") if isinstance(metadata, dict) else None
+        if not isinstance(width, int) or isinstance(width, bool) or width <= 0:
+            return None
+        if not isinstance(height, int) or isinstance(height, bool) or height <= 0:
+            return None
+        needed = width * height * 4
+        if needed > 64 * 1024 * 1024 or len(raw) < needed:
+            return None
+        try:
+            png_bytes = encode_png(raw[:needed], width, height)
+        except (MemoryError, ValueError):
+            return None
+    elif source_format == "png":
+        png_bytes = raw
+        dims = _png_dimensions(png_bytes)
+        width = metadata.get("width") if isinstance(metadata, dict) else None
+        height = metadata.get("height") if isinstance(metadata, dict) else None
+        if (
+            not isinstance(width, int)
+            or isinstance(width, bool)
+            or width <= 0
+            or not isinstance(height, int)
+            or isinstance(height, bool)
+            or height <= 0
+        ):
+            if dims is None:
+                return None
+            width, height = dims
+    else:
+        return None
+
+    try:
+        _atomic_write_bytes(dest_file, png_bytes)
+    except OSError:
+        logger.debug("failed to write archived GPU thumbnail %s", dest_file, exc_info=True)
+        return None
+    return {
+        "file": THUMBNAIL_PNG_FILENAME,
+        "width": int(width),
+        "height": int(height),
+        "format": "png",
+    }
+
+
+def _update_archived_thumbnail_metadata(dest_dir: Path, metadata: dict | None) -> None:
+    """Sync archived capture.json/replay.json top-level ``thumbnail`` metadata."""
+    for filename in (CAPTURE_SIDECAR_FILENAME, REPLAY_FILENAME):
+        path = dest_dir / filename
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            document = load_capture_json(path)
+        except Exception:
+            continue
+        if not isinstance(document, dict):
+            continue
+        current = document.get("thumbnail")
+        if metadata is None:
+            if "thumbnail" not in document:
+                continue
+            updated = dict(document)
+            updated.pop("thumbnail", None)
+        else:
+            if current == metadata:
+                continue
+            updated = dict(document)
+            updated["thumbnail"] = dict(metadata)
+        try:
+            _atomic_write_text(
+                path, json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
+            )
+        except OSError:
+            logger.debug(
+                "failed to update archived GPU thumbnail metadata in %s",
+                path,
+                exc_info=True,
+            )
 
 
 def _update_sidecar_warnings(sidecar: Path, extra_warnings) -> None:
@@ -646,6 +870,16 @@ def archive_gpu_capture(
                 "GPU capture directory has no capture files: {}".format(source)
             )
         validation_errors = validate_capture_files(dest_dir)
+        archived_thumbnail = None
+        if not validation_errors:
+            archived_thumbnail = _archive_thumbnail(
+                source, dest_dir, getattr(capture, "thumbnail", None)
+            )
+            _update_archived_thumbnail_metadata(dest_dir, archived_thumbnail)
+        else:
+            # Invalid captures are archived without a preview, matching the
+            # existing "valid captures only" policy for derived assets.
+            _update_archived_thumbnail_metadata(dest_dir, None)
         summary = _read_summary(scene, dest_name, capture)
         if not summary and (dest_dir / CAPTURE_SIDECAR_FILENAME).is_file():
             try:
@@ -663,6 +897,12 @@ def archive_gpu_capture(
                 except (TypeError, ValueError):
                     recorded = 0
                 summary["warning_count"] = max(recorded, len(capture_warnings))
+        if isinstance(summary, dict) and (summary or archived_thumbnail):
+            summary = dict(summary)
+            summary["has_thumbnail"] = archived_thumbnail is not None
+            summary["thumbnail"] = (
+                dict(archived_thumbnail) if archived_thumbnail else None
+            )
         api = (
             getattr(capture, "api", "")
             or summary.get("api")
@@ -714,6 +954,8 @@ def archive_gpu_capture(
             "warning_count": summary.get("warning_count", len(getattr(capture, "warnings", []) or [])),
             "summary": summary,
             "has_replay": (dest_dir / REPLAY_FILENAME).is_file(),
+            "has_thumbnail": archived_thumbnail is not None,
+            "thumbnail": dict(archived_thumbnail) if archived_thumbnail else None,
         }
         merged_warnings = _merge_warnings(
             getattr(capture, "warnings", None),

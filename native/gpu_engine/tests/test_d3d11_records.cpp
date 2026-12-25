@@ -14,6 +14,8 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -78,6 +80,18 @@ std::vector<uint32_t> json_id_array(const nlohmann::json& details,
     ids.push_back(item.get<uint32_t>());
   }
   return ids;
+}
+
+std::string read_file(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+}
+
+CaptureDocument read_document(const std::filesystem::path& dir) {
+  CaptureDocument doc;
+  EXPECT_NO_THROW(doc = CaptureReader::read(dir));
+  return doc;
 }
 
 }  // namespace
@@ -565,4 +579,83 @@ TEST(D3D11CaptureState, SecondTriggerAfterStopIsRejected) {
   EXPECT_NE(state.last_error().find("only one capture"), std::string::npos)
       << state.last_error();
   EXPECT_FALSE(state.capture_active());
+}
+
+TEST(D3D11CaptureState, ThumbnailIsRecordedOnceOnCompletingFrame) {
+  TempDir dir;
+  D3D11CaptureState state;
+  state.set_capture_directory(dir.path);
+  EXPECT_FALSE(state.thumbnail_due());
+
+  ASSERT_TRUE(state.begin_capture(2u));
+  EXPECT_FALSE(state.thumbnail_due());
+  state.record_clear_rtv(1u, nullptr);
+  state.record_present(0x10u, 0u, 0u);
+  // One requested frame remains: the next Present completes the capture.
+  EXPECT_TRUE(state.thumbnail_due());
+
+  const std::vector<uint8_t> pixels = {10, 20, 30, 255, 40, 50, 60, 255,
+                                       70, 80, 90, 255, 100, 110, 120, 255};
+  ASSERT_TRUE(state.record_thumbnail_rgba(2u, 2u, pixels)) << state.last_error();
+  EXPECT_FALSE(state.thumbnail_due());
+  // A second thumbnail attempt within the same capture is ignored.
+  EXPECT_FALSE(state.record_thumbnail_rgba(2u, 2u, pixels));
+
+  state.record_present(0x10u, 0u, 0u);
+  EXPECT_FALSE(state.capture_active());
+  EXPECT_TRUE(state.capture_complete());
+
+  const CaptureDocument doc = read_document(dir.path);
+  EXPECT_TRUE(doc.complete);
+  ASSERT_TRUE(doc.thumbnail.has_value());
+  EXPECT_EQ(doc.thumbnail->file, "thumbnail.rgba");
+  EXPECT_EQ(doc.thumbnail->width, 2u);
+  EXPECT_EQ(doc.thumbnail->height, 2u);
+  EXPECT_EQ(doc.thumbnail->format, "rgba8");
+  const std::string bytes = read_file(dir.path / "thumbnail.rgba");
+  ASSERT_EQ(bytes.size(), pixels.size());
+  EXPECT_EQ(std::vector<uint8_t>(bytes.begin(), bytes.end()), pixels);
+}
+
+TEST(D3D11CaptureState, UnavailableThumbnailWarnsWithoutFailingCapture) {
+  TempDir dir;
+  D3D11CaptureState state;
+  state.set_capture_directory(dir.path);
+  ASSERT_TRUE(state.begin_capture(1u));
+  EXPECT_TRUE(state.thumbnail_due());
+  state.note_thumbnail_unavailable("MSAA backbuffer is not supported");
+  EXPECT_FALSE(state.thumbnail_due());
+  state.note_thumbnail_unavailable("second reason is ignored");
+  state.record_present(0x10u, 0u, 0u);
+  EXPECT_TRUE(state.capture_complete());
+
+  const CaptureDocument doc = read_document(dir.path);
+  EXPECT_TRUE(doc.complete);
+  EXPECT_FALSE(doc.thumbnail.has_value());
+  ASSERT_FALSE(doc.warnings.empty());
+  EXPECT_NE(doc.warnings.front().find("MSAA backbuffer"), std::string::npos);
+  bool has_second = false;
+  for (const std::string& warning : doc.warnings) {
+    if (warning.find("second reason") != std::string::npos) {
+      has_second = true;
+    }
+  }
+  EXPECT_FALSE(has_second);
+}
+
+TEST(D3D11CaptureState, ThumbnailWriteFailureWarnsWithoutFailingCapture) {
+  TempDir dir;
+  D3D11CaptureState state;
+  state.set_capture_directory(dir.path);
+  ASSERT_TRUE(state.begin_capture(1u));
+  EXPECT_FALSE(state.record_thumbnail_rgba(2u, 2u, std::vector<uint8_t>(3u)));
+  EXPECT_FALSE(state.thumbnail_due());
+  state.record_present(0x10u, 0u, 0u);
+  EXPECT_TRUE(state.capture_complete());
+
+  const CaptureDocument doc = read_document(dir.path);
+  EXPECT_TRUE(doc.complete);
+  EXPECT_FALSE(doc.thumbnail.has_value());
+  ASSERT_FALSE(doc.warnings.empty());
+  EXPECT_NE(doc.warnings.front().find("thumbnail"), std::string::npos);
 }

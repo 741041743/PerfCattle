@@ -156,7 +156,10 @@ accepts it unchanged, and adds a top-level `replay` object:
 Notes:
 
 - `summary.warning_count` counts the original capture warnings (`warnings`);
-  `replay.warnings` lists replay limitations (and `thumbnail` is always `null`).
+  `replay.warnings` lists replay limitations (and `replay.thumbnail` is always
+  `null`). A capture document may carry an unrelated top-level `thumbnail`
+  object describing the optional backbuffer preview (see "Backbuffer
+  thumbnails" below); `gpu_replay` does not fabricate render-target readback.
 - In C++ (`replay/d3d11_replay.h`), `replay_capture()` with
   `ReplayOptions::include_thumbnail = true` appends a warning that render-target
   thumbnail readback is unavailable instead of fabricating pixels.
@@ -168,6 +171,61 @@ Notes:
 - The committed fixture `tests/fixtures/gpu_d3d11_expected.json` is produced
   deterministically from the synthetic capture in `tests/test_replay.cpp`:
   `PERFCATTLE_FIXTURE_DIR=tests/fixtures native/build/test_replay.exe --gtest_filter=*GeneratesExpectedFixture*`.
+
+## Backbuffer thumbnails (D3D11 and GLES)
+
+Downloaded/uncompressed captures may include an optional top-level `thumbnail`
+object in `capture.json` alongside `capture.pccap`:
+
+```json
+"thumbnail": {"file": "thumbnail.rgba", "width": 480, "height": 270, "format": "rgba8"}
+```
+
+- `format` is `"rgba8"` (top-down rows, 4 bytes/pixel, stored as
+  `thumbnail.rgba`) or `"png"` (`thumbnail.png`, used by archived captures).
+  The field is optional: older captures and backends without readback omit it
+  and remain schema-valid.
+- Captured only once per capture, from the frame whose present completes the
+  capture window (`remaining_frames == 1`). Larger buffers are
+  nearest-neighbour downscaled with an integer step to a maximum width of
+  **480** (`step = ceil(width / 480)`, `out = width/step x height/step`); e.g.
+  256x256 stays 256x256, 640x480 becomes 320x240, 1080x2400 becomes 360x800.
+- **D3D11:** before the real `Present` call on the completing frame, the hook
+  gets the current backbuffer (buffer 0, or `IDXGISwapChain3::
+  GetCurrentBackBufferIndex` when available), copies it to a CPU-readable
+  staging texture, maps with `D3D11_MAP_READ`, converts `R8G8B8A8_UNORM(_SRGB)`
+  directly and `B8G8R8A8_UNORM(_SRGB)` with BGRA→RGBA swizzling, honors
+  `RowPitch`, then unmaps/releases everything. MSAA backbuffers
+  (`SampleDesc.Count > 1`) and other formats are skipped with a capture
+  warning. Internal `CreateTexture2D`/`GetImmediateContext` calls run under a
+  thread-local suppression guard so the staging texture and context calls are
+  never recorded as resources/events and cannot recurse; rendering state and
+  `Present` results are untouched. Covers both `D3D11CreateDeviceAndSwapChain`
+  and factory-created swapchains (same `Present` hook).
+- **GLES/EGL:** in both `eglSwapBuffers` and
+  `eglSwapBuffersWithDamageKHR` wrappers, before forwarding the swap, the
+  layer checks `eglGetCurrentContext() != EGL_NO_CONTEXT`, queries
+  `EGL_WIDTH`/`EGL_HEIGHT` via the next `eglQuerySurface`, resolves the next
+  `glReadPixels` and reads `GL_RGBA`/`GL_UNSIGNED_BYTE` rows. Rows are flipped
+  vertically to top-down, then stored/downscaled the same way. Readback
+  failures (missing next proc, no current context, surface query failure, size
+  mismatch) only record a capture warning and logcat error; the swap and
+  capture completion still proceed normally.
+- **Archival/UI:** `perfcattle.gpu.store.archive_gpu_capture` copies a PNG
+  thumbnail or converts `thumbnail.rgba` to `thumbnail.png` with the stdlib
+  `perfcattle.unity.frame_assets.encode_png` (already downscaled), writes it
+  atomically, updates archived `capture.json`/`replay.json` metadata
+  (`file: "thumbnail.png"`, `format: "png"`, same width/height) and the
+  manifest entry (`thumbnail`, `has_thumbnail`). Traversal/symlink names are
+  rejected; invalid captures are archived without a preview. The desktop GPU
+  capture detail shows the thumbnail scaled with aspect ratio and falls back to
+  "无缩略图" when absent, missing, corrupt or outside the capture directory.
+  Report/comparison ZIP exports include `gpu/<capture>/thumbnail.png` via
+  `gpu/**`.
+- **Not yet supported:** D3D12 and Vulkan captures currently produce no
+  thumbnail metadata/file (their captures remain complete and valid). Windows
+  D3D11 and Android GLES (core and KHR swap paths) are implemented and
+  verified.
 
 ## Android capture backends (Vulkan and GLES/EGL)
 
@@ -304,7 +362,7 @@ result = controller.capture(
     info["serial"],
     "com.perfcattle.vulkantest",
     "native/build/android/perfcattle-gpulayer.apk",
-    "captures/out",                             # capture.pccap + capture.json written here
+    "captures/out",                             # capture.pccap + capture.json (+ optional thumbnail) written here
     app_apk="native/build/android/perfcattle-vulkantest.apk",
     frames=1,
     timeout=15.0,
@@ -387,6 +445,7 @@ adb shell settings put global <key> <prior-value>   # or delete if previously un
 adb shell setprop <prop> <prior-value>              # or setprop <prop> '' if previously unset
 adb shell am force-stop <package>
 adb shell run-as <package> rm -f <relative-dir>/capture.pccap <relative-dir>/capture.json
+adb shell run-as <package> rm -f <relative-dir>/thumbnail.rgba <relative-dir>/thumbnail.png
 # verify: restored settings/properties equal the snapshot (unset = null/empty)
 ```
 
@@ -423,17 +482,22 @@ events, the backend's resources, present event swap details (`swap: "core"` or
 `gpu_replay.exe` JSON export for that API, exact restore of the sentinels
 through raw adb (the GLES test also asserts `gpu_debug_layers` stayed untouched
 and the Vulkan test leaves the GLES keys untouched), and final cleanup state
-after removing the sentinels (leaving the device clean). If the device does not
-advertise `EGL_KHR_swap_buffers_with_damage`, the `khr` case detects the app's
-fallback log and skips with a clear reason instead of failing. Without
-`PERFCATTLE_ANDROID_E2E=1` the tests are skipped so CI stays green.
+after removing the sentinels (leaving the device clean). The GLES test also
+asserts the `thumbnail.rgba` file and `capture.json.thumbnail` metadata (raw
+RGBA8, width <= 480, file size w*h*4) and checks sampled pixels against the
+test app's known clear color (top-left corner) and triangle color (center). If
+the device does not advertise `EGL_KHR_swap_buffers_with_damage`, the `khr`
+case detects the app's fallback log and skips with a clear reason instead of
+failing. Without `PERFCATTLE_ANDROID_E2E=1` the tests are skipped so CI stays
+green.
 
 ### Limitations / notes
 
 - Single capture per process, first-frame (or first N presents) style capture:
   resources/events are recorded from device creation up to the Nth present;
-  pixel data and command replay are not captured (`gpu_replay` reports
-  `replay.supported: false`, as for D3D11).
+  the GPU command stream is not captured (`gpu_replay` reports
+  `replay.supported: false`, as for D3D11). Vulkan captures do not currently
+  produce a backbuffer thumbnail (GLES does; see "Backbuffer thumbnails").
 - Multi-ABI APKs (`arm64-v8a` + `armeabi-v7a`). Compilation, packaging and ELF
   ABI for both ABIs are verified statically (including a 32-bit ARM calling
   convention fix for the Vulkan layer and pointer-width dispatch keys).
@@ -556,8 +620,9 @@ swallowing capture errors to logcat tag `PerfCattleGlesLayer`): `glClear`,
 `glBindBuffer`, `glBindFramebuffer`, `glDrawArrays`, `glDrawElements`,
 `glDrawArraysInstanced`, `glDrawElementsInstanced`, `eglCreateWindowSurface`,
 `eglCreateContext`, `eglMakeCurrent`, `eglSwapBuffers`, and
-`eglSwapBuffersWithDamageKHR` (plus `glGetString`/`eglQuerySurface` passed
-through for adapter/surface metadata). Records use the shared capture format v1
+`eglSwapBuffersWithDamageKHR` (plus `glGetString`/`eglQuerySurface`/
+`eglGetCurrentContext`/`glReadPixels` passed through for adapter, surface and
+thumbnail readback). Records use the shared capture format v1
 with `api: "gles"`, adapter `vendor_id=0`, `device_id=0`, and description from
 `GL_VENDOR | GL_RENDERER | GL_VERSION`:
 
@@ -571,7 +636,9 @@ with `api: "gles"`, adapter `vendor_id=0`, `device_id=0`, and description from
   (`eglSwapBuffers` / `eglSwapBuffersWithDamageKHR` with surface, damage rect
   count, and `swap: "core"` for `eglSwapBuffers` or `swap: "khr"` for
   `eglSwapBuffersWithDamageKHR`). The frame begins at the first recorded event and ends at Present;
-  after `debug.perfcattle.frames` presents the writer is finalized with
+  before the completing swap, the default-framebuffer backbuffer is read into a
+  `thumbnail.rgba` preview (see "Backbuffer thumbnails" above); after
+  `debug.perfcattle.frames` presents the writer is finalized with
   `complete=true`. Bindings are tracked across calls and reset on context
   changes (`eglMakeCurrent`). A layer destructor finalizes an unfinished active
   capture as incomplete with a warning. A present is recorded only when the
@@ -604,9 +671,11 @@ The KHR swap path is verified on device: the layer records the present event as
 
 ### Limitations / notes (GLES)
 
-- Single capture per process, first-frame/N-present window; no pixel data or
-  command replay (`gpu_replay` exports GLES captures with `replay.supported:
-  false` and a GLES-specific warning).
+- Single capture per process, first-frame/N-present window; the optional
+  backbuffer thumbnail is captured before the completing swap, but the GPU
+  command stream and render-target/offscreen pixel data are not captured
+  (`gpu_replay` exports GLES captures with `replay.supported: false` and a
+  GLES-specific warning).
 - Multi-ABI (`arm64-v8a` + `armeabi-v7a`) APIs 24+; runtime e2e is validated on
   `arm64-v8a` only (the reference device is 64-bit-only), while `armeabi-v7a`
   is build/packaging verified and requires a 32-bit-capable device/emulator for
@@ -674,7 +743,9 @@ Adapter vendor/device/description come from `IDXGIDevice::GetAdapter()`.
 
 ### Limitations / notes (D3D11)
 
-- **Observation only, format v1:** no pixel data and no GPU command stream are
+- **Observation only, format v1:** the optional `thumbnail.rgba` backbuffer
+  preview is captured before the completing `Present` (see "Backbuffer
+  thumbnails"); no GPU command stream or general render-target pixel readback is
   stored. `gpu_replay.exe` performs an analysis/export (`replay.supported:
   false`) instead of re-executing commands; render-target thumbnails are never
   fabricated.
@@ -802,7 +873,9 @@ DXGI (`IDXGIDevice` when available, otherwise `GetAdapterLuid` matched against
 - Descriptor views are keyed by their CPU descriptor handle address captured at
   `CreateRenderTargetView`/`CreateDepthStencilView`; descriptors copied to
   other handles are not correlated.
-- Observation only: no pixel data and no command stream are stored.
+- Observation only: no GPU command stream is stored; D3D12 backbuffer
+  thumbnails are not yet supported (no `thumbnail` metadata/file is produced;
+  captures remain valid).
   `gpu_replay.exe --input <capture dir> --json <out>` exports the same JSON
   contract for D3D12 captures as for D3D11/Vulkan with `replay.supported=false`
   and a `D3D12 GPU command replay is not supported for capture format v1`

@@ -2,6 +2,7 @@
 #define PERFCATTLE_GPU_CAPTURE_CAPTURE_SCHEMA_H
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,8 @@ inline constexpr uint32_t kCaptureFormatVersion = 1u;
 inline constexpr char kPccapMagic[8] = {'P', 'C', 'G', 'P', 'U', 'C', 'A', 'P'};
 inline constexpr const char* kCaptureBinaryFilename = "capture.pccap";
 inline constexpr const char* kCaptureSidecarFilename = "capture.json";
+inline constexpr const char* kCaptureThumbnailRgbaFilename = "thumbnail.rgba";
+inline constexpr const char* kCaptureThumbnailPngFilename = "thumbnail.png";
 
 /* Binary record type tags in capture.pccap. */
 inline constexpr uint32_t kRecordResource = 1u;
@@ -69,6 +72,15 @@ struct EventRecord {
   nlohmann::json details = nlohmann::json::object();
 };
 
+/* Optional backbuffer thumbnail stored next to the capture files. Raw RGBA8
+ * files are top-down rows, 4 bytes per pixel. */
+struct ThumbnailInfo {
+  std::string file;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::string format = "rgba8"; /* "rgba8" or "png" */
+};
+
 struct CaptureDocument {
   std::string format = kCaptureFormat;
   uint32_t format_version = kCaptureFormatVersion;
@@ -79,6 +91,7 @@ struct CaptureDocument {
   std::vector<EventRecord> events;
   std::vector<std::string> warnings;
   bool complete = false;
+  std::optional<ThumbnailInfo> thumbnail;
 };
 
 /* JSON conversion helpers. Required fields must be present and non-null and
@@ -96,6 +109,9 @@ ResourceRecord resource_from_json(const nlohmann::json& json);
 
 nlohmann::json to_json(const EventRecord& event);
 EventRecord event_from_json(const nlohmann::json& json);
+
+nlohmann::json to_json(const ThumbnailInfo& thumbnail);
+ThumbnailInfo thumbnail_from_json(const nlohmann::json& json);
 
 nlohmann::json to_json(const CaptureDocument& document);
 CaptureDocument document_from_json(const nlohmann::json& json);
