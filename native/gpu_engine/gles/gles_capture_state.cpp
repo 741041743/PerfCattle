@@ -523,7 +523,7 @@ void GlesCaptureState::record_present(const char* name, uint32_t surface_id,
   if (!active_ || !writer_) {
     return;
   }
-  if (require_frame_work_for_first_present_ && !frame_started_) {
+  if (!present_recordable_locked()) {
     // No non-Present frame event has been recorded since the capture began at
     // the trigger boundary: this Present comes from another in-process EGL
     // context. Ignore it so the target's next full frame is recorded.
@@ -577,15 +577,26 @@ void GlesCaptureState::record_present(const char* name, uint32_t surface_id,
   }
 }
 
+bool GlesCaptureState::present_recordable_locked() const {
+  return active_ && writer_ &&
+         !(require_frame_work_for_first_present_ && !frame_started_);
+}
+
+bool GlesCaptureState::present_recordable() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return present_recordable_locked();
+}
+
 bool GlesCaptureState::thumbnail_due() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return active_ && writer_ && !thumbnail_recorded_ && remaining_frames_ == 1u;
+  return present_recordable_locked() && !thumbnail_recorded_ &&
+         remaining_frames_ == 1u;
 }
 
 bool GlesCaptureState::record_thumbnail_rgba(
     uint32_t width, uint32_t height, const std::vector<uint8_t>& rgba) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!active_ || !writer_ || thumbnail_recorded_) {
+  if (!present_recordable_locked() || thumbnail_recorded_) {
     return false;
   }
   thumbnail_recorded_ = true;
@@ -596,7 +607,7 @@ bool GlesCaptureState::record_thumbnail_rgba(
 
 void GlesCaptureState::note_thumbnail_unavailable(const std::string& reason) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!active_ || !writer_ || thumbnail_recorded_) {
+  if (!present_recordable_locked() || thumbnail_recorded_) {
     return;
   }
   thumbnail_recorded_ = true;

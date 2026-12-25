@@ -487,9 +487,6 @@ void VulkanCaptureState::record_queue_submit(uint64_t queue_key,
 void VulkanCaptureState::record_present(uint32_t swapchain_id,
                                         uint32_t image_index) {
   std::lock_guard<std::mutex> lock(mutex_);
-  current_swapchain_ = swapchain_id;
-  current_swapchain_image_ = image_index;
-  have_swapchain_image_ = true;
   if (!active_ || !writer_) {
     return;
   }
@@ -499,6 +496,9 @@ void VulkanCaptureState::record_present(uint32_t swapchain_id,
     // (e.g. HWUI). Ignore it so the target's next full frame is recorded.
     return;
   }
+  current_swapchain_ = swapchain_id;
+  current_swapchain_image_ = image_index;
+  have_swapchain_image_ = true;
   require_frame_work_for_first_present_ = false;
   any_present_ = true;
   nlohmann::json details = nlohmann::json::object();

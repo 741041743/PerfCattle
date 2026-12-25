@@ -381,6 +381,40 @@ TEST(VulkanCaptureState, BoundaryCaptureSkipsPresentWithoutFrameWork) {
   EXPECT_EQ(doc.events[1].details.at("image_index").get<uint32_t>(), 2u);
 }
 
+TEST(VulkanCaptureState, BoundaryCaptureSkippedPresentDoesNotUpdateSwapchainState) {
+  TempDir dir;
+  VulkanCaptureState state;
+  state.set_capture_directory(dir.path);
+  const uint32_t swapchain_a =
+      state.register_resource(0x1, make_resource("swapchain", "target_swapchain"));
+  const uint32_t swapchain_b =
+      state.register_resource(0x2, make_resource("swapchain", "foreign_swapchain"));
+
+  // Pre-capture acquire from the target context establishes its state.
+  state.record_acquire_next_image(swapchain_a, 0u);
+  ASSERT_TRUE(state.begin_capture(1u, true));
+
+  // A skipped empty Present from another swapchain must not overwrite the
+  // current swapchain/image state used by subsequent frame events.
+  state.record_present(swapchain_b, 5u);
+  EXPECT_TRUE(state.capture_active());
+
+  state.record_render_pass_begin(0x40u, 0x41u, 0x42u, 2u, 2u);
+  state.record_present(swapchain_a, 0u);
+  EXPECT_TRUE(state.capture_complete());
+
+  const CaptureDocument doc = read_document(dir.path);
+  EXPECT_TRUE(doc.complete);
+  ASSERT_EQ(doc.events.size(), 2u);
+  EXPECT_EQ(doc.events[0].kind, "render_pass");
+  EXPECT_EQ(doc.events[0].details.at("swapchain").get<uint32_t>(),
+            swapchain_a);
+  EXPECT_EQ(doc.events[0].details.at("swapchain_image_index").get<uint32_t>(),
+            0u);
+  EXPECT_EQ(doc.events[1].details.at("swapchain").get<uint32_t>(),
+            swapchain_a);
+}
+
 TEST(VulkanCaptureState, CancelBeforeStartRejectsAnyLaterCapture) {
   TempDir dir;
   VulkanCaptureState state;

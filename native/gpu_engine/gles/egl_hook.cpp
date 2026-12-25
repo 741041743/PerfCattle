@@ -78,11 +78,21 @@ namespace {
 
 constexpr const char* kLogTag = "PerfCattleGlesLayer";
 
-void log_info(const std::string& message) {
+void log_info(const char* message) noexcept {
+  __android_log_print(ANDROID_LOG_INFO, kLogTag, "%s",
+                      message == nullptr ? "" : message);
+}
+
+void log_info(const std::string& message) noexcept {
   __android_log_print(ANDROID_LOG_INFO, kLogTag, "%s", message.c_str());
 }
 
-void log_error(const std::string& message) {
+void log_error(const char* message) noexcept {
+  __android_log_print(ANDROID_LOG_ERROR, kLogTag, "%s",
+                      message == nullptr ? "" : message);
+}
+
+void log_error(const std::string& message) noexcept {
   __android_log_print(ANDROID_LOG_ERROR, kLogTag, "%s", message.c_str());
 }
 
@@ -315,10 +325,10 @@ bool layer_enabled() {
   return g_enabled;
 }
 
-/* Latches a capture failure and logs it without ever throwing. Used by the C
- * ABI wrappers (present boundary, tracking) so no exception can escape into
- * libEGL. */
-void latch_capture_failure(const std::string& message) {
+/* Latches a capture failure and logs it without ever throwing or allocating in
+ * the caller. Used by the C ABI wrappers (present boundary, tracking) so no
+ * exception can escape into libEGL. */
+void latch_capture_failure(const char* message) noexcept {
   try {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_capture_start_failed = true;
@@ -326,10 +336,11 @@ void latch_capture_failure(const std::string& message) {
     g_capture_started = false;
   } catch (...) {
   }
-  try {
-    log_error(message);
-  } catch (...) {
-  }
+  log_error(message == nullptr ? "" : message);
+}
+
+void latch_capture_failure(const std::string& message) noexcept {
+  latch_capture_failure(message.c_str());
 }
 
 /* True while resources/commands should be recorded: enabled, capture not
@@ -351,9 +362,15 @@ bool tracking_enabled() {
     }
     return state().capture_active() || !state().capture_finished();
   } catch (const std::exception& error) {
-    latch_capture_failure(
-        std::string("PerfCattle GLES layer tracking check failed (exception): ") +
-        error.what());
+    try {
+      latch_capture_failure(
+          std::string(
+              "PerfCattle GLES layer tracking check failed (exception): ") +
+          error.what());
+    } catch (...) {
+      latch_capture_failure(
+          "PerfCattle GLES layer tracking check failed (exception)");
+    }
     return false;
   } catch (...) {
     latch_capture_failure(
@@ -459,7 +476,8 @@ void ensure_capture_started(bool query_adapter_requested) {
   try {
     {
       std::lock_guard<std::mutex> lock(g_mutex);
-      if (!g_enabled || g_capture_start_failed) {
+      if (!g_enabled || g_capture_start_failed || g_cancelled ||
+          state().capture_finished()) {
         return;
       }
       poll_control_properties_locked(false);
@@ -1186,7 +1204,8 @@ ThumbnailAttempt unavailable_attempt(const std::string& reason) {
 ThumbnailAttempt capture_swap_thumbnail_guarded(EGLDisplay display,
                                                 EGLSurface surface) {
   try {
-    if (!layer_enabled() || !state().thumbnail_due()) {
+    if (!layer_enabled() || !state().present_recordable() ||
+        !state().thumbnail_due()) {
       return ThumbnailAttempt{};
     }
     if (g_thumbnail_readback_in_progress) {
@@ -1404,6 +1423,11 @@ ThumbnailAttempt capture_swap_thumbnail_guarded(EGLDisplay display,
 void commit_thumbnail_attempt(ThumbnailAttempt&& attempt) {
   try {
     if (attempt.state == ThumbnailAttempt::State::None) {
+      return;
+    }
+    // A Present that will be skipped (no frame work after a boundary start)
+    // must not commit a foreign thumbnail or an "unavailable" warning.
+    if (!state().present_recordable()) {
       return;
     }
     if (attempt.state == ThumbnailAttempt::State::Unavailable) {

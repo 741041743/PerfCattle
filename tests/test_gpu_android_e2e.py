@@ -522,7 +522,7 @@ def _wait_for_layer_log_then_cancel(
     marker is never observed this returns without setting cancel_event, so
     capture() reports its own clear timeout instead of a misleading
     cancellation."""
-    launch_deadline = time.monotonic() + 30.0
+    launch_deadline = time.monotonic() + 10.0
     launched = False
     while time.monotonic() < launch_deadline:
         if cancel_event.is_set():
@@ -803,7 +803,7 @@ def test_android_wait_trigger_cancel_end_to_end(tmp_path, api):
                 output_dir,
                 app_apk=app_apk,
                 frames=1,
-                timeout=25.0,
+                timeout=40.0,
                 cancel_event=cancel_event,
                 wait_trigger=True,
                 trigger_delay_ms=-1,
@@ -954,7 +954,7 @@ def test_android_active_capture_cancel_end_to_end(tmp_path, api):
                 output_dir,
                 app_apk=app_apk,
                 frames=240,
-                timeout=25.0,
+                timeout=40.0,
                 cancel_event=cancel_event,
                 wait_trigger=True,
                 trigger_delay_ms=0,

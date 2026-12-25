@@ -110,6 +110,10 @@ class GlesCaptureState {
   void record_present(const char* name, uint32_t surface_id,
                       uint32_t damage_rect_count);
 
+  /* True when an active capture would record the next Present: a writer is
+   * open and, after a boundary start, at least one non-Present frame event has
+   * been recorded since capture began. */
+  bool present_recordable() const;
   /* True when an active capture will be completed by the next swap and no
    * thumbnail has been stored yet. */
   bool thumbnail_due() const;
@@ -129,6 +133,7 @@ class GlesCaptureState {
   void set_error_locked(const std::string& message);
   void set_write_failure_locked(const std::string& message);
   bool take_injected_failure_locked(std::string& message);
+  bool present_recordable_locked() const;
   void clear_capture_state_locked();
   void finish_incomplete_locked(const std::string& warning);
   nlohmann::json binding_details_locked() const;

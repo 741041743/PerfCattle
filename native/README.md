@@ -591,7 +591,7 @@ $env:PERFCATTLE_ANDROID_E2E = "1"
 python -m pytest -q tests/test_gpu_android_e2e.py
 ```
 
-It runs seven cases: the Vulkan test (`test_android_vulkan_capture_end_to_end`),
+It runs nine cases: the Vulkan test (`test_android_vulkan_capture_end_to_end`),
 the GLES test (`test_android_gles_capture_end_to_end`) for both swap paths
 `core` (`eglSwapBuffers`, default) and `khr` (`eglSwapBuffersWithDamageKHR`,
 selected by `debug.perfcattle.test_swap=khr`), wait-trigger captures for both
@@ -599,7 +599,11 @@ Vulkan and GLES (`test_android_wait_trigger_capture_end_to_end`,
 `wait_trigger=True` + `trigger_delay_ms=200`), and wait-trigger cancellation for
 both backends (`test_android_wait_trigger_cancel_end_to_end`, cancel invoked
 while the layer is waiting; asserts `AndroidGpuError` stage `cancel`, no capture
-artifacts, force-stop, state restore and layer `cancel observed` log). Each
+artifacts, force-stop, state restore and layer `cancel observed` log), plus
+active-capture cancellation for both backends
+(`test_android_active_capture_cancel_end_to_end`, cancel after the layer logs
+`capture started at trigger boundary`; asserts incomplete finalize log and
+cleanup). Each
 seeds sentinel pre-existing GPU debug settings/properties (including the three
 new control properties) before capture and asserts schema validity, the expected
 `api`, `complete == true`, frame duration > 0, clear/draw/present events, the
@@ -663,8 +667,10 @@ green.
   resource flush, active-capture cancel finalize) runs while holding the
   layer's global mutex. It occurs at most once per process; other intercepted
   calls may block briefly during that I/O. All exceptions are caught inside
-  the C ABI wrappers (present boundary, tracking, thumbnail commit) and latch
-  a capture failure that is logged to logcat.
+  the C ABI wrappers (present boundary, tracking, start, thumbnail
+  readback/commit) and logged to logcat: present-boundary, tracking and start
+  failures latch a capture failure, while thumbnail readback/commit failures
+  only skip/log the thumbnail and never fail or latch the capture.
 - Resources created before a wait-mode trigger are tracked and flushed at
   `begin_capture`, so on Android processes with HWUI/webview activity the
   pre-trigger resource set can include resources from other in-process Vulkan

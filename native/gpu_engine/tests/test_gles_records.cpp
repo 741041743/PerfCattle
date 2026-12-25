@@ -449,6 +449,42 @@ TEST(GlesCaptureState, CancelAfterCompletePreservesCompletedState) {
   EXPECT_TRUE(doc.complete);
 }
 
+TEST(GlesCaptureState, BoundaryCaptureThumbnailRequiresFrameWork) {
+  TempDir dir;
+  GlesCaptureState state;
+  state.set_capture_directory(dir.path);
+  const uint32_t surface_id =
+      state.register_resource(0x20, make_resource("egl_surface", "egl_surface"));
+
+  ASSERT_TRUE(state.begin_capture(1u, true));
+  // Before any frame work, the next Present (from a foreign surface) is not
+  // recorded: no thumbnail is due, and a foreign readback/warning must not be
+  // latched for that Present.
+  EXPECT_FALSE(state.present_recordable());
+  EXPECT_FALSE(state.thumbnail_due());
+  EXPECT_FALSE(state.record_thumbnail_rgba(1u, 1u, {9, 9, 9, 255}));
+  state.note_thumbnail_unavailable("foreign surface");
+  state.record_present("eglSwapBuffers", surface_id, 0u);
+  EXPECT_TRUE(state.capture_active());
+  EXPECT_FALSE(state.thumbnail_due());
+
+  // Once the target's frame work starts, the thumbnail is due and recorded.
+  state.record_clear(kGlColorBufferBit);
+  EXPECT_TRUE(state.present_recordable());
+  EXPECT_TRUE(state.thumbnail_due());
+  const std::vector<uint8_t> pixels = {1, 2, 3, 255};
+  ASSERT_TRUE(state.record_thumbnail_rgba(1u, 1u, pixels)) << state.last_error();
+  state.record_present("eglSwapBuffers", surface_id, 0u);
+  EXPECT_TRUE(state.capture_complete());
+
+  const CaptureDocument doc = read_document(dir.path);
+  EXPECT_TRUE(doc.complete);
+  EXPECT_TRUE(doc.warnings.empty()) << nlohmann::json(doc.warnings).dump();
+  ASSERT_TRUE(doc.thumbnail.has_value());
+  const std::string bytes = read_file(dir.path / "thumbnail.rgba");
+  EXPECT_EQ(std::vector<uint8_t>(bytes.begin(), bytes.end()), pixels);
+}
+
 TEST(GlesCaptureState, BoundaryCaptureSkipsPresentWithoutFrameWork) {
   TempDir dir;
   GlesCaptureState state;

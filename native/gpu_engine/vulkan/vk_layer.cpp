@@ -57,11 +57,21 @@ namespace {
 constexpr const char* kLayerName = "VK_LAYER_perfcattle_capture";
 constexpr const char* kLogTag = "PerfCattleVkLayer";
 
-void log_info(const std::string& message) {
+void log_info(const char* message) noexcept {
+  __android_log_print(ANDROID_LOG_INFO, kLogTag, "%s",
+                      message == nullptr ? "" : message);
+}
+
+void log_info(const std::string& message) noexcept {
   __android_log_print(ANDROID_LOG_INFO, kLogTag, "%s", message.c_str());
 }
 
-void log_error(const std::string& message) {
+void log_error(const char* message) noexcept {
+  __android_log_print(ANDROID_LOG_ERROR, kLogTag, "%s",
+                      message == nullptr ? "" : message);
+}
+
+void log_error(const std::string& message) noexcept {
   __android_log_print(ANDROID_LOG_ERROR, kLogTag, "%s", message.c_str());
 }
 
@@ -345,9 +355,10 @@ bool layer_enabled() {
   return g_enabled;
 }
 
-/* Latches a capture failure and logs it without throwing. Keeps start state
- * consistent when a poll or begin_capture throws. */
-void latch_capture_failure(const std::string& message) {
+/* Latches a capture failure and logs it without ever throwing or allocating in
+ * the caller. Keeps start state consistent when a poll or begin_capture
+ * throws. */
+void latch_capture_failure(const char* message) noexcept {
   try {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_capture_start_failed = true;
@@ -355,10 +366,11 @@ void latch_capture_failure(const std::string& message) {
     g_capture_started = false;
   } catch (...) {
   }
-  try {
-    log_error(message);
-  } catch (...) {
-  }
+  log_error(message == nullptr ? "" : message);
+}
+
+void latch_capture_failure(const std::string& message) noexcept {
+  latch_capture_failure(message.c_str());
 }
 
 /* True while resources/commands should be recorded: enabled, capture not
@@ -409,7 +421,8 @@ void ensure_capture_started(const perfcattle::AdapterInfo* adapter) {
   try {
     {
       std::lock_guard<std::mutex> lock(g_mutex);
-      if (!g_enabled || g_capture_start_failed) {
+      if (!g_enabled || g_capture_start_failed || g_cancelled ||
+          g_state.capture_finished()) {
         return;
       }
       poll_control_properties_locked(false);

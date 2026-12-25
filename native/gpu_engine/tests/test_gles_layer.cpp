@@ -75,6 +75,7 @@ std::atomic<int> g_fake_bind_buffer_calls{0};
 std::atomic<bool> g_gl_string_available{false};
 std::atomic<bool> g_slow_gl_string{false};
 std::atomic<bool> g_throw_cancel_property_read{false};
+std::atomic<int> g_fake_property_reads{0};
 EGLBoolean g_swap_result = EGL_TRUE;
 std::atomic<int> g_reentrant_next_calls{0};
 int g_surface_width = 2;
@@ -338,6 +339,7 @@ extern "C" int __system_property_get(const char* name, char* value) {
   if (name == nullptr || value == nullptr) {
     return 0;
   }
+  g_fake_property_reads.fetch_add(1);
   if (std::strcmp(name, "debug.perfcattle.cancel") == 0 &&
       g_throw_cancel_property_read.exchange(false)) {
     throw std::runtime_error("injected property read failure");
@@ -426,6 +428,7 @@ struct LayerEnv {
     g_gl_string_available.store(false);
     g_slow_gl_string.store(false);
     g_throw_cancel_property_read.store(false);
+    g_fake_property_reads.store(0);
     g_swap_result = EGL_TRUE;
     g_surface_width = 2;
     g_surface_height = 2;
@@ -1168,6 +1171,7 @@ TEST(GlesLayer, WaitTriggerSkipsInterleavedPresentWithoutFrameWork) {
   ASSERT_NE(AndroidGLESLayer_GetProcAddress(
                 "glGetString", reinterpret_cast<void*>(&fake_glGetString)),
             nullptr);
+  register_thumbnail_procs();
   auto clear = wrapper_for("glClear", &fake_glClear);
   ASSERT_NE(clear, nullptr);
   auto make_current = wrapper_for("eglMakeCurrent", &fake_eglMakeCurrent);
@@ -1178,6 +1182,12 @@ TEST(GlesLayer, WaitTriggerSkipsInterleavedPresentWithoutFrameWork) {
   const EGLSurface surface_a = reinterpret_cast<EGLSurface>(2);
   const EGLSurface surface_b = reinterpret_cast<EGLSurface>(4);
   const EGLContext context = reinterpret_cast<EGLContext>(3);
+  // Distinct readback colors identify whether the foreign surface or the
+  // target surface produced the committed thumbnail.
+  const std::vector<unsigned char> foreign_source = {
+      9, 9, 9, 255, 9, 9, 9, 255, 9, 9, 9, 255, 9, 9, 9, 255};
+  const std::vector<unsigned char> target_source = {
+      1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255};
 
   ASSERT_EQ(make_current(display, surface_a, surface_a, context), EGL_TRUE);
   clear(GL_COLOR_BUFFER_BIT);
@@ -1192,11 +1202,14 @@ TEST(GlesLayer, WaitTriggerSkipsInterleavedPresentWithoutFrameWork) {
 
   // Another EGL surface/context presents next with no recorded frame work.
   // Its empty Present must be ignored rather than completing a present-only
-  // frame.
+  // frame or committing a thumbnail from the foreign surface.
+  g_read_pixels_source = foreign_source;
   ASSERT_EQ(swap(display, surface_b), EGL_TRUE);
   EXPECT_FALSE(fs::exists(env.dir.path / "capture.json"));
+  EXPECT_EQ(g_fake_read_pixels_calls.load(), 0);
 
-  // The target's next complete frame is captured in full.
+  // The target's next complete frame is captured in full with its thumbnail.
+  g_read_pixels_source = target_source;
   clear(GL_COLOR_BUFFER_BIT);
   ASSERT_EQ(swap(display, surface_a), EGL_TRUE);
   ASSERT_TRUE(fs::exists(env.dir.path / "capture.json"));
@@ -1205,6 +1218,41 @@ TEST(GlesLayer, WaitTriggerSkipsInterleavedPresentWithoutFrameWork) {
   EXPECT_EQ(count_events(document, "clear"), 1);
   EXPECT_EQ(count_events(document, "present"), 1);
   EXPECT_EQ(document.events.size(), 2u);
+  EXPECT_EQ(g_fake_read_pixels_calls.load(), 1);
+  ASSERT_TRUE(document.thumbnail.has_value());
+  const std::string thumb = read_bytes(env.dir.path / "thumbnail.rgba");
+  const std::vector<unsigned char> expected = {7, 8, 9, 255, 10, 11, 12, 255,
+                                               1, 2, 3, 255, 4, 5, 6, 255};
+  EXPECT_EQ(std::vector<unsigned char>(thumb.begin(), thumb.end()), expected);
+  EXPECT_TRUE(document.warnings.empty())
+      << nlohmann::json(document.warnings).dump();
+}
+
+TEST(GlesLayer, NoControlPropertyPollingAfterCaptureCompletes) {
+  LayerEnv env(1u);
+  g_gl_string_available.store(true);
+  auto clear = wrapper_for("glClear", &fake_glClear);
+  ASSERT_NE(clear, nullptr);
+  auto make_current = wrapper_for("eglMakeCurrent", &fake_eglMakeCurrent);
+  ASSERT_NE(make_current, nullptr);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  ASSERT_NE(swap, nullptr);
+  const EGLDisplay display = reinterpret_cast<EGLDisplay>(1);
+  const EGLSurface surface = reinterpret_cast<EGLSurface>(2);
+  const EGLContext context = reinterpret_cast<EGLContext>(3);
+
+  ASSERT_EQ(make_current(display, surface, surface, context), EGL_TRUE);
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+  ASSERT_TRUE(fs::exists(env.dir.path / "capture.json"));
+
+  // Wait past the control poll throttle so any poll would read properties.
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  g_fake_property_reads.store(0);
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+  ASSERT_EQ(make_current(display, surface, surface, context), EGL_TRUE);
+  EXPECT_EQ(g_fake_property_reads.load(), 0);
 }
 
 TEST(GlesLayer, WaitTriggerFirstCallSwapQueriesAdapterAndLogsWaiting) {
