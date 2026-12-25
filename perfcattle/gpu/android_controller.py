@@ -61,6 +61,7 @@ from perfcattle.gpu.schema import (
     CAPTURE_BINARY_FILENAME,
     CAPTURE_SIDECAR_FILENAME,
     CaptureSchemaError,
+    THUMBNAIL_FILENAMES,
     THUMBNAIL_PNG_FILENAME,
     THUMBNAIL_RGBA_FILENAME,
     capture_thumbnail_info,
@@ -70,7 +71,6 @@ from perfcattle.gpu.schema import (
     validate_capture,
     validate_capture_pair,
 )
-from perfcattle.gpu.store import is_safe_component
 
 SUPPORTED_ANDROID_APIS = ("vulkan", "gles")
 DEFAULT_ANDROID_API = "vulkan"
@@ -1023,47 +1023,72 @@ class AndroidGpuController:
                 stage="validate",
             ) from exc
 
-        # Optional backbuffer thumbnail referenced by the sidecar. Pull failures
-        # never fail an otherwise valid capture.
+        # Optional backbuffer thumbnail referenced by the sidecar. Pull/write
+        # failures never fail an otherwise valid capture.
         thumbnail = capture_thumbnail_info(document)
         if thumbnail is not None:
             thumbnail_name = thumbnail.get("file")
-            if is_safe_component(thumbnail_name):
-                remote_thumbnail = (
-                    f"run-as {package} cat "
-                    f"{_shell_quote(remote_dir + '/' + thumbnail_name)}"
-                )
-                thumbnail_result = self._run(
-                    self._adb_args(serial, "exec-out", remote_thumbnail),
-                    timeout=max(self.command_timeout, 30.0),
-                    stage="pull",
-                    allow_failure=True,
-                )
-                if int(getattr(thumbnail_result, "returncode", 1)) == 0:
-                    thumbnail_bytes = _to_bytes(
-                        getattr(thumbnail_result, "stdout", b"")
+            if thumbnail_name in THUMBNAIL_FILENAMES:
+                temp_thumbnail = None
+                try:
+                    remote_thumbnail = (
+                        f"run-as {package} cat "
+                        f"{_shell_quote(remote_dir + '/' + thumbnail_name)}"
                     )
-                    needed = 0
-                    if thumbnail.get("format") == "rgba8":
-                        needed = int(thumbnail["width"]) * int(thumbnail["height"]) * 4
-                    if thumbnail_bytes and len(thumbnail_bytes) >= needed:
-                        thumbnail_path = output_dir / thumbnail_name
-                        temp_thumbnail = thumbnail_path.with_name(
-                            thumbnail_name + ".tmp"
+                    thumbnail_result = self._run(
+                        self._adb_args(serial, "exec-out", remote_thumbnail),
+                        timeout=max(self.command_timeout, 30.0),
+                        stage="pull",
+                        allow_failure=True,
+                    )
+                    if int(getattr(thumbnail_result, "returncode", 1)) == 0:
+                        thumbnail_bytes = _to_bytes(
+                            getattr(thumbnail_result, "stdout", b"")
                         )
-                        temp_thumbnail.write_bytes(thumbnail_bytes)
-                        os.replace(temp_thumbnail, thumbnail_path)
+                        needed = 0
+                        if thumbnail.get("format") == "rgba8":
+                            needed = (
+                                int(thumbnail["width"])
+                                * int(thumbnail["height"])
+                                * 4
+                            )
+                        if thumbnail_bytes and len(thumbnail_bytes) >= needed:
+                            thumbnail_path = output_dir / thumbnail_name
+                            temp_thumbnail = thumbnail_path.with_name(
+                                thumbnail_name + ".tmp"
+                            )
+                            temp_thumbnail.write_bytes(thumbnail_bytes)
+                            os.replace(temp_thumbnail, thumbnail_path)
+                            temp_thumbnail = None
+                        else:
+                            logger.warning(
+                                "pulled capture thumbnail %s has unexpected "
+                                "size %d",
+                                thumbnail_name,
+                                len(thumbnail_bytes),
+                            )
                     else:
                         logger.warning(
-                            "pulled capture thumbnail %s has unexpected size %d",
+                            "optional capture thumbnail %s could not be pulled",
                             thumbnail_name,
-                            len(thumbnail_bytes),
                         )
-                else:
+                except (OSError, AndroidGpuError):
                     logger.warning(
-                        "optional capture thumbnail %s could not be pulled",
+                        "failed to save optional capture thumbnail %s; "
+                        "capture remains valid",
                         thumbnail_name,
+                        exc_info=True,
                     )
+                    if temp_thumbnail is not None:
+                        try:
+                            if temp_thumbnail.exists():
+                                temp_thumbnail.unlink()
+                        except OSError:
+                            logger.debug(
+                                "failed to remove temp thumbnail %s",
+                                temp_thumbnail,
+                                exc_info=True,
+                            )
         return document, binary
 
     def capture(

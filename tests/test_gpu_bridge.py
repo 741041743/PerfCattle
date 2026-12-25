@@ -1583,6 +1583,170 @@ def test_store_archive_skips_thumbnail_for_invalid_capture(tmp_path):
     assert "thumbnail" not in archived
 
 
+def test_store_archive_rejects_invalid_png_thumbnail(tmp_path):
+    scene_dir = tmp_path / "scene"
+    scene_dir.mkdir()
+    doc = make_document()
+    doc["thumbnail"] = {
+        "file": "thumbnail.png",
+        "width": 2,
+        "height": 2,
+        "format": "png",
+    }
+    source = write_capture_dir(tmp_path / "raw_bad_png", doc)
+    # Forged PNG header/IHDR with no complete chunks (truncated/corrupt).
+    (source / "thumbnail.png").write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + b"\x00\x00\x00\x0dIHDR"
+        + b"\x00\x00\x00\x02\x00\x00\x00\x02"
+    )
+    capture = GpuCapture(
+        capture_dir=str(source),
+        complete=True,
+        api="d3d11",
+        summary=summarize_capture(doc),
+        events=doc["events"],
+        resources=doc["resources"],
+        warnings=doc["warnings"],
+    )
+    entry = archive_gpu_capture(scene_dir, capture, name="bad_png")
+    dest = scene_dir / "gpu" / "bad_png"
+    assert not (dest / "thumbnail.png").exists()
+    assert entry["has_thumbnail"] is False
+    assert entry["thumbnail"] is None
+    assert load_capture_json(dest / "capture.json").get("thumbnail") is None
+    assert "thumbnail" not in load_capture_json(dest / "capture.json")
+
+
+def test_store_archive_uses_actual_png_dimensions_when_metadata_differs(tmp_path):
+    from perfcattle.unity.frame_assets import encode_png
+
+    scene_dir = tmp_path / "scene"
+    scene_dir.mkdir()
+    doc = make_document()
+    doc["thumbnail"] = {
+        "file": "thumbnail.png",
+        "width": 5,
+        "height": 7,
+        "format": "png",
+    }
+    source = write_capture_dir(tmp_path / "raw_wrong_dims", doc)
+    png = encode_png(_thumbnail_rgba(2, 2), 2, 2)
+    (source / "thumbnail.png").write_bytes(png)
+    capture = GpuCapture(
+        capture_dir=str(source),
+        complete=True,
+        api="d3d11",
+        summary=summarize_capture(doc),
+        events=doc["events"],
+        resources=doc["resources"],
+        warnings=doc["warnings"],
+    )
+    entry = archive_gpu_capture(scene_dir, capture, name="wrong_dims")
+    dest = scene_dir / "gpu" / "wrong_dims"
+    expected = {
+        "file": "thumbnail.png",
+        "width": 2,
+        "height": 2,
+        "format": "png",
+    }
+    assert (dest / "thumbnail.png").read_bytes() == png
+    assert load_capture_json(dest / "capture.json")["thumbnail"] == expected
+    assert entry["thumbnail"] == expected
+    assert entry["summary"]["thumbnail"] == expected
+    assert entry["has_thumbnail"] is True
+
+
+def test_store_archive_removes_thumbnail_when_metadata_sync_fails(
+    tmp_path, monkeypatch
+):
+    import perfcattle.gpu.store as gpu_store
+
+    scene_dir = tmp_path / "scene"
+    scene_dir.mkdir()
+    doc = make_document()
+    doc["thumbnail"] = {
+        "file": "thumbnail.rgba",
+        "width": 2,
+        "height": 2,
+        "format": "rgba8",
+    }
+    source = write_capture_dir(tmp_path / "raw_sync_fail", doc)
+    (source / "thumbnail.rgba").write_bytes(_thumbnail_rgba(2, 2))
+    capture = GpuCapture(
+        capture_dir=str(source),
+        complete=True,
+        api="d3d11",
+        summary=summarize_capture(doc),
+        events=doc["events"],
+        resources=doc["resources"],
+        warnings=doc["warnings"],
+    )
+    real_update = gpu_store._update_archived_thumbnail_metadata
+    calls = []
+
+    def failing_update(dest_dir, metadata):
+        calls.append(metadata)
+        if metadata is not None:
+            return False
+        return real_update(dest_dir, metadata)
+
+    monkeypatch.setattr(
+        gpu_store, "_update_archived_thumbnail_metadata", failing_update
+    )
+    entry = archive_gpu_capture(scene_dir, capture, name="sync_fail")
+    dest = scene_dir / "gpu" / "sync_fail"
+    assert calls and calls[0] is not None
+    assert len(calls) >= 2 and calls[-1] is None
+    assert not (dest / "thumbnail.png").exists()
+    assert not (dest / "thumbnail.rgba").exists()
+    assert "thumbnail" not in load_capture_json(dest / "capture.json")
+    assert entry["has_thumbnail"] is False
+    assert entry["thumbnail"] is None
+
+
+def test_store_listing_requires_thumbnail_file_presence(tmp_path):
+    scene_dir = tmp_path / "scene"
+    scene_dir.mkdir()
+    doc = make_document()
+    doc["thumbnail"] = {
+        "file": "thumbnail.png",
+        "width": 2,
+        "height": 2,
+        "format": "png",
+    }
+    write_capture_dir(scene_dir / "gpu" / "missing_thumb", doc)
+    listed = list_gpu_report_captures(scene_dir)
+    assert len(listed) == 1
+    assert listed[0]["has_thumbnail"] is False
+    assert listed[0]["thumbnail"] is None
+    assert listed[0]["summary"]["has_thumbnail"] is False
+    assert listed[0]["summary"]["thumbnail"] is None
+
+    (scene_dir / "gpu" / "missing_thumb" / "thumbnail.png").write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+    )
+    listed = list_gpu_report_captures(scene_dir)
+    assert listed[0]["has_thumbnail"] is True
+    assert listed[0]["thumbnail"] == doc["thumbnail"]
+    assert listed[0]["summary"]["has_thumbnail"] is True
+
+
+def test_store_resolve_thumbnail_path_rejects_unsupported_names(tmp_path):
+    from perfcattle.gpu.store import resolve_thumbnail_path
+
+    capture_dir = tmp_path / "cap"
+    capture_dir.mkdir()
+    (capture_dir / "evil.png").write_bytes(b"evil")
+    metadata = {"file": "evil.png", "width": 2, "height": 2, "format": "png"}
+    assert resolve_thumbnail_path(capture_dir, metadata) is None
+
+    (capture_dir / "thumbnail.png").write_bytes(b"png")
+    assert resolve_thumbnail_path(
+        capture_dir, {"file": "thumbnail.png", "width": 2, "height": 2, "format": "png"}
+    ) == capture_dir / "thumbnail.png"
+
+
 def test_controller_load_capture_exposes_thumbnail_metadata_and_path(tmp_path):
     doc = make_document()
     doc["thumbnail"] = {

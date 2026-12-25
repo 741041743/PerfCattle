@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -1448,3 +1449,57 @@ def test_gles_capture_pulls_thumbnail_and_rejects_traversal(tmp_path, gles_apks)
     assert not (tmp_path / "bad" / "evil.png").exists()
     assert not (out_bad / "evil.png").exists()
     assert all("evil.png" not in " ".join(call) for call in fake_bad.calls)
+
+
+@pytest.mark.parametrize("failure", ["write", "replace"])
+def test_gles_thumbnail_write_failure_is_non_fatal(
+    tmp_path, gles_apks, monkeypatch, failure
+):
+    layer, app = gles_apks
+    rgba = bytes(
+        [10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255]
+    )
+    doc = _gles_document(
+        thumbnail={
+            "file": "thumbnail.rgba",
+            "width": 2,
+            "height": 2,
+            "format": "rgba8",
+        }
+    )
+    fake = FakeAdb(
+        capture_document=doc,
+        pccap=encode_capture_binary(doc),
+        extra_files={"thumbnail.rgba": rgba},
+    )
+    out = tmp_path / ("out_" + failure)
+    if failure == "write":
+        original_write_bytes = Path.write_bytes
+
+        def failing_write_bytes(self, data, *args, **kwargs):
+            if self.name.startswith("thumbnail"):
+                raise OSError("No space left on device")
+            return original_write_bytes(self, data, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "write_bytes", failing_write_bytes)
+    else:
+        original_replace = os.replace
+
+        def failing_replace(src, dst, *args, **kwargs):
+            if Path(dst).name.startswith("thumbnail."):
+                raise OSError("No space left on device")
+            return original_replace(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(os, "replace", failing_replace)
+
+    controller = AndroidGpuController(
+        api="gles", runner=fake, sleep=lambda _s: None
+    )
+    result = controller.capture(
+        SERIAL, GLES_PACKAGE, layer, out, app_apk=app, frames=1, timeout=5.0
+    )
+    assert result.complete is True
+    assert (out / "capture.pccap").is_file()
+    assert (out / "capture.json").is_file()
+    assert not (out / "thumbnail.rgba").exists()
+    assert not (out / "thumbnail.rgba.tmp").exists()

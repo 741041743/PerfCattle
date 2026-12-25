@@ -137,6 +137,7 @@ def test_gpu_capture_detail_renders_summary_tables_and_replay_notes(tmp_path):
         assert "capture warning" in notes
         assert "not supported" in notes
         assert "thumbnail" in notes.lower() or "缩略图" in notes
+        assert "不存储像素数据" not in notes
         assert not widget.notes_label.isHidden()
 
         widget.set_capture(_capture(tmp_path))
@@ -661,6 +662,11 @@ def _rgba_thumb(width=2, height=2):
     return bytes(data)
 
 
+def _assert_thumb_pixel(pixmap, x, y, expected_rgba):
+    image = pixmap.toImage()
+    assert image.pixelColor(x, y).getRgb() == expected_rgba, (x, y)
+
+
 def test_gpu_capture_detail_renders_rgba_png_and_live_thumbnails(tmp_path):
     from perfcattle.gpu.schema import capture_thumbnail_info
     from perfcattle.unity.frame_assets import encode_png
@@ -687,6 +693,11 @@ def test_gpu_capture_detail_renders_rgba_png_and_live_thumbnails(tmp_path):
         assert not widget.thumbnail_pixmap.isNull()
         assert widget.thumbnail_pixmap.width() == 3
         assert widget.thumbnail_pixmap.height() == 2
+        # Pixel colors and top-down row orientation match the raw RGBA data.
+        _assert_thumb_pixel(widget.thumbnail_pixmap, 0, 0, (20, 30, 77, 255))
+        _assert_thumb_pixel(widget.thumbnail_pixmap, 2, 0, (180, 30, 77, 255))
+        _assert_thumb_pixel(widget.thumbnail_pixmap, 0, 1, (20, 120, 77, 255))
+        _assert_thumb_pixel(widget.thumbnail_pixmap, 2, 1, (180, 120, 77, 255))
         assert widget.thumbnail_label.text() == ""
         assert not widget.thumbnail_label.pixmap().isNull()
         assert "thumbnail.rgba" in widget.thumbnail_label.toolTip()
@@ -740,6 +751,8 @@ def test_gpu_capture_detail_renders_rgba_png_and_live_thumbnails(tmp_path):
         assert not widget.thumbnail_pixmap.isNull()
         assert widget.thumbnail_pixmap.width() == 2
         assert widget.thumbnail_pixmap.height() == 2
+        _assert_thumb_pixel(widget.thumbnail_pixmap, 0, 0, (20, 30, 77, 255))
+        _assert_thumb_pixel(widget.thumbnail_pixmap, 1, 1, (100, 120, 77, 255))
         assert widget.thumbnail_label.text() == ""
     finally:
         widget.close()
@@ -880,6 +893,8 @@ def test_capture_detail_shows_archived_gpu_thumbnail_preview(tmp_path):
         assert not preview.isNull()
         assert preview.width() == 2
         assert preview.height() == 2
+        _assert_thumb_pixel(preview, 0, 0, (20, 30, 77, 255))
+        _assert_thumb_pixel(preview, 1, 1, (100, 120, 77, 255))
         assert detail.gpu_detail.thumbnail["file"] == "thumbnail.png"
     finally:
         detail.close()

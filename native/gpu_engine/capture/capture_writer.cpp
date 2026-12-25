@@ -126,6 +126,29 @@ bool CaptureWriter::open(const std::filesystem::path& dir, Api api) {
                   stale_thumbnail.string() + "': " + remove_ec.message());
     }
   }
+  // Temp siblings left by an interrupted sidecar/thumbnail write (e.g. after
+  // a crash) must not linger next to the fresh capture either.
+  for (const char* temp_base :
+       {kCaptureSidecarFilename, kCaptureThumbnailRgbaFilename,
+        kCaptureThumbnailPngFilename}) {
+    const std::filesystem::path stale_temp =
+        dir / (std::string(temp_base) + ".tmp");
+    std::error_code inspect_ec;
+    const bool has_stale_temp = std::filesystem::exists(stale_temp, inspect_ec);
+    if (inspect_ec) {
+      return fail("failed to inspect stale capture temp file '" +
+                  stale_temp.string() + "': " + inspect_ec.message());
+    }
+    if (!has_stale_temp) {
+      continue;
+    }
+    std::error_code remove_ec;
+    std::filesystem::remove(stale_temp, remove_ec);
+    if (remove_ec || std::filesystem::exists(stale_temp)) {
+      return fail("failed to remove stale capture temp file '" +
+                  stale_temp.string() + "': " + remove_ec.message());
+    }
+  }
 
   const std::filesystem::path binary_path = dir / kCaptureBinaryFilename;
   binary_.open(binary_path, std::ios::binary | std::ios::trunc);

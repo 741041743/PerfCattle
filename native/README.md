@@ -196,32 +196,48 @@ object in `capture.json` alongside `capture.pccap`:
   staging texture, maps with `D3D11_MAP_READ`, converts `R8G8B8A8_UNORM(_SRGB)`
   directly and `B8G8R8A8_UNORM(_SRGB)` with BGRA→RGBA swizzling, honors
   `RowPitch`, then unmaps/releases everything. MSAA backbuffers
-  (`SampleDesc.Count > 1`) and other formats are skipped with a capture
+  (`SampleDesc.Count != 1`) and other formats are skipped with a capture
   warning. Internal `CreateTexture2D`/`GetImmediateContext` calls run under a
   thread-local suppression guard so the staging texture and context calls are
   never recorded as resources/events and cannot recurse; rendering state and
   `Present` results are untouched. Covers both `D3D11CreateDeviceAndSwapChain`
-  and factory-created swapchains (same `Present` hook).
+  and factory-created swapchains (same `Present` hook). The skip paths are
+  covered by state-level warning tests (`UnavailableThumbnailWarnsWithoutFailingCapture`)
+  and the guard conditions; the e2e target only exercises the supported
+  single-sample RGBA/BGRA swapchain.
 - **GLES/EGL:** in both `eglSwapBuffers` and
   `eglSwapBuffersWithDamageKHR` wrappers, before forwarding the swap, the
   layer checks `eglGetCurrentContext() != EGL_NO_CONTEXT`, queries
   `EGL_WIDTH`/`EGL_HEIGHT` via the next `eglQuerySurface`, resolves the next
-  `glReadPixels` and reads `GL_RGBA`/`GL_UNSIGNED_BYTE` rows. Rows are flipped
-  vertically to top-down, then stored/downscaled the same way. Readback
-  failures (missing next proc, no current context, surface query failure, size
-  mismatch) only record a capture warning and logcat error; the swap and
-  capture completion still proceed normally.
-- **Archival/UI:** `perfcattle.gpu.store.archive_gpu_capture` copies a PNG
-  thumbnail or converts `thumbnail.rgba` to `thumbnail.png` with the stdlib
-  `perfcattle.unity.frame_assets.encode_png` (already downscaled), writes it
-  atomically, updates archived `capture.json`/`replay.json` metadata
-  (`file: "thumbnail.png"`, `format: "png"`, same width/height) and the
-  manifest entry (`thumbnail`, `has_thumbnail`). Traversal/symlink names are
-  rejected; invalid captures are archived without a preview. The desktop GPU
-  capture detail shows the thumbnail scaled with aspect ratio and falls back to
-  "无缩略图" when absent, missing, corrupt or outside the capture directory.
-  Report/comparison ZIP exports include `gpu/<capture>/thumbnail.png` via
-  `gpu/**`.
+  `glReadPixels` and reads `GL_RGBA`/`GL_UNSIGNED_BYTE` rows. Before reading it
+  saves the app's read framebuffer binding, pixel pack buffer binding and pack
+  layout (`GL_PACK_ALIGNMENT`, row length/skip rows/skip pixels on GLES3),
+  temporarily binds the default read framebuffer `0`, unbinds any
+  `GL_PIXEL_PACK_BUFFER` and uses tight pack defaults; every GL error from the
+  state setup or `glReadPixels` is checked and the exact prior state is restored
+  on all paths. A missing state proc, GL error or unresolvable/non-default
+  state skips the thumbnail with a warning instead of storing a black/zeroed
+  image (GLES2 contexts fall back to `GL_FRAMEBUFFER_BINDING` without PBO/pack
+  row-length state). Rows are flipped vertically to top-down, then returned as
+  a pending attempt that is only committed after the swap returns
+  `EGL_TRUE`, so a failed swap neither latches a thumbnail nor loses the next
+  successful swap's preview. Readback failures only record a capture warning
+  and logcat error; the swap and capture completion still proceed normally.
+- **Archival/UI:** `perfcattle.gpu.store.archive_gpu_capture` only accepts
+  `thumbnail.rgba` / `thumbnail.png` names (matching the native deployer),
+  copies a structurally valid PNG or converts `thumbnail.rgba` to
+  `thumbnail.png` with the stdlib `perfcattle.unity.frame_assets.encode_png`
+  (already downscaled), writes it atomically, updates archived
+  `capture.json`/`replay.json` metadata (`file: "thumbnail.png"`,
+  `format: "png"`, actual PNG dimensions when metadata differs) and the
+  manifest entry (`thumbnail`, `has_thumbnail`). If metadata sync fails the
+  written `thumbnail.png` is removed and the archive stays thumbnail-less.
+  Traversal/symlink/unsupported names are rejected; invalid captures are
+  archived without a preview. Report listings only report `has_thumbnail`
+  when the referenced file exists. The desktop GPU capture detail shows the
+  thumbnail scaled with aspect ratio and falls back to "无缩略图" when absent,
+  missing, corrupt or outside the capture directory. Report/comparison ZIP
+  exports include `gpu/<capture>/thumbnail.png` via `gpu/**`.
 - **Not yet supported:** D3D12 and Vulkan captures currently produce no
   thumbnail metadata/file (their captures remain complete and valid). Windows
   D3D11 and Android GLES (core and KHR swap paths) are implemented and
@@ -672,10 +688,13 @@ The KHR swap path is verified on device: the layer records the present event as
 ### Limitations / notes (GLES)
 
 - Single capture per process, first-frame/N-present window; the optional
-  backbuffer thumbnail is captured before the completing swap, but the GPU
+  backbuffer thumbnail is prepared before the completing swap and committed
+  only if the swap succeeds, but the GPU
   command stream and render-target/offscreen pixel data are not captured
   (`gpu_replay` exports GLES captures with `replay.supported: false` and a
-  GLES-specific warning).
+  GLES-specific warning). Vertical flip is verified by the host layer test
+  (`SwapCapturesFlippedTopDownThumbnail`, exact flipped bytes); the device e2e
+  scene is symmetric, so its pixel checks cannot distinguish row orientation.
 - Multi-ABI (`arm64-v8a` + `armeabi-v7a`) APIs 24+; runtime e2e is validated on
   `arm64-v8a` only (the reference device is 64-bit-only), while `armeabi-v7a`
   is build/packaging verified and requires a 32-bit-capable device/emulator for

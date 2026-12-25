@@ -596,7 +596,7 @@ void capture_swapchain_thumbnail(IDXGISwapChain* swapchain) {
       skip("backbuffer has zero dimensions");
       return;
     }
-    if (desc.SampleDesc.Count > 1u) {
+    if (desc.SampleDesc.Count != 1u) {
       skip("MSAA backbuffer (sample_count=" +
            std::to_string(desc.SampleDesc.Count) + ") is not supported");
       return;

@@ -317,6 +317,17 @@ int index_of_kind(const CaptureDocument& doc, const std::string& kind) {
   return -1;
 }
 
+size_t count_resources_of_kind(const CaptureDocument& doc,
+                               const std::string& kind) {
+  size_t count = 0;
+  for (const ResourceRecord& resource : doc.resources) {
+    if (resource.kind == kind) {
+      ++count;
+    }
+  }
+  return count;
+}
+
 class D3D11E2ECapture : public ::testing::Test {
  protected:
   std::filesystem::path capture_dir =
@@ -381,6 +392,12 @@ TEST_F(D3D11E2ECapture, CapturesClearDrawPresentFromSyntheticTriangle) {
   // Resources: RTV, vertex buffer, index buffer, VS, PS and swapchain.
   const ResourceRecord* rtv = find_kind(doc, "rtv");
   ASSERT_NE(rtv, nullptr) << dump_resources(doc);
+  // The internal thumbnail staging texture (and any other internal GPU call)
+  // must stay suppressed: only the application's backbuffer texture is
+  // recorded and the event stream is exactly clear/draw/present.
+  EXPECT_EQ(count_resources_of_kind(doc, "texture2d"), 1u)
+      << dump_resources(doc);
+  EXPECT_EQ(doc.events.size(), 3u) << dump_events(doc);
   const ResourceRecord* vertex_buffer =
       find_buffer_with_flag(doc, 0x1u /* D3D11_BIND_VERTEX_BUFFER */);
   ASSERT_NE(vertex_buffer, nullptr) << dump_resources(doc);
@@ -517,6 +534,9 @@ TEST_F(D3D11E2ECapture, CapturesSwapChainCreatedViaDxgiFactoryForD3D11Device) {
     EXPECT_GE(index_of_kind(doc, "draw"), 0);
     EXPECT_GE(index_of_kind(doc, "present"), 0);
     EXPECT_NE(find_kind(doc, "swapchain"), nullptr) << dump_resources(doc);
+    EXPECT_EQ(count_resources_of_kind(doc, "texture2d"), 1u)
+        << dump_resources(doc);
+    EXPECT_EQ(doc.events.size(), 3u) << dump_events(doc);
     ASSERT_TRUE(doc.thumbnail.has_value())
         << mode << " warnings: " << nlohmann::json(doc.warnings).dump();
     EXPECT_EQ(doc.thumbnail->file, "thumbnail.rgba");

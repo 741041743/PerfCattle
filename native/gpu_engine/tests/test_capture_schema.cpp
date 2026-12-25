@@ -939,11 +939,17 @@ TEST(CaptureWriter, OpenRemovesStaleThumbnailFilesFromPreviousCapture) {
   TempDir dir("stale_thumbnail_open");
   write_file(dir.path() / "thumbnail.rgba", "stale-rgba");
   write_file(dir.path() / "thumbnail.png", "stale-png");
+  write_file(dir.path() / "capture.json.tmp", "stale-sidecar-tmp");
+  write_file(dir.path() / "thumbnail.rgba.tmp", "stale-rgba-tmp");
+  write_file(dir.path() / "thumbnail.png.tmp", "stale-png-tmp");
 
   CaptureWriter writer;
   ASSERT_TRUE(writer.open(dir.path(), Api::D3D11)) << writer.last_error();
   EXPECT_FALSE(fs::exists(dir.path() / "thumbnail.rgba"));
   EXPECT_FALSE(fs::exists(dir.path() / "thumbnail.png"));
+  EXPECT_FALSE(fs::exists(dir.path() / "capture.json.tmp"));
+  EXPECT_FALSE(fs::exists(dir.path() / "thumbnail.rgba.tmp"));
+  EXPECT_FALSE(fs::exists(dir.path() / "thumbnail.png.tmp"));
 
   std::vector<uint8_t> pixels(4u * 4u * 4u, 0x7Fu);
   ASSERT_TRUE(writer.write_thumbnail_rgba(4u, 4u, pixels))

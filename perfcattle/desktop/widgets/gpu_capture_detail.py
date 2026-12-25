@@ -482,7 +482,9 @@ class GpuCaptureDetail(QWidget):
                 and replay.get("thumbnail") is None
                 and capture_thumbnail_info(document) is None
             ):
-                notes.append("缩略图: 无 (capture format v1 不存储像素数据)")
+                notes.append(
+                    "缩略图: 无 (该 API 暂不支持缩略图，或缩略图捕获/读取失败)"
+                )
         self.notes = notes
         self.notes_label.setText("\n".join(notes))
         self.notes_label.setHidden(not bool(notes))

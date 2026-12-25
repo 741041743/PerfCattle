@@ -47,6 +47,11 @@ typedef EGLBoolean (*PFN_eglMakeCurrent)(EGLDisplay, EGLSurface, EGLSurface,
 typedef EGLBoolean (*PFN_eglSwapBuffers)(EGLDisplay, EGLSurface);
 typedef EGLBoolean (*PFN_eglSwapBuffersWithDamageKHR)(EGLDisplay, EGLSurface,
                                                       const EGLint*, EGLint);
+typedef void (*PFN_glGetIntegerv)(GLenum, GLint*);
+typedef GLenum (*PFN_glGetError)(void);
+typedef void (*PFN_glPixelStorei)(GLenum, GLint);
+typedef void (*PFN_glBindBuffer)(GLenum, GLuint);
+typedef void (*PFN_glBindFramebuffer)(GLenum, GLuint);
 
 /* ----------------------------------------------------------- stub runtime */
 
@@ -61,6 +66,11 @@ std::atomic<int> g_fake_swap_calls{0};
 std::atomic<int> g_fake_query_surface_calls{0};
 std::atomic<int> g_fake_read_pixels_calls{0};
 std::atomic<int> g_fake_get_current_context_calls{0};
+std::atomic<int> g_fake_get_integerv_calls{0};
+std::atomic<int> g_fake_get_error_calls{0};
+std::atomic<int> g_fake_pixel_storei_calls{0};
+std::atomic<int> g_fake_bind_framebuffer_calls{0};
+std::atomic<int> g_fake_bind_buffer_calls{0};
 std::atomic<bool> g_gl_string_available{false};
 std::atomic<bool> g_slow_gl_string{false};
 EGLBoolean g_swap_result = EGL_TRUE;
@@ -69,6 +79,25 @@ int g_surface_width = 2;
 int g_surface_height = 2;
 bool g_has_current_context = true;
 std::vector<unsigned char> g_read_pixels_source;
+
+struct FakeGlState {
+  bool gles3 = true;
+  GLint read_fbo = 0;
+  GLint pbo = 0;
+  GLint pack_alignment = 4;
+  GLint pack_row_length = 0;
+  GLint pack_skip_rows = 0;
+  GLint pack_skip_pixels = 0;
+  GLenum pending_error = GL_NO_ERROR;
+  GLenum read_pixels_error = GL_NO_ERROR;
+};
+FakeGlState g_fake_gl_state;
+int g_observed_fbo = -1;
+int g_observed_pbo = -1;
+int g_observed_pack_alignment = -1;
+int g_observed_row_length = -1;
+int g_observed_skip_rows = -1;
+int g_observed_skip_pixels = -1;
 
 void set_prop(const char* name, const std::string& value) {
   std::lock_guard<std::mutex> lock(g_stub_mutex);
@@ -144,6 +173,17 @@ EGLBoolean fake_eglQuerySurface(EGLDisplay, EGLSurface, EGLint attribute,
 void fake_glReadPixels(GLint, GLint, GLsizei width, GLsizei height, GLenum format,
                        GLenum type, void* data) {
   g_fake_read_pixels_calls.fetch_add(1);
+  g_observed_fbo = static_cast<int>(g_fake_gl_state.read_fbo);
+  g_observed_pbo = static_cast<int>(g_fake_gl_state.pbo);
+  g_observed_pack_alignment =
+      static_cast<int>(g_fake_gl_state.pack_alignment);
+  g_observed_row_length = static_cast<int>(g_fake_gl_state.pack_row_length);
+  g_observed_skip_rows = static_cast<int>(g_fake_gl_state.pack_skip_rows);
+  g_observed_skip_pixels = static_cast<int>(g_fake_gl_state.pack_skip_pixels);
+  if (g_fake_gl_state.read_pixels_error != GL_NO_ERROR) {
+    g_fake_gl_state.pending_error = g_fake_gl_state.read_pixels_error;
+    return;
+  }
   if (data == nullptr || format != GL_RGBA || type != GL_UNSIGNED_BYTE) {
     return;
   }
@@ -154,6 +194,122 @@ void fake_glReadPixels(GLint, GLint, GLsizei width, GLsizei height, GLenum forma
   } else {
     std::memset(data, 0, bytes);
   }
+}
+
+void fake_glGetIntegerv(GLenum pname, GLint* data) {
+  g_fake_get_integerv_calls.fetch_add(1);
+  if (data == nullptr) {
+    g_fake_gl_state.pending_error = GL_INVALID_ENUM;
+    return;
+  }
+  switch (pname) {
+    case GL_READ_FRAMEBUFFER_BINDING:
+      if (!g_fake_gl_state.gles3) {
+        g_fake_gl_state.pending_error = GL_INVALID_ENUM;
+        *data = 0;
+        return;
+      }
+      *data = g_fake_gl_state.read_fbo;
+      return;
+    case GL_FRAMEBUFFER_BINDING:
+      *data = g_fake_gl_state.read_fbo;
+      return;
+    case GL_PIXEL_PACK_BUFFER_BINDING:
+      *data = g_fake_gl_state.pbo;
+      return;
+    case GL_PACK_ALIGNMENT:
+      *data = g_fake_gl_state.pack_alignment;
+      return;
+    case GL_PACK_ROW_LENGTH:
+      *data = g_fake_gl_state.pack_row_length;
+      return;
+    case GL_PACK_SKIP_ROWS:
+      *data = g_fake_gl_state.pack_skip_rows;
+      return;
+    case GL_PACK_SKIP_PIXELS:
+      *data = g_fake_gl_state.pack_skip_pixels;
+      return;
+    default:
+      g_fake_gl_state.pending_error = GL_INVALID_ENUM;
+      return;
+  }
+}
+
+GLenum fake_glGetError(void) {
+  g_fake_get_error_calls.fetch_add(1);
+  const GLenum error = g_fake_gl_state.pending_error;
+  g_fake_gl_state.pending_error = GL_NO_ERROR;
+  return error;
+}
+
+void fake_glPixelStorei(GLenum pname, GLint param) {
+  g_fake_pixel_storei_calls.fetch_add(1);
+  switch (pname) {
+    case GL_PACK_ALIGNMENT:
+      if (!g_fake_gl_state.gles3 && param != 1 && param != 2 && param != 4 &&
+          param != 8) {
+        g_fake_gl_state.pending_error = GL_INVALID_VALUE;
+        return;
+      }
+      g_fake_gl_state.pack_alignment = param;
+      return;
+    case GL_PACK_ROW_LENGTH:
+      if (!g_fake_gl_state.gles3) {
+        g_fake_gl_state.pending_error = GL_INVALID_ENUM;
+        return;
+      }
+      g_fake_gl_state.pack_row_length = param;
+      return;
+    case GL_PACK_SKIP_ROWS:
+      if (!g_fake_gl_state.gles3) {
+        g_fake_gl_state.pending_error = GL_INVALID_ENUM;
+        return;
+      }
+      g_fake_gl_state.pack_skip_rows = param;
+      return;
+    case GL_PACK_SKIP_PIXELS:
+      if (!g_fake_gl_state.gles3) {
+        g_fake_gl_state.pending_error = GL_INVALID_ENUM;
+        return;
+      }
+      g_fake_gl_state.pack_skip_pixels = param;
+      return;
+    default:
+      g_fake_gl_state.pending_error = GL_INVALID_ENUM;
+      return;
+  }
+}
+
+void fake_glBindBuffer(GLenum target, GLuint buffer) {
+  g_fake_bind_buffer_calls.fetch_add(1);
+  if (target == GL_PIXEL_PACK_BUFFER) {
+    if (!g_fake_gl_state.gles3) {
+      g_fake_gl_state.pending_error = GL_INVALID_ENUM;
+      return;
+    }
+    g_fake_gl_state.pbo = static_cast<GLint>(buffer);
+    return;
+  }
+  g_fake_gl_state.pending_error = GL_INVALID_ENUM;
+}
+
+void fake_glBindFramebuffer(GLenum target, GLuint framebuffer) {
+  g_fake_bind_framebuffer_calls.fetch_add(1);
+  if (target == GL_READ_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER) {
+    if (!g_fake_gl_state.gles3) {
+      g_fake_gl_state.pending_error = GL_INVALID_ENUM;
+      return;
+    }
+    if (target == GL_READ_FRAMEBUFFER) {
+      g_fake_gl_state.read_fbo = static_cast<GLint>(framebuffer);
+    }
+    return;
+  }
+  if (target == GL_FRAMEBUFFER) {
+    g_fake_gl_state.read_fbo = static_cast<GLint>(framebuffer);
+    return;
+  }
+  g_fake_gl_state.pending_error = GL_INVALID_ENUM;
 }
 
 int g_layer_token = 0;
@@ -256,6 +412,11 @@ struct LayerEnv {
     g_fake_query_surface_calls.store(0);
     g_fake_read_pixels_calls.store(0);
     g_fake_get_current_context_calls.store(0);
+    g_fake_get_integerv_calls.store(0);
+    g_fake_get_error_calls.store(0);
+    g_fake_pixel_storei_calls.store(0);
+    g_fake_bind_framebuffer_calls.store(0);
+    g_fake_bind_buffer_calls.store(0);
     g_gl_string_available.store(false);
     g_slow_gl_string.store(false);
     g_swap_result = EGL_TRUE;
@@ -263,6 +424,13 @@ struct LayerEnv {
     g_surface_height = 2;
     g_has_current_context = true;
     g_read_pixels_source.clear();
+    g_fake_gl_state = FakeGlState{};
+    g_observed_fbo = -1;
+    g_observed_pbo = -1;
+    g_observed_pack_alignment = -1;
+    g_observed_row_length = -1;
+    g_observed_skip_rows = -1;
+    g_observed_skip_pixels = -1;
     set_prop("debug.perfcattle.capture_dir", dir.path.string());
     set_prop("debug.perfcattle.frames", std::to_string(frames));
     AndroidGLESLayer_Initialize(&g_layer_token, &fake_next_layer_proc);
@@ -519,6 +687,16 @@ void register_thumbnail_procs() {
                                   reinterpret_cast<void*>(&fake_eglQuerySurface));
   AndroidGLESLayer_GetProcAddress("glReadPixels",
                                   reinterpret_cast<void*>(&fake_glReadPixels));
+  AndroidGLESLayer_GetProcAddress(
+      "glGetIntegerv", reinterpret_cast<void*>(&fake_glGetIntegerv));
+  AndroidGLESLayer_GetProcAddress("glGetError",
+                                  reinterpret_cast<void*>(&fake_glGetError));
+  AndroidGLESLayer_GetProcAddress(
+      "glPixelStorei", reinterpret_cast<void*>(&fake_glPixelStorei));
+  AndroidGLESLayer_GetProcAddress(
+      "glBindFramebuffer", reinterpret_cast<void*>(&fake_glBindFramebuffer));
+  AndroidGLESLayer_GetProcAddress("glBindBuffer",
+                                  reinterpret_cast<void*>(&fake_glBindBuffer));
 }
 
 std::string read_bytes(const fs::path& path) {
@@ -622,6 +800,203 @@ TEST(GlesLayer, ThumbnailSkippedWithWarningWhenNoCurrentContext) {
   EXPECT_TRUE(found) << nlohmann::json(document.warnings).dump();
   EXPECT_EQ(g_fake_read_pixels_calls.load(), 0);
   EXPECT_EQ(document.events.size(), 2u);
+}
+
+bool has_warning_containing(const CaptureDocument& document,
+                            const std::string& token) {
+  for (const std::string& warning : document.warnings) {
+    if (warning.find(token) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+TEST(GlesLayer, ThumbnailReadbackIsolatesAndRestoresGlState) {
+  LayerEnv env(1u);
+  register_thumbnail_procs();
+  g_read_pixels_source = {1, 2, 3, 255, 4, 5, 6, 255,
+                          7, 8, 9, 255, 10, 11, 12, 255};
+  // Non-default app state: offscreen FBO bound for readback, a pixel pack
+  // buffer bound, and non-tight pack layout. The layer must temporarily use
+  // the default framebuffer/tight layout and restore everything verbatim.
+  g_fake_gl_state.read_fbo = 7;
+  g_fake_gl_state.pbo = 9;
+  g_fake_gl_state.pack_alignment = 8;
+  g_fake_gl_state.pack_row_length = 3;
+  g_fake_gl_state.pack_skip_rows = 2;
+  g_fake_gl_state.pack_skip_pixels = 1;
+  auto clear = wrapper_for("glClear", &fake_glClear);
+  ASSERT_NE(clear, nullptr);
+  auto make_current = wrapper_for("eglMakeCurrent", &fake_eglMakeCurrent);
+  ASSERT_NE(make_current, nullptr);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  ASSERT_NE(swap, nullptr);
+  const EGLDisplay display = reinterpret_cast<EGLDisplay>(1);
+  const EGLSurface surface = reinterpret_cast<EGLSurface>(2);
+  const EGLContext context = reinterpret_cast<EGLContext>(3);
+
+  ASSERT_EQ(make_current(display, surface, surface, context), EGL_TRUE);
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+
+  const CaptureDocument document = read_document(env.dir.path);
+  EXPECT_TRUE(document.complete);
+  ASSERT_TRUE(document.thumbnail.has_value());
+  const std::string thumb = read_bytes(env.dir.path / "thumbnail.rgba");
+  const std::vector<unsigned char> expected = {7, 8, 9, 255, 10, 11, 12, 255,
+                                               1, 2, 3, 255, 4, 5, 6, 255};
+  EXPECT_EQ(std::vector<unsigned char>(thumb.begin(), thumb.end()), expected);
+  // Observed GL state during glReadPixels was the default readback state.
+  EXPECT_EQ(g_observed_fbo, 0);
+  EXPECT_EQ(g_observed_pbo, 0);
+  EXPECT_EQ(g_observed_pack_alignment, 1);
+  EXPECT_EQ(g_observed_row_length, 0);
+  EXPECT_EQ(g_observed_skip_rows, 0);
+  EXPECT_EQ(g_observed_skip_pixels, 0);
+  // App state restored exactly.
+  EXPECT_EQ(g_fake_gl_state.read_fbo, 7);
+  EXPECT_EQ(g_fake_gl_state.pbo, 9);
+  EXPECT_EQ(g_fake_gl_state.pack_alignment, 8);
+  EXPECT_EQ(g_fake_gl_state.pack_row_length, 3);
+  EXPECT_EQ(g_fake_gl_state.pack_skip_rows, 2);
+  EXPECT_EQ(g_fake_gl_state.pack_skip_pixels, 1);
+  EXPECT_EQ(g_fake_bind_framebuffer_calls.load(), 2);
+  EXPECT_EQ(g_fake_bind_buffer_calls.load(), 2);
+  EXPECT_EQ(document.warnings.size(), 0u);
+}
+
+TEST(GlesLayer, ThumbnailSkippedWithWarningWhenGlReadPixelsErrors) {
+  LayerEnv env(1u);
+  register_thumbnail_procs();
+  g_read_pixels_source = {1, 2, 3, 255, 4, 5, 6, 255,
+                          7, 8, 9, 255, 10, 11, 12, 255};
+  g_fake_gl_state.read_fbo = 7;
+  g_fake_gl_state.pbo = 9;
+  g_fake_gl_state.pack_alignment = 8;
+  g_fake_gl_state.read_pixels_error = GL_INVALID_OPERATION;
+  auto clear = wrapper_for("glClear", &fake_glClear);
+  ASSERT_NE(clear, nullptr);
+  auto make_current = wrapper_for("eglMakeCurrent", &fake_eglMakeCurrent);
+  ASSERT_NE(make_current, nullptr);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  ASSERT_NE(swap, nullptr);
+  const EGLDisplay display = reinterpret_cast<EGLDisplay>(1);
+  const EGLSurface surface = reinterpret_cast<EGLSurface>(2);
+  const EGLContext context = reinterpret_cast<EGLContext>(3);
+
+  ASSERT_EQ(make_current(display, surface, surface, context), EGL_TRUE);
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+
+  const CaptureDocument document = read_document(env.dir.path);
+  EXPECT_TRUE(document.complete);
+  EXPECT_FALSE(document.thumbnail.has_value());
+  EXPECT_FALSE(fs::exists(env.dir.path / "thumbnail.rgba"));
+  EXPECT_TRUE(has_warning_containing(document, "glReadPixels failed"))
+      << nlohmann::json(document.warnings).dump();
+  EXPECT_EQ(g_fake_gl_state.read_fbo, 7);
+  EXPECT_EQ(g_fake_gl_state.pbo, 9);
+  EXPECT_EQ(g_fake_gl_state.pack_alignment, 8);
+  EXPECT_EQ(g_fake_read_pixels_calls.load(), 1);
+  EXPECT_EQ(document.events.size(), 2u);
+}
+
+TEST(GlesLayer, ThumbnailReadbackFallsBackOnGles2State) {
+  LayerEnv env(1u);
+  register_thumbnail_procs();
+  g_fake_gl_state.gles3 = false;
+  g_fake_gl_state.read_fbo = 3;
+  g_fake_gl_state.pack_alignment = 8;
+  g_read_pixels_source = {1, 2, 3, 255, 4, 5, 6, 255,
+                          7, 8, 9, 255, 10, 11, 12, 255};
+  auto clear = wrapper_for("glClear", &fake_glClear);
+  ASSERT_NE(clear, nullptr);
+  auto make_current = wrapper_for("eglMakeCurrent", &fake_eglMakeCurrent);
+  ASSERT_NE(make_current, nullptr);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  ASSERT_NE(swap, nullptr);
+  const EGLDisplay display = reinterpret_cast<EGLDisplay>(1);
+  const EGLSurface surface = reinterpret_cast<EGLSurface>(2);
+  const EGLContext context = reinterpret_cast<EGLContext>(3);
+
+  ASSERT_EQ(make_current(display, surface, surface, context), EGL_TRUE);
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+
+  const CaptureDocument document = read_document(env.dir.path);
+  EXPECT_TRUE(document.complete);
+  ASSERT_TRUE(document.thumbnail.has_value());
+  EXPECT_EQ(g_observed_fbo, 0);
+  EXPECT_EQ(g_observed_pack_alignment, 1);
+  EXPECT_EQ(g_fake_gl_state.read_fbo, 3);
+  EXPECT_EQ(g_fake_gl_state.pack_alignment, 8);
+  EXPECT_EQ(g_fake_bind_buffer_calls.load(), 0);
+}
+
+TEST(GlesLayer, ThumbnailSkippedWhenGlStateProcsUnavailable) {
+  LayerEnv env(1u);
+  AndroidGLESLayer_GetProcAddress(
+      "eglGetCurrentContext",
+      reinterpret_cast<void*>(&fake_eglGetCurrentContext));
+  AndroidGLESLayer_GetProcAddress("eglQuerySurface",
+                                  reinterpret_cast<void*>(&fake_eglQuerySurface));
+  AndroidGLESLayer_GetProcAddress("glReadPixels",
+                                  reinterpret_cast<void*>(&fake_glReadPixels));
+  auto clear = wrapper_for("glClear", &fake_glClear);
+  ASSERT_NE(clear, nullptr);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  ASSERT_NE(swap, nullptr);
+  const EGLDisplay display = reinterpret_cast<EGLDisplay>(1);
+  const EGLSurface surface = reinterpret_cast<EGLSurface>(2);
+
+  clear(GL_COLOR_BUFFER_BIT);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+
+  const CaptureDocument document = read_document(env.dir.path);
+  EXPECT_TRUE(document.complete);
+  EXPECT_FALSE(document.thumbnail.has_value());
+  EXPECT_TRUE(has_warning_containing(document, "glGetIntegerv is unavailable"))
+      << nlohmann::json(document.warnings).dump();
+  EXPECT_EQ(g_fake_read_pixels_calls.load(), 0);
+}
+
+TEST(GlesLayer, FailedSwapDoesNotLatchThumbnail) {
+  LayerEnv env(1u);
+  register_thumbnail_procs();
+  g_read_pixels_source = {1, 1, 1, 255, 1, 1, 1, 255,
+                          1, 1, 1, 255, 1, 1, 1, 255};
+  auto clear = wrapper_for("glClear", &fake_glClear);
+  ASSERT_NE(clear, nullptr);
+  auto make_current = wrapper_for("eglMakeCurrent", &fake_eglMakeCurrent);
+  ASSERT_NE(make_current, nullptr);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  ASSERT_NE(swap, nullptr);
+  const EGLDisplay display = reinterpret_cast<EGLDisplay>(1);
+  const EGLSurface surface = reinterpret_cast<EGLSurface>(2);
+  const EGLContext context = reinterpret_cast<EGLContext>(3);
+
+  ASSERT_EQ(make_current(display, surface, surface, context), EGL_TRUE);
+  clear(GL_COLOR_BUFFER_BIT);
+  g_swap_result = EGL_FALSE;
+  ASSERT_EQ(swap(display, surface), EGL_FALSE);
+  // The failed swap did not complete the capture or latch a thumbnail.
+  EXPECT_FALSE(fs::exists(env.dir.path / "capture.json"));
+  EXPECT_EQ(g_fake_read_pixels_calls.load(), 1);
+
+  g_swap_result = EGL_TRUE;
+  g_read_pixels_source = {2, 2, 2, 255, 3, 3, 3, 255,
+                          4, 4, 4, 255, 5, 5, 5, 255};
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+
+  const CaptureDocument document = read_document(env.dir.path);
+  EXPECT_TRUE(document.complete);
+  ASSERT_TRUE(document.thumbnail.has_value());
+  const std::string thumb = read_bytes(env.dir.path / "thumbnail.rgba");
+  const std::vector<unsigned char> expected = {4, 4, 4, 255, 5, 5, 5, 255,
+                                               2, 2, 2, 255, 3, 3, 3, 255};
+  EXPECT_EQ(std::vector<unsigned char>(thumb.begin(), thumb.end()), expected);
+  EXPECT_EQ(g_fake_read_pixels_calls.load(), 2);
 }
 
 }  // namespace

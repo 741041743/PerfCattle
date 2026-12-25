@@ -33,6 +33,7 @@ from perfcattle.gpu.schema import (
     CAPTURE_FORMAT,
     CAPTURE_FORMAT_VERSION,
     CAPTURE_SIDECAR_FILENAME,
+    THUMBNAIL_FILENAMES,
     THUMBNAIL_PNG_FILENAME,
     THUMBNAIL_RGBA_FILENAME,
     capture_thumbnail_info,
@@ -214,14 +215,15 @@ def resolve_capture_file(scene_dir, name) -> Path | None:
 def resolve_thumbnail_path(capture_dir, metadata) -> Path | None:
     """Resolve ``metadata['file']`` safely inside ``capture_dir``.
 
-    Returns the thumbnail path only when the file name is a single safe path
-    component, is a regular non-symlink file, and resolves directly inside the
-    capture directory. Traversal names and symlink escapes return ``None``.
+    Returns the thumbnail path only when the file name is one of the supported
+    thumbnail filenames (``thumbnail.rgba`` / ``thumbnail.png``), is a regular
+    non-symlink file, and resolves directly inside the capture directory.
+    Traversal names and symlink escapes return ``None``.
     """
     if not isinstance(metadata, dict):
         return None
     name = metadata.get("file")
-    if not is_safe_component(name):
+    if name not in THUMBNAIL_FILENAMES:
         return None
     root = Path(os.path.abspath(str(capture_dir)))
     if not root.is_dir():
@@ -334,6 +336,20 @@ def _entry_from_directory(scene_dir, name: str) -> dict | None:
         )
     except OSError:
         created_at = ""
+    # Only report a thumbnail when both valid metadata and the referenced file
+    # are present in the capture directory.
+    thumbnail = None
+    for candidate_document in (meta_document, document):
+        info = capture_thumbnail_info(candidate_document)
+        if info is None:
+            continue
+        if resolve_thumbnail_path(directory, info) is not None:
+            thumbnail = info
+            break
+    if isinstance(summary, dict) and summary:
+        summary = dict(summary)
+        summary["has_thumbnail"] = thumbnail is not None
+        summary["thumbnail"] = dict(thumbnail) if thumbnail is not None else None
     entry = {
         "name": name,
         "size": _directory_size(directory),
@@ -355,9 +371,6 @@ def _entry_from_directory(scene_dir, name: str) -> dict | None:
         entry["replay_error"] = replay_error_text
     if entry_warnings:
         entry["warnings"] = entry_warnings
-    thumbnail = capture_thumbnail_info(meta_document)
-    if thumbnail is None:
-        thumbnail = capture_thumbnail_info(document)
     entry["has_thumbnail"] = thumbnail is not None
     entry["thumbnail"] = thumbnail
     return entry
@@ -482,13 +495,43 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 def _png_dimensions(data: bytes) -> tuple[int, int] | None:
-    """Return (width, height) from a PNG IHDR chunk, or None if malformed."""
-    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+    """Return (width, height) from a structurally valid PNG, or None.
+
+    Validates the PNG signature, chunk bounds and the presence of a leading
+    13-byte IHDR and trailing empty IEND chunk, so corrupt or truncated data
+    with only a forged header is rejected.
+    """
+    signature = b"\x89PNG\r\n\x1a\n"
+    if len(data) < len(signature) + 12 or data[:8] != signature:
         return None
-    width, height = struct.unpack(">II", data[16:24])
-    if width <= 0 or height <= 0:
-        return None
-    return width, height
+    width = None
+    height = None
+    offset = 8
+    first_chunk = True
+    while offset + 12 <= len(data):
+        length = struct.unpack(">I", data[offset : offset + 4])[0]
+        chunk_type = data[offset + 4 : offset + 8]
+        data_start = offset + 8
+        chunk_end = data_start + length + 4  # chunk data + CRC
+        if chunk_end > len(data):
+            return None
+        if first_chunk:
+            if chunk_type != b"IHDR" or length != 13:
+                return None
+            width, height = struct.unpack(
+                ">II", data[data_start : data_start + 8]
+            )
+            if width <= 0 or height <= 0:
+                return None
+            first_chunk = False
+        if chunk_type == b"IEND":
+            if length != 0 or width is None or height is None:
+                return None
+            if chunk_end != len(data):
+                return None
+            return width, height
+        offset = chunk_end
+    return None
 
 
 def _resolve_thumbnail_source(source: Path, metadata: dict | None) -> Path | None:
@@ -496,11 +539,11 @@ def _resolve_thumbnail_source(source: Path, metadata: dict | None) -> Path | Non
     candidates: list[str] = []
     if isinstance(metadata, dict):
         file_name = metadata.get("file")
-        if is_safe_component(file_name):
-            candidates.append(file_name)
-    for name in (THUMBNAIL_RGBA_FILENAME, THUMBNAIL_PNG_FILENAME):
-        if name not in candidates:
-            candidates.append(name)
+        if file_name not in THUMBNAIL_FILENAMES:
+            return None
+        candidates.append(file_name)
+    else:
+        candidates.extend((THUMBNAIL_RGBA_FILENAME, THUMBNAIL_PNG_FILENAME))
     try:
         source_real = os.path.realpath(str(source))
     except OSError:
@@ -584,19 +627,25 @@ def _archive_thumbnail(
     elif source_format == "png":
         png_bytes = raw
         dims = _png_dimensions(png_bytes)
-        width = metadata.get("width") if isinstance(metadata, dict) else None
-        height = metadata.get("height") if isinstance(metadata, dict) else None
-        if (
-            not isinstance(width, int)
-            or isinstance(width, bool)
-            or width <= 0
-            or not isinstance(height, int)
-            or isinstance(height, bool)
-            or height <= 0
-        ):
-            if dims is None:
-                return None
-            width, height = dims
+        if dims is None:
+            logger.warning(
+                "GPU thumbnail %s is not a valid PNG; skipping", source_file
+            )
+            return None
+        width, height = dims
+        if isinstance(metadata, dict):
+            meta_width = metadata.get("width")
+            meta_height = metadata.get("height")
+            if (meta_width, meta_height) != dims:
+                logger.warning(
+                    "GPU thumbnail %s metadata dimensions %sx%s do not match "
+                    "PNG dimensions %sx%s; using PNG dimensions",
+                    source_file,
+                    meta_width,
+                    meta_height,
+                    width,
+                    height,
+                )
     else:
         return None
 
@@ -613,8 +662,12 @@ def _archive_thumbnail(
     }
 
 
-def _update_archived_thumbnail_metadata(dest_dir: Path, metadata: dict | None) -> None:
-    """Sync archived capture.json/replay.json top-level ``thumbnail`` metadata."""
+def _update_archived_thumbnail_metadata(dest_dir: Path, metadata: dict | None) -> bool:
+    """Sync archived capture.json/replay.json top-level ``thumbnail`` metadata.
+
+    Returns False when an existing metadata document could not be updated.
+    """
+    updated_all = True
     for filename in (CAPTURE_SIDECAR_FILENAME, REPLAY_FILENAME):
         path = dest_dir / filename
         if not path.is_file() or path.is_symlink():
@@ -622,8 +675,17 @@ def _update_archived_thumbnail_metadata(dest_dir: Path, metadata: dict | None) -
         try:
             document = load_capture_json(path)
         except Exception:
+            logger.warning(
+                "failed to read archived GPU thumbnail metadata in %s",
+                path,
+                exc_info=True,
+            )
+            if metadata is not None:
+                updated_all = False
             continue
         if not isinstance(document, dict):
+            if metadata is not None:
+                updated_all = False
             continue
         current = document.get("thumbnail")
         if metadata is None:
@@ -641,11 +703,13 @@ def _update_archived_thumbnail_metadata(dest_dir: Path, metadata: dict | None) -
                 path, json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
             )
         except OSError:
-            logger.debug(
+            logger.warning(
                 "failed to update archived GPU thumbnail metadata in %s",
                 path,
                 exc_info=True,
             )
+            updated_all = False
+    return updated_all
 
 
 def _update_sidecar_warnings(sidecar: Path, extra_warnings) -> None:
@@ -875,7 +939,35 @@ def archive_gpu_capture(
             archived_thumbnail = _archive_thumbnail(
                 source, dest_dir, getattr(capture, "thumbnail", None)
             )
-            _update_archived_thumbnail_metadata(dest_dir, archived_thumbnail)
+            if archived_thumbnail is not None:
+                if not _update_archived_thumbnail_metadata(
+                    dest_dir, archived_thumbnail
+                ):
+                    # Never leave a thumbnail.png without matching metadata
+                    # (or a stale rgba metadata reference) in the archive.
+                    logger.warning(
+                        "failed to sync thumbnail metadata for archived "
+                        "capture %s; discarding %s",
+                        dest_name,
+                        THUMBNAIL_PNG_FILENAME,
+                    )
+                    thumbnail_file = dest_dir / THUMBNAIL_PNG_FILENAME
+                    try:
+                        if (
+                            thumbnail_file.is_file()
+                            and not thumbnail_file.is_symlink()
+                        ):
+                            thumbnail_file.unlink()
+                    except OSError:
+                        logger.warning(
+                            "failed to remove archived GPU thumbnail %s",
+                            thumbnail_file,
+                            exc_info=True,
+                        )
+                    _update_archived_thumbnail_metadata(dest_dir, None)
+                    archived_thumbnail = None
+            else:
+                _update_archived_thumbnail_metadata(dest_dir, None)
         else:
             # Invalid captures are archived without a preview, matching the
             # existing "valid captures only" policy for derived assets.
