@@ -9,12 +9,23 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
+from perfcattle.desktop import icons
 from perfcattle.desktop.file_actions import open_in_file_manager
+from perfcattle.desktop.theme import (
+    COLORS,
+    Card,
+    PageHeader,
+    section_header,
+    set_status_pill,
+    set_variant,
+    status_state,
+)
 from perfcattle.desktop.widgets.log_panel import LogPanel
 from perfcattle.desktop.widgets.report_table import ReportTable
 from perfcattle.desktop.workers import ServiceWorker, format_exception
@@ -61,33 +72,120 @@ class ReportsPage(QWidget):
 
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(8)
+        root.setContentsMargins(24, 20, 24, 20)
+        root.setSpacing(14)
 
+        header = PageHeader(
+            "报告",
+            "浏览、打开并导出已归档的性能报告，双击行可直接查看详情",
+            self,
+        )
+        self.status_label = QLabel("就绪", header)
+        self.status_label.setObjectName("reportsStatusLabel")
+        set_status_pill(self.status_label, "就绪", "idle")
+        header.actions.addWidget(self.status_label)
+        root.addWidget(header)
+
+        toolbar_card = Card(self, margins=(12, 10, 12, 10), spacing=0)
         toolbar = QHBoxLayout()
         toolbar.setContentsMargins(0, 0, 0, 0)
-        self.reload_button = QPushButton("刷新", self)
+        toolbar.setSpacing(8)
+
+        self.filter_edit = QLineEdit(toolbar_card)
+        self.filter_edit.setObjectName("reportsFilterEdit")
+        self.filter_edit.setPlaceholderText("搜索场景 / 应用 / 平台 / 设备…")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.addAction(
+            icons.icon("search", COLORS["subtle"], 15),
+            QLineEdit.LeadingPosition,
+        )
+        self.filter_edit.setMinimumWidth(260)
+        self.filter_edit.textChanged.connect(self._on_filter_changed)
+
+        self.reload_button = QPushButton(
+            icons.icon("refresh", COLORS["text_secondary"], 15), "刷新", toolbar_card
+        )
         self.reload_button.setObjectName("reportsReloadButton")
-        self.open_button = QPushButton("打开", self)
+        self.open_button = QPushButton(
+            icons.icon("external", "#ffffff", 15), "打开", toolbar_card
+        )
         self.open_button.setObjectName("reportsOpenButton")
-        self.export_button = QPushButton("导出", self)
+        set_variant(self.open_button, "primary")
+        self.export_button = QPushButton(
+            icons.icon("export", COLORS["text_secondary"], 15), "导出", toolbar_card
+        )
         self.export_button.setObjectName("reportsExportButton")
-        self.open_folder_button = QPushButton("打开目录", self)
+        self.open_folder_button = QPushButton(
+            icons.icon("folder", COLORS["text_secondary"], 15),
+            "打开目录",
+            toolbar_card,
+        )
         self.open_folder_button.setObjectName("reportsOpenFolderButton")
-        self.status_label = QLabel("就绪", self)
-        self.status_label.setObjectName("reportsStatusLabel")
+
+        toolbar.addWidget(self.filter_edit, 1)
         toolbar.addWidget(self.reload_button)
         toolbar.addWidget(self.open_button)
         toolbar.addWidget(self.export_button)
         toolbar.addWidget(self.open_folder_button)
-        toolbar.addWidget(self.status_label, 1)
-        root.addLayout(toolbar)
+        toolbar_card.layout().addLayout(toolbar)
+        root.addWidget(toolbar_card)
 
-        self.table = ReportTable(self)
-        root.addWidget(self.table, 3)
+        self.table_card = Card(self, margins=(12, 10, 12, 12), spacing=8)
+        self.table_title_label = QLabel("共 0 个", self.table_card)
+        self.table_title_label.setProperty("role", "sectionSubtitle")
+        self.table_card.layout().addWidget(
+            section_header(
+                "报告列表",
+                right_widget=self.table_title_label,
+                parent=self.table_card,
+            )
+        )
+        self.table = ReportTable(self.table_card)
+        self.table_card.layout().addWidget(self.table, 1)
+        root.addWidget(self.table_card, 3)
 
-        self.log_panel = self._log_panel if self._log_panel is not None else LogPanel(self)
+        self.log_panel = (
+            self._log_panel if self._log_panel is not None else LogPanel(self)
+        )
+        self.log_panel.setMinimumHeight(150)
         root.addWidget(self.log_panel, 1)
+
+    def _on_filter_changed(self, _text):
+        self._apply_filter()
+
+    def _filtered_reports(self):
+        keyword = self.filter_edit.text().strip().casefold()
+        if not keyword:
+            return list(self.reports)
+        filtered = []
+        for report in self.reports:
+            values = [
+                report.get(key, "") if isinstance(report, dict) else getattr(report, key, "")
+                for key in ("scene", "app", "platform", "devices", "ctime")
+            ]
+            haystack = " ".join(str(value or "") for value in values).casefold()
+            if keyword in haystack:
+                filtered.append(report)
+        return filtered
+
+    def _apply_filter(self):
+        filtered = self._filtered_reports()
+        self.table.set_reports(filtered)
+        if self.filter_edit.text().strip():
+            self._update_count_label(len(filtered), len(self.reports))
+        else:
+            self._update_count_label(len(self.reports), len(self.reports))
+
+    def _update_count_label(self, visible, total):
+        if not total:
+            text = "共 0 个"
+        elif visible == total:
+            text = "共 {} 个".format(total)
+        else:
+            text = "显示 {} / {} 个".format(visible, total)
+        label = getattr(self, "table_title_label", None)
+        if label is not None:
+            label.setText(text)
 
     def _connect_controls(self):
         self.reload_button.clicked.connect(self.reload)
@@ -99,7 +197,8 @@ class ReportsPage(QWidget):
     # ---------------------------------------------------------------- helpers
 
     def _set_status(self, text):
-        self.status_label.setText(str(text))
+        text = str(text)
+        set_status_pill(self.status_label, text, status_state(text))
 
     def _log(self, message):
         self.log_panel.append(message)
@@ -204,7 +303,7 @@ class ReportsPage(QWidget):
     def _apply_reports(self, reports):
         reports = list(reports or [])
         self.reports = reports
-        self.table.set_reports(reports)
+        self._apply_filter()
         if reports:
             self._set_status("共 {} 个报告".format(len(reports)))
             self._log("已加载 {} 个报告".format(len(reports)))

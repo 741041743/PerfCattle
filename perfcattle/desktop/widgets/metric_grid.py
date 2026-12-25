@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtWidgets import QGridLayout, QSizePolicy, QWidget
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QGridLayout, QLabel, QSizePolicy, QWidget
+
+from perfcattle.desktop.theme import COLORS, METRIC_BADGES
 
 from .metric_card import MetricCard
 
@@ -72,8 +75,16 @@ def _format_gpu_stats(values):
     else:
         main = _fmt(data[primary_key], 1)
     parts = []
+    mem_app = _number(data.get("gpu_mem_app"))
+    mem_total = _number(data.get("gpu_mem_total"))
+    if mem_app is not None and mem_total is not None:
+        parts.append(
+            "显存 {} MB / {} MB".format(_fmt(mem_app, 1), _fmt(mem_total, 1))
+        )
     for key, field_label, field_unit in GPU_STATS_FIELDS:
         if key == primary_key:
+            continue
+        if key in ("gpu_mem_app", "gpu_mem_total") and mem_app is not None and mem_total is not None:
             continue
         if _number(data.get(key)) is None:
             continue
@@ -276,18 +287,30 @@ def format_metric(name, values):
 class MetricGrid(QWidget):
     """Grid of :class:`MetricCard` widgets keyed by metric name."""
 
-    COLUMNS = 3
+    COLUMNS = 4
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("metricGrid")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._layout = QGridLayout(self)
-        self._layout.setContentsMargins(8, 8, 8, 8)
-        self._layout.setHorizontalSpacing(8)
-        self._layout.setVerticalSpacing(8)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setHorizontalSpacing(12)
+        self._layout.setVerticalSpacing(12)
+        for column in range(self.COLUMNS):
+            self._layout.setColumnStretch(column, 1)
         self.cards = {}
         self._order = []
+        self._columns = self.COLUMNS
+        self.placeholder = QLabel("等待采集数据…", self)
+        self.placeholder.setObjectName("metricPlaceholder")
+        self.placeholder.setAlignment(Qt.AlignCenter)
+        self.placeholder.setStyleSheet(
+            "color: {}; font-size: 13px; padding: 26px 0;".format(
+                COLORS["subtle"]
+            )
+        )
+        self._layout.addWidget(self.placeholder, 0, 0, 1, self._columns)
 
     def card(self, name):
         return self.cards.get(name)
@@ -300,6 +323,58 @@ class MetricGrid(QWidget):
         """Return the formatted value text for ``name`` (or ``None``)."""
         card = self.cards.get(name)
         return card.value if card is not None else None
+
+    def _column_count(self):
+        width = self.width()
+        if width >= 1040:
+            return 4
+        if width >= 760:
+            return 3
+        if width >= 480:
+            return 2
+        return 1
+
+    @staticmethod
+    def _span_for(name, columns, column):
+        if name == "gpu_stats" and columns >= 2 and column + 2 <= columns:
+            return 2
+        return 1
+
+    def _layout_cards(self, columns):
+        for name in self._order:
+            self._layout.removeWidget(self.cards[name])
+        self._layout.removeWidget(self.placeholder)
+        self._layout.addWidget(self.placeholder, 0, 0, 1, columns)
+        if not self._order:
+            self.placeholder.show()
+            return
+        row = 0
+        column = 0
+        for name in self._order:
+            span = self._span_for(name, columns, column)
+            if span == 1 and name == "gpu_stats" and columns >= 2 and column == columns - 1:
+                # Keep the featured card on one row instead of splitting it.
+                row += 1
+                column = 0
+                span = 2
+            self._layout.addWidget(self.cards[name], row, column, 1, span)
+            column += span
+            if column >= columns:
+                row += 1
+                column = 0
+
+    def _relayout(self):
+        columns = self._column_count()
+        if columns == self._columns:
+            return
+        self._columns = columns
+        for column in range(self.COLUMNS):
+            self._layout.setColumnStretch(column, 1 if column < columns else 0)
+        self._layout_cards(columns)
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt override
+        super().resizeEvent(event)
+        self._relayout()
 
     def update_metric(self, name, payload):
         """Create or update the card for ``name`` from an event/values payload."""
@@ -314,13 +389,16 @@ class MetricGrid(QWidget):
             values = payload
         card = self.cards.get(name)
         if card is None:
+            columns = self._columns or self.COLUMNS
             card = MetricCard(METRIC_TITLES.get(name, str(name)), self)
-            index = len(self._order)
-            row = index // self.COLUMNS
-            column = index % self.COLUMNS
-            self._layout.addWidget(card, row, column)
+            glyph, color = METRIC_BADGES.get(
+                name, ("".join(ch for ch in str(name)[:3]).upper() or "M", COLORS["primary"])
+            )
+            card.set_badge(glyph, color)
             self.cards[name] = card
             self._order.append(name)
+            self._layout_cards(columns)
+            self.placeholder.hide()
         value, unit, subtitle = format_metric(name, values)
         card.set_value(value, unit, subtitle=subtitle)
         return card

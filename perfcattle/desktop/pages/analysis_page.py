@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from perfcattle.desktop import icons
 from perfcattle.desktop.series_data import (
     METRIC_SPECS,
     extract_metric,
@@ -29,6 +30,13 @@ from perfcattle.desktop.series_data import (
     log_tree,
     metric_spec,
     series_stats,
+)
+from perfcattle.desktop.theme import (
+    COLORS,
+    Card,
+    PageHeader,
+    set_status_pill,
+    status_state,
 )
 from perfcattle.desktop.widgets.charts import LineChartWidget
 from perfcattle.desktop.widgets.log_panel import LogPanel
@@ -132,32 +140,49 @@ class AnalysisPage(QWidget):
 
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(24, 20, 24, 18)
+        root.setSpacing(12)
 
+        header = PageHeader(
+            "分析",
+            "按指标查看归档报告的时间序列、日志结构与抓取时间线",
+            self,
+        )
+        self.status_label = QLabel("就绪", header)
+        self.status_label.setObjectName("analysisStatusLabel")
+        set_status_pill(self.status_label, "就绪", "idle")
+        header.actions.addWidget(self.status_label)
+        root.addWidget(header)
+
+        toolbar_card = Card(self, margins=(12, 9, 12, 9), spacing=0)
         toolbar = QHBoxLayout()
         toolbar.setContentsMargins(0, 0, 0, 0)
-        toolbar.addWidget(QLabel("报告", self))
-        self.scene_combo = QComboBox(self)
+        toolbar.setSpacing(8)
+        scene_label = QLabel("报告", toolbar_card)
+        scene_label.setProperty("role", "fieldLabel")
+        toolbar.addWidget(scene_label)
+        self.scene_combo = QComboBox(toolbar_card)
         self.scene_combo.setObjectName("analysisSceneCombo")
-        self.scene_combo.setMinimumWidth(240)
-        self.reload_button = QPushButton("刷新", self)
+        self.scene_combo.setMinimumWidth(260)
+        self.reload_button = QPushButton(
+            icons.icon("refresh", COLORS["text_secondary"], 15), "刷新", toolbar_card
+        )
         self.reload_button.setObjectName("analysisReloadButton")
-        toolbar.addWidget(self.scene_combo)
+        toolbar.addWidget(self.scene_combo, 1)
         toolbar.addWidget(self.reload_button)
         toolbar.addSpacing(12)
-        toolbar.addWidget(QLabel("指标", self))
-        self.metric_combo = QComboBox(self)
+        metric_label = QLabel("指标", toolbar_card)
+        metric_label.setProperty("role", "fieldLabel")
+        toolbar.addWidget(metric_label)
+        self.metric_combo = QComboBox(toolbar_card)
         self.metric_combo.setObjectName("analysisMetricCombo")
-        self.metric_combo.setMinimumWidth(180)
+        self.metric_combo.setMinimumWidth(190)
         for key, title, unit in METRIC_SPECS:
             label = "{} ({})".format(title, unit) if unit else title
             self.metric_combo.addItem(label, key)
         toolbar.addWidget(self.metric_combo)
-        self.status_label = QLabel("就绪", self)
-        self.status_label.setObjectName("analysisStatusLabel")
-        toolbar.addWidget(self.status_label, 1)
-        root.addLayout(toolbar)
+        toolbar_card.layout().addLayout(toolbar)
+        root.addWidget(toolbar_card)
 
         self.scene_meta_label = QLabel("", self)
         self.scene_meta_label.setObjectName("analysisMetaLabel")
@@ -175,27 +200,45 @@ class AnalysisPage(QWidget):
         root.addWidget(self.stats_label)
 
         splitter = QSplitter(Qt.Horizontal, self)
-        self.tree = QTreeWidget(splitter)
+        tree_card = Card(splitter, margins=(12, 10, 12, 12), spacing=8)
+        tree_title = QLabel("日志结构", tree_card)
+        tree_title.setProperty("role", "sectionTitle")
+        tree_card.layout().addWidget(tree_title)
+        self.tree = QTreeWidget(tree_card)
         self.tree.setObjectName("analysisTree")
         self.tree.setColumnCount(2)
         self.tree.setHeaderLabels(["指标 / 组件", "数据点"])
+        self.tree.setAlternatingRowColors(True)
         self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
         self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.timeline_table = QTableWidget(0, 4, splitter)
+        tree_card.layout().addWidget(self.tree, 1)
+
+        timeline_card = Card(splitter, margins=(12, 10, 12, 12), spacing=8)
+        timeline_title = QLabel("抓取时间线", timeline_card)
+        timeline_title.setProperty("role", "sectionTitle")
+        timeline_card.layout().addWidget(timeline_title)
+        self.timeline_table = QTableWidget(0, 4, timeline_card)
         self.timeline_table.setObjectName("analysisTimelineTable")
         self.timeline_table.setHorizontalHeaderLabels(["抓取", "类型", "大小", "事件数"])
         self.timeline_table.verticalHeader().setVisible(False)
         self.timeline_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.timeline_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.timeline_table.setAlternatingRowColors(True)
         self.timeline_table.horizontalHeader().setStretchLastSection(True)
-        splitter.addWidget(self.tree)
-        splitter.addWidget(self.timeline_table)
+        timeline_card.layout().addWidget(self.timeline_table, 1)
+
+        splitter.addWidget(tree_card)
+        splitter.addWidget(timeline_card)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 1)
+        splitter.setSizes([480, 620])
         root.addWidget(splitter, 2)
 
-        self.log_panel = self._log_panel if self._log_panel is not None else LogPanel(self)
+        self.log_panel = (
+            self._log_panel if self._log_panel is not None else LogPanel(self)
+        )
+        self.log_panel.setMinimumHeight(130)
         root.addWidget(self.log_panel, 1)
 
     def _connect_controls(self):
@@ -206,7 +249,8 @@ class AnalysisPage(QWidget):
     # ---------------------------------------------------------------- helpers
 
     def _set_status(self, text):
-        self.status_label.setText(str(text))
+        text = str(text)
+        set_status_pill(self.status_label, text, status_state(text))
 
     def _log(self, message):
         self.log_panel.append(message)

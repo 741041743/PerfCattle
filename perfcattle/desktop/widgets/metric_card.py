@@ -1,7 +1,16 @@
-"""Single live metric card."""
+"""Single live metric card (Tabler-style avatar + value)."""
 from __future__ import annotations
 
-from PySide6.QtWidgets import QFrame, QLabel, QVBoxLayout
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QSizePolicy,
+    QVBoxLayout,
+)
+
+from perfcattle.desktop.theme import COLORS
 
 
 def _format_scalar(value):
@@ -23,57 +32,74 @@ def _format_scalar(value):
 
 
 class MetricCard(QFrame):
-    """Readable card showing a metric title, primary value and subtitle."""
+    """Readable card showing a metric badge, title, value and subtitle."""
 
     def __init__(self, title="", parent=None):
         super().__init__(parent)
         self.setObjectName("metricCard")
-        self.setFrameShape(QFrame.StyledPanel)
-        self.setMinimumSize(160, 88)
-        self.setStyleSheet(
-            """
-            QFrame#metricCard {
-                background: #ffffff;
-                border: 1px solid #d0d7de;
-                border-radius: 8px;
-            }
-            QLabel#metricTitle {
-                color: #57606a;
-                font-size: 12px;
-                font-weight: 600;
-            }
-            QLabel#metricValue {
-                color: #1f2328;
-                font-size: 22px;
-                font-weight: 700;
-            }
-            QLabel#metricSubtitle {
-                color: #6e7781;
-                font-size: 11px;
-            }
-            """
-        )
+        self.setFrameShape(QFrame.NoFrame)
+        self.setMinimumSize(190, 92)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._title = str(title or "")
         self._value = "--"
+        self._badge_explicit = False
         self.raw_value = None
         self.unit = None
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(2)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(12)
 
+        self.badge_label = QLabel(self)
+        self.badge_label.setObjectName("metricBadge")
+        self.badge_label.setFixedSize(42, 42)
+        self.badge_label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.badge_label, 0, Qt.AlignVCenter)
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(1)
         self.title_label = QLabel(self._title, self)
         self.title_label.setObjectName("metricTitle")
+        self.title_label.setStyleSheet(
+            "color: {}; font-size: 12px; font-weight: bold;".format(
+                COLORS["muted"]
+            )
+        )
         self.value_label = QLabel("--", self)
         self.value_label.setObjectName("metricValue")
+        self.value_label.setStyleSheet(
+            "color: {}; font-size: 22px; font-weight: bold;".format(
+                COLORS["text"]
+            )
+        )
         self.subtitle_label = QLabel("", self)
         self.subtitle_label.setObjectName("metricSubtitle")
+        self.subtitle_label.setStyleSheet(
+            "color: {}; font-size: 11px;".format(COLORS["subtle"])
+        )
+        self.subtitle_label.setWordWrap(True)
         self.subtitle_label.setVisible(False)
+        text_col.addWidget(self.title_label)
+        text_col.addWidget(self.value_label)
+        text_col.addWidget(self.subtitle_label)
+        layout.addLayout(text_col, 1)
 
-        layout.addWidget(self.title_label)
-        layout.addWidget(self.value_label)
-        layout.addWidget(self.subtitle_label)
-        layout.addStretch(1)
+        self.set_badge(self._default_glyph(), COLORS["primary"])
+
+    def _default_glyph(self):
+        compact = "".join(ch for ch in self._title.strip() if ch.isalnum()).upper()
+        return (compact[:3] or "—")
+
+    def set_badge(self, glyph, color):
+        """Set the coloured avatar square (short label + accent colour)."""
+        self._badge_explicit = True
+        text = str(glyph or self._default_glyph())[:5]
+        self.badge_label.setText(text)
+        self.badge_label.setStyleSheet(
+            "background: {color}; color: #ffffff; border-radius: 10px; "
+            "font-size: 11px; font-weight: bold;".format(color=color)
+        )
 
     @property
     def title(self):
@@ -87,6 +113,8 @@ class MetricCard(QFrame):
     def set_title(self, title):
         self._title = str(title or "")
         self.title_label.setText(self._title)
+        if not self._badge_explicit:
+            self.badge_label.setText(self._default_glyph())
 
     def set_value(self, value, unit=None, subtitle=None):
         """Update the displayed value.
@@ -105,6 +133,7 @@ class MetricCard(QFrame):
         if subtitle is not None:
             subtitle_text = str(subtitle)
             self.subtitle_label.setText(subtitle_text)
+            self.subtitle_label.setToolTip(subtitle_text)
             self.subtitle_label.setVisible(bool(subtitle_text))
 
     def set_metric(self, payload):

@@ -1,15 +1,25 @@
-"""Main application window with left navigation and stacked pages."""
+"""Main application window with top navigation bar and stacked pages."""
 from __future__ import annotations
 
 from logzero import logger
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
     QHBoxLayout,
+    QLabel,
+    QListView,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QStackedWidget,
+    QVBoxLayout,
     QWidget,
 )
 
+from perfcattle import __version__
+from perfcattle.desktop import icons
 from perfcattle.desktop.pages.analysis_page import AnalysisPage
 from perfcattle.desktop.pages.compare_page import ComparePage
 from perfcattle.desktop.pages.live_page import LivePage
@@ -17,8 +27,10 @@ from perfcattle.desktop.pages.report_detail_page import ReportDetailPage
 from perfcattle.desktop.pages.reports_page import ReportsPage
 from perfcattle.desktop.pages.settings_page import SettingsPage
 from perfcattle.desktop.service import DesktopService
+from perfcattle.desktop.theme import apply_theme
 
 PAGE_NAMES = ("实时采集", "报告", "分析", "对比", "设置")
+PAGE_ICONS = ("live", "reports", "analysis", "compare", "settings")
 
 
 class MainWindow(QMainWindow):
@@ -31,21 +43,67 @@ class MainWindow(QMainWindow):
 
     def __init__(self, service=None, parent=None):
         super().__init__(parent)
+        app = QApplication.instance()
+        if app is not None:
+            apply_theme(app)
         self.service = service if service is not None else DesktopService()
         self._closed = False
 
         self.setWindowTitle("性能牛 PerfCattle")
-        self.resize(1280, 820)
+        self.setWindowIcon(QIcon(icons.brand_logo(64)))
+        self.resize(1380, 880)
+        self.setMinimumSize(1120, 720)
 
         central = QWidget(self)
-        root = QHBoxLayout(central)
+        central.setObjectName("appRoot")
+        root = QVBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        self.nav_list = QListWidget(central)
+        top_bar = QFrame(central)
+        top_bar.setObjectName("topBar")
+        top_bar.setFixedHeight(60)
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(22, 0, 22, 0)
+        top_layout.setSpacing(12)
+
+        logo_label = QLabel(top_bar)
+        logo_label.setFixedSize(34, 34)
+        logo_label.setPixmap(icons.brand_logo(34))
+        top_layout.addWidget(logo_label)
+
+        brand_col = QVBoxLayout()
+        brand_col.setContentsMargins(0, 0, 0, 0)
+        brand_col.setSpacing(0)
+        brand_label = QLabel("性能牛", top_bar)
+        brand_label.setProperty("role", "brand")
+        brand_sub = QLabel("PERFCATTLE", top_bar)
+        brand_sub.setProperty("role", "brandSub")
+        brand_col.addWidget(brand_label)
+        brand_col.addWidget(brand_sub)
+        top_layout.addLayout(brand_col)
+        top_layout.addSpacing(22)
+
+        self.nav_list = QListWidget(top_bar)
         self.nav_list.setObjectName("navigationList")
-        self.nav_list.setFixedWidth(150)
-        self.nav_list.addItems(list(PAGE_NAMES))
+        self.nav_list.setFlow(QListView.LeftToRight)
+        self.nav_list.setWrapping(False)
+        self.nav_list.setFrameShape(QFrame.NoFrame)
+        self.nav_list.setSpacing(4)
+        self.nav_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.nav_list.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.nav_list.setFixedHeight(44)
+        self.nav_list.setFixedWidth(5 * 124 + 12)
+        for name, icon_name in zip(PAGE_NAMES, PAGE_ICONS):
+            item = QListWidgetItem(icons.icon(icon_name, "#64748b", 17), name)
+            item.setSizeHint(QSize(120, 36))
+            self.nav_list.addItem(item)
+        top_layout.addWidget(self.nav_list)
+        top_layout.addStretch(1)
+
+        version_pill = QLabel("桌面版  v{}".format(__version__), top_bar)
+        version_pill.setProperty("role", "pill")
+        top_layout.addWidget(version_pill)
 
         self.stack = QStackedWidget(central)
         self.stack.setObjectName("pageStack")
@@ -77,13 +135,14 @@ class MainWindow(QMainWindow):
 
         self._connect_pages()
 
-        root.addWidget(self.nav_list)
+        root.addWidget(top_bar)
         root.addWidget(self.stack, 1)
         self.setCentralWidget(central)
 
         self.nav_list.currentRowChanged.connect(self._on_nav_changed)
         self.nav_list.setCurrentRow(0)
         self.statusBar().showMessage("就绪")
+        self.statusBar().setSizeGripEnabled(False)
         error_signal = getattr(self.service, "errorOccurred", None)
         if error_signal is not None:
             try:
@@ -101,6 +160,11 @@ class MainWindow(QMainWindow):
     def _on_nav_changed(self, row):
         if row < 0:
             return
+        for index, icon_name in enumerate(PAGE_ICONS):
+            item = self.nav_list.item(index)
+            if item is not None:
+                color = "#206bc4" if index == row else "#64748b"
+                item.setIcon(icons.icon(icon_name, color, 17))
         self.stack.setCurrentIndex(row)
         if row == 1:
             self.reports_stack.setCurrentWidget(self.reports_page)

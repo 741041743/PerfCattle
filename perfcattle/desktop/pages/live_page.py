@@ -4,15 +4,17 @@ from __future__ import annotations
 import threading
 
 from logzero import logger
-from PySide6.QtCore import QThreadPool, QTimer
+from PySide6.QtCore import QThreadPool, QTimer, Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
-    QGridLayout,
+    QFrame,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -20,6 +22,17 @@ from PySide6.QtWidgets import (
 
 from perfcattle.application.models import CaptureOptions
 from perfcattle.core.settings_cache import ApmSettingsCache
+from perfcattle.desktop import icons
+from perfcattle.desktop.theme import (
+    COLORS,
+    Card,
+    PageHeader,
+    hline,
+    section_header,
+    set_status_pill,
+    set_variant,
+    status_state,
+)
 from perfcattle.desktop.widgets.gpu_capture_detail import GpuCaptureDetail
 from perfcattle.desktop.widgets.log_panel import LogPanel
 from perfcattle.desktop.widgets.metric_grid import MetricGrid
@@ -79,105 +92,200 @@ class LivePage(QWidget):
     # ------------------------------------------------------------------- UI
 
     def _build_ui(self):
-        root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(8)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        controls = QWidget(self)
-        controls.setObjectName("liveControls")
-        grid = QGridLayout(controls)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(6)
+        scroll = QScrollArea(self)
+        scroll.setObjectName("liveScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        outer.addWidget(scroll)
 
-        self.platform_combo = QComboBox(controls)
+        content = QWidget(scroll)
+        content.setObjectName("liveContent")
+        root = QVBoxLayout(content)
+        root.setContentsMargins(24, 20, 24, 20)
+        root.setSpacing(14)
+
+        header = PageHeader(
+            "实时采集",
+            "选择平台、设备与应用，一键开始 CPU / 内存 / FPS / GPU 实时性能采集",
+            content,
+        )
+        self.status_label = QLabel("就绪", header)
+        self.status_label.setObjectName("statusLabel")
+        set_status_pill(self.status_label, "就绪", "idle")
+        header.actions.addWidget(self.status_label)
+        root.addWidget(header)
+
+        # --- target selection card ------------------------------------------
+        target_card = Card(content)
+        target_card.setObjectName("liveControls")
+        card_layout = target_card.layout()
+        card_layout.addWidget(
+            section_header(
+                "采集目标",
+                "支持 Android / iOS 真机，包名与进程均可搜索",
+                parent=target_card,
+            )
+        )
+
+        self.platform_combo = QComboBox(target_card)
         self.platform_combo.setObjectName("platformCombo")
         self.platform_combo.addItems(list(PLATFORMS))
+        self.platform_combo.setFixedWidth(110)
 
-        self.device_combo = QComboBox(controls)
+        self.device_combo = QComboBox(target_card)
         self.device_combo.setObjectName("deviceCombo")
-        self.device_combo.setMinimumWidth(200)
+        self.device_combo.setMinimumWidth(220)
 
-        self.refresh_button = QPushButton("刷新", controls)
+        self.refresh_button = QPushButton(
+            icons.icon("refresh", COLORS["text_secondary"], 15), "刷新", target_card
+        )
         self.refresh_button.setObjectName("refreshDevicesButton")
-        self.launch_app_button = QPushButton("启动应用", controls)
+        self.refresh_button.setToolTip("重新扫描已连接的设备")
+
+        self.launch_app_button = QPushButton(
+            icons.icon("play", COLORS["primary"], 15), "启动应用", target_card
+        )
         self.launch_app_button.setObjectName("launchAppButton")
+        self.launch_app_button.setToolTip("在设备上启动所选应用并等待进程出现")
 
         self.package_combo = SearchableComboBox(
-            controls, "搜索或输入包名 / Bundle ID"
+            target_card, "搜索或输入包名 / Bundle ID"
         )
         self.package_combo.setObjectName("packageCombo")
-        self.package_combo.setMinimumWidth(260)
-        self.package_refresh_button = QPushButton("刷新应用", controls)
+        self.package_combo.setMinimumWidth(240)
+        self.package_refresh_button = QPushButton(
+            icons.icon("refresh", COLORS["text_secondary"], 15),
+            "刷新应用",
+            target_card,
+        )
         self.package_refresh_button.setObjectName("refreshPackagesButton")
 
         self.process_combo = SearchableComboBox(
-            controls, "默认主进程（可搜索 pid:进程名）"
+            target_card, "默认主进程（可搜索 pid:进程名）"
         )
         self.process_combo.setObjectName("processCombo")
-        self.process_combo.setMinimumWidth(240)
+        self.process_combo.setMinimumWidth(220)
         self.process_edit = self.process_combo.lineEdit()
         if self.process_edit is not None:
             self.process_edit.setObjectName("processEdit")
-        self.process_refresh_button = QPushButton("刷新进程", controls)
+        self.process_refresh_button = QPushButton(
+            icons.icon("refresh", COLORS["text_secondary"], 15),
+            "刷新进程",
+            target_card,
+        )
         self.process_refresh_button.setObjectName("refreshProcessesButton")
-        self.process_status_label = QLabel("", controls)
+        self.process_status_label = QLabel("", target_card)
         self.process_status_label.setObjectName("processStatusLabel")
+        self.process_status_label.setProperty("role", "muted")
 
-        grid.addWidget(QLabel("平台", controls), 0, 0)
-        grid.addWidget(self.platform_combo, 0, 1)
-        grid.addWidget(QLabel("设备", controls), 0, 2)
-        grid.addWidget(self.device_combo, 0, 3)
-        grid.addWidget(self.refresh_button, 0, 4)
-        grid.addWidget(self.launch_app_button, 0, 5)
+        def field_label(text):
+            label = QLabel(text, target_card)
+            label.setProperty("role", "fieldLabel")
+            return label
 
-        grid.addWidget(QLabel("包名", controls), 1, 0)
-        grid.addWidget(self.package_combo, 1, 1, 1, 2)
-        grid.addWidget(self.package_refresh_button, 1, 3)
-        grid.addWidget(QLabel("进程", controls), 1, 4)
-        grid.addWidget(self.process_combo, 1, 5)
-        grid.addWidget(self.process_refresh_button, 1, 6)
-        grid.addWidget(self.process_status_label, 1, 7)
-        grid.setColumnStretch(1, 1)
-        grid.setColumnStretch(3, 1)
-        grid.setColumnStretch(5, 1)
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(8)
+        row1.addWidget(field_label("平台"))
+        row1.addWidget(self.platform_combo)
+        row1.addSpacing(8)
+        row1.addWidget(field_label("设备"))
+        row1.addWidget(self.device_combo, 1)
+        row1.addWidget(self.refresh_button)
+        row1.addWidget(self.launch_app_button)
+        card_layout.addLayout(row1)
 
-        self.start_button = QPushButton("开始采集", controls)
+        row2 = QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(8)
+        row2.addWidget(field_label("包名"))
+        row2.addWidget(self.package_combo, 1)
+        row2.addWidget(self.package_refresh_button)
+        row2.addSpacing(8)
+        row2.addWidget(field_label("进程"))
+        row2.addWidget(self.process_combo, 1)
+        row2.addWidget(self.process_refresh_button)
+        card_layout.addLayout(row2)
+
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(8)
+        status_row.addWidget(self.process_status_label)
+        status_row.addStretch(1)
+        card_layout.addLayout(status_row)
+
+        card_layout.addWidget(hline(target_card))
+
+        self.start_button = QPushButton(
+            icons.icon("play", "#ffffff", 16), "开始采集", target_card
+        )
         self.start_button.setObjectName("startButton")
-        self.stop_button = QPushButton("停止采集", controls)
+        set_variant(self.start_button, "primary")
+        self.start_button.setMinimumHeight(34)
+        self.stop_button = QPushButton(
+            icons.icon("stop", "#c92a2a", 15), "停止采集", target_card
+        )
         self.stop_button.setObjectName("stopButton")
-        self.unity_button = QPushButton("FrameDebugger 抓帧", controls)
+        set_variant(self.stop_button, "danger")
+        self.stop_button.setMinimumHeight(34)
+        self.unity_button = QPushButton(
+            icons.icon("unity", COLORS["text_secondary"], 15),
+            "FrameDebugger 抓帧",
+            target_card,
+        )
         self.unity_button.setObjectName("unityFrameButton")
-        self.status_label = QLabel("就绪", controls)
-        self.status_label.setObjectName("statusLabel")
+        self.unity_button.setMinimumHeight(34)
 
-        buttons = QGridLayout()
-        buttons.setContentsMargins(0, 0, 0, 0)
-        buttons.setHorizontalSpacing(8)
-        buttons.addWidget(self.start_button, 0, 0)
-        buttons.addWidget(self.stop_button, 0, 1)
-        buttons.addWidget(self.unity_button, 0, 2)
-        buttons.addWidget(self.status_label, 0, 3)
-        buttons.setColumnStretch(3, 1)
-        grid.addLayout(buttons, 2, 0, 1, 8)
+        action_row = QHBoxLayout()
+        action_row.setContentsMargins(0, 0, 0, 0)
+        action_row.setSpacing(8)
+        action_row.addWidget(self.start_button)
+        action_row.addWidget(self.stop_button)
+        action_row.addWidget(self.unity_button)
+        action_row.addStretch(1)
+        hint = QLabel("停止采集后会自动归档报告", target_card)
+        hint.setProperty("role", "sectionSubtitle")
+        action_row.addWidget(hint)
+        card_layout.addLayout(action_row)
 
-        root.addWidget(controls)
+        root.addWidget(target_card)
 
-        gpu_panel = QWidget(self)
+        # --- live metrics ----------------------------------------------------
+        metrics_head = section_header(
+            "实时指标",
+            "采集进行时自动刷新，卡片按窗口宽度自适应排列",
+            parent=content,
+        )
+        root.addWidget(metrics_head)
+        self.metric_grid = MetricGrid(content)
+        root.addWidget(self.metric_grid)
+
+        # --- desktop GPU capture card ---------------------------------------
+        gpu_panel = Card(content)
         gpu_panel.setObjectName("liveGpuPanel")
-        gpu_grid = QGridLayout(gpu_panel)
-        gpu_grid.setContentsMargins(0, 0, 0, 0)
-        gpu_grid.setHorizontalSpacing(8)
-        gpu_grid.setVerticalSpacing(6)
+        gpu_layout = gpu_panel.layout()
+        gpu_layout.addWidget(
+            section_header(
+                "GPU 抓帧",
+                "捕获本地 D3D11 / D3D12 程序帧数据并导出回放文件",
+                parent=gpu_panel,
+            )
+        )
 
         self.gpu_exe_edit = QLineEdit(gpu_panel)
         self.gpu_exe_edit.setObjectName("gpuExeEdit")
         self.gpu_exe_edit.setPlaceholderText("目标程序路径 (.exe)")
-        self.gpu_browse_button = QPushButton("浏览…", gpu_panel)
+        self.gpu_browse_button = QPushButton(
+            icons.icon("folder", COLORS["text_secondary"], 15), "浏览", gpu_panel
+        )
         self.gpu_browse_button.setObjectName("gpuBrowseButton")
         self.gpu_args_edit = QLineEdit(gpu_panel)
         self.gpu_args_edit.setObjectName("gpuArgsEdit")
-        self.gpu_args_edit.setPlaceholderText("参数 (可选)")
+        self.gpu_args_edit.setPlaceholderText("启动参数 (可选)")
         self.gpu_frames_spin = QSpinBox(gpu_panel)
         self.gpu_frames_spin.setObjectName("gpuFramesSpin")
         self.gpu_frames_spin.setRange(1, 120)
@@ -189,39 +297,58 @@ class LivePage(QWidget):
         self.gpu_timeout_spin.setSingleStep(0.5)
         self.gpu_timeout_spin.setValue(10.0)
         self.gpu_timeout_spin.setSuffix(" s")
-        self.gpu_capture_button = QPushButton("GPU 抓帧", gpu_panel)
+        self.gpu_capture_button = QPushButton(
+            icons.icon("gpu", COLORS["text_secondary"], 15), "GPU 抓帧", gpu_panel
+        )
         self.gpu_capture_button.setObjectName("gpuCaptureButton")
-        self.gpu_cancel_button = QPushButton("取消 GPU 抓帧", gpu_panel)
+        self.gpu_capture_button.setMinimumHeight(32)
+        self.gpu_cancel_button = QPushButton("取消抓帧", gpu_panel)
         self.gpu_cancel_button.setObjectName("gpuCancelButton")
+        set_variant(self.gpu_cancel_button, "danger")
         self.gpu_cancel_button.setEnabled(False)
 
-        gpu_grid.addWidget(QLabel("GPU 目标", gpu_panel), 0, 0)
-        gpu_grid.addWidget(self.gpu_exe_edit, 0, 1)
-        gpu_grid.addWidget(self.gpu_browse_button, 0, 2)
-        gpu_grid.addWidget(QLabel("参数", gpu_panel), 0, 3)
-        gpu_grid.addWidget(self.gpu_args_edit, 0, 4)
-        gpu_grid.addWidget(QLabel("帧数", gpu_panel), 0, 5)
-        gpu_grid.addWidget(self.gpu_frames_spin, 0, 6)
-        gpu_grid.addWidget(QLabel("超时", gpu_panel), 0, 7)
-        gpu_grid.addWidget(self.gpu_timeout_spin, 0, 8)
-        gpu_grid.addWidget(self.gpu_capture_button, 0, 9)
-        gpu_grid.addWidget(self.gpu_cancel_button, 0, 10)
-        gpu_grid.setColumnStretch(1, 2)
-        gpu_grid.setColumnStretch(4, 1)
-        root.addWidget(gpu_panel)
+        def gpu_label(text):
+            label = QLabel(text, gpu_panel)
+            label.setProperty("role", "fieldLabel")
+            return label
 
-        self.gpu_detail = GpuCaptureDetail(self)
+        gpu_row1 = QHBoxLayout()
+        gpu_row1.setContentsMargins(0, 0, 0, 0)
+        gpu_row1.setSpacing(8)
+        gpu_row1.addWidget(gpu_label("GPU 目标"))
+        gpu_row1.addWidget(self.gpu_exe_edit, 2)
+        gpu_row1.addWidget(self.gpu_browse_button)
+        gpu_row1.addSpacing(8)
+        gpu_row1.addWidget(gpu_label("参数"))
+        gpu_row1.addWidget(self.gpu_args_edit, 1)
+        gpu_layout.addLayout(gpu_row1)
+
+        gpu_row2 = QHBoxLayout()
+        gpu_row2.setContentsMargins(0, 0, 0, 0)
+        gpu_row2.setSpacing(8)
+        gpu_row2.addWidget(gpu_label("帧数"))
+        gpu_row2.addWidget(self.gpu_frames_spin)
+        gpu_row2.addSpacing(8)
+        gpu_row2.addWidget(gpu_label("超时"))
+        gpu_row2.addWidget(self.gpu_timeout_spin)
+        gpu_row2.addSpacing(8)
+        gpu_row2.addWidget(self.gpu_capture_button)
+        gpu_row2.addWidget(self.gpu_cancel_button)
+        gpu_row2.addStretch(1)
+        gpu_layout.addLayout(gpu_row2)
+
+        self.gpu_detail = GpuCaptureDetail(gpu_panel)
         self.gpu_detail.setObjectName("liveGpuDetail")
         self.gpu_detail.setHidden(True)
-        root.addWidget(self.gpu_detail, 2)
+        gpu_layout.addWidget(self.gpu_detail)
+        root.addWidget(gpu_panel)
 
-        self.metric_grid = MetricGrid(self)
-        root.addWidget(self.metric_grid, 3)
+        # --- runtime log -----------------------------------------------------
+        self.log_panel = LogPanel(content)
+        self.log_panel.setMinimumHeight(190)
+        root.addWidget(self.log_panel)
 
-        log_title = QLabel("运行日志", self)
-        root.addWidget(log_title)
-        self.log_panel = LogPanel(self)
-        root.addWidget(self.log_panel, 1)
+        scroll.setWidget(content)
 
     def _connect_controls(self):
         self.refresh_button.clicked.connect(self.refresh_devices)
@@ -348,7 +475,8 @@ class LivePage(QWidget):
     # ---------------------------------------------------------------- status
 
     def _set_status(self, text):
-        self.status_label.setText(str(text))
+        text = str(text)
+        set_status_pill(self.status_label, text, status_state(text))
 
     def _log(self, message):
         self.log_panel.append(message)

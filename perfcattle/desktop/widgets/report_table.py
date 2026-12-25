@@ -5,6 +5,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
+    QLabel,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -60,7 +61,18 @@ class ReportTable(QWidget):
         header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        layout.addWidget(self.table)
+        layout.addWidget(self.table, 1)
+
+        self.empty_label = QLabel(
+            "暂无报告\n\n在「实时采集」页面完成一次采集后，报告会自动出现在这里",
+            self,
+        )
+        self.empty_label.setObjectName("reportEmptyState")
+        self.empty_label.setAlignment(Qt.AlignCenter)
+        self.empty_label.setWordWrap(True)
+        self.empty_label.setMinimumHeight(160)
+        layout.addWidget(self.empty_label, 1)
+        self.empty_label.setVisible(False)
 
         self.table.currentCellChanged.connect(self._on_current_cell_changed)
         self.table.cellDoubleClicked.connect(self._on_double_clicked)
@@ -103,6 +115,12 @@ class ReportTable(QWidget):
             self._updating = False
         current = self.selected_scene()
         self._last_emitted = current
+        self._update_empty_state()
+
+    def _update_empty_state(self):
+        empty = self.table.rowCount() == 0
+        self.table.setVisible(not empty)
+        self.empty_label.setVisible(empty)
 
     def clear(self):
         self.set_reports([])

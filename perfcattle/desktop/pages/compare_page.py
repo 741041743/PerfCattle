@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from perfcattle.desktop import icons
 from perfcattle.desktop.series_data import (
     METRIC_SPECS,
     extract_metric,
@@ -25,6 +26,14 @@ from perfcattle.desktop.series_data import (
     metric_spec,
     metric_title,
     series_stats,
+)
+from perfcattle.desktop.theme import (
+    COLORS,
+    Card,
+    PageHeader,
+    set_status_pill,
+    set_variant,
+    status_state,
 )
 from perfcattle.desktop.widgets.charts import LineChartWidget
 from perfcattle.desktop.widgets.log_panel import LogPanel
@@ -75,54 +84,84 @@ class ComparePage(QWidget):
 
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(24, 20, 24, 18)
+        root.setSpacing(12)
 
+        header = PageHeader(
+            "对比",
+            "选择 2-8 个归档报告，在同一指标下对比趋势与统计",
+            self,
+        )
+        self.status_label = QLabel("就绪", header)
+        self.status_label.setObjectName("compareStatusLabel")
+        set_status_pill(self.status_label, "就绪", "idle")
+        header.actions.addWidget(self.status_label)
+        root.addWidget(header)
+
+        toolbar_card = Card(self, margins=(12, 9, 12, 9), spacing=0)
         toolbar = QHBoxLayout()
         toolbar.setContentsMargins(0, 0, 0, 0)
-        self.reload_button = QPushButton("刷新", self)
+        toolbar.setSpacing(8)
+        self.reload_button = QPushButton(
+            icons.icon("refresh", COLORS["text_secondary"], 15), "刷新", toolbar_card
+        )
         self.reload_button.setObjectName("compareReloadButton")
         toolbar.addWidget(self.reload_button)
-        toolbar.addSpacing(10)
-        toolbar.addWidget(QLabel("指标", self))
-        self.metric_combo = QComboBox(self)
+        toolbar.addSpacing(8)
+        metric_label = QLabel("指标", toolbar_card)
+        metric_label.setProperty("role", "fieldLabel")
+        toolbar.addWidget(metric_label)
+        self.metric_combo = QComboBox(toolbar_card)
         self.metric_combo.setObjectName("compareMetricCombo")
-        self.metric_combo.setMinimumWidth(180)
+        self.metric_combo.setMinimumWidth(200)
         for key, title, unit in METRIC_SPECS:
             label = "{} ({})".format(title, unit) if unit else title
             self.metric_combo.addItem(label, key)
         toolbar.addWidget(self.metric_combo)
-        self.compare_button = QPushButton("对比", self)
+        self.compare_button = QPushButton(
+            icons.icon("compare", "#ffffff", 15), "对比", toolbar_card
+        )
         self.compare_button.setObjectName("compareButton")
+        set_variant(self.compare_button, "primary")
         toolbar.addWidget(self.compare_button)
-        self.status_label = QLabel("就绪", self)
-        self.status_label.setObjectName("compareStatusLabel")
-        toolbar.addWidget(self.status_label, 1)
-        root.addLayout(toolbar)
+        toolbar.addStretch(1)
+        hint = QLabel("勾选报告后点击“对比”", toolbar_card)
+        hint.setProperty("role", "sectionSubtitle")
+        toolbar.addWidget(hint)
+        toolbar_card.layout().addLayout(toolbar)
+        root.addWidget(toolbar_card)
 
         splitter = QSplitter(Qt.Horizontal, self)
-        left = QWidget(splitter)
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(4)
-        left_layout.addWidget(QLabel("选择报告 (2-8)", left))
-        self.report_list = QListWidget(left)
+        left_card = Card(splitter, margins=(12, 10, 12, 12), spacing=8)
+        left_title = QLabel("选择报告 (2-8)", left_card)
+        left_title.setProperty("role", "sectionTitle")
+        left_card.layout().addWidget(left_title)
+        self.report_list = QListWidget(left_card)
         self.report_list.setObjectName("compareReportList")
-        left_layout.addWidget(self.report_list, 1)
-        self.comparable_label = QLabel("可比指标: --", left)
+        self.report_list.setAlternatingRowColors(True)
+        self.report_list.setWordWrap(True)
+        self.report_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        left_card.layout().addWidget(self.report_list, 1)
+        self.comparable_label = QLabel("可比指标: --", left_card)
         self.comparable_label.setObjectName("compareComparableLabel")
+        self.comparable_label.setProperty("role", "sectionSubtitle")
         self.comparable_label.setWordWrap(True)
-        left_layout.addWidget(self.comparable_label)
+        left_card.layout().addWidget(self.comparable_label)
 
         right = QWidget(splitter)
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(4)
+        right_layout.setSpacing(12)
         self.chart = LineChartWidget(right)
         self.chart.setObjectName("compareChart")
         self.chart.set_x_label("时间 (s)")
         right_layout.addWidget(self.chart, 3)
-        self.table = QTableWidget(0, 7, right)
+
+        table_card = Card(right, margins=(12, 10, 12, 12), spacing=8)
+        table_title = QLabel("统计汇总", table_card)
+        table_title.setProperty("role", "sectionTitle")
+        table_card.layout().addWidget(table_title)
+        self.table = QTableWidget(0, 7, table_card)
         self.table.setObjectName("compareSummaryTable")
         self.table.setHorizontalHeaderLabels(
             ["场景", "曲线", "点数", "最小", "最大", "平均", "最新"]
@@ -130,16 +169,22 @@ class ComparePage(QWidget):
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setAlternatingRowColors(True)
         self.table.horizontalHeader().setStretchLastSection(True)
-        right_layout.addWidget(self.table, 2)
+        table_card.layout().addWidget(self.table, 1)
+        right_layout.addWidget(table_card, 2)
 
-        splitter.addWidget(left)
+        splitter.addWidget(left_card)
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 4)
+        splitter.setSizes([300, 900])
         root.addWidget(splitter, 5)
 
-        self.log_panel = self._log_panel if self._log_panel is not None else LogPanel(self)
+        self.log_panel = (
+            self._log_panel if self._log_panel is not None else LogPanel(self)
+        )
+        self.log_panel.setMinimumHeight(130)
         root.addWidget(self.log_panel, 1)
 
     def _connect_controls(self):
@@ -151,7 +196,8 @@ class ComparePage(QWidget):
     # ---------------------------------------------------------------- helpers
 
     def _set_status(self, text):
-        self.status_label.setText(str(text))
+        text = str(text)
+        set_status_pill(self.status_label, text, status_state(text))
 
     def _log(self, message):
         self.log_panel.append(message)

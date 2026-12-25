@@ -21,8 +21,16 @@ from PySide6.QtWidgets import (
 )
 
 from perfcattle.application.models import ReportData
+from perfcattle.desktop import icons
 from perfcattle.desktop.file_actions import open_in_file_manager
 from perfcattle.desktop.series_data import log_point_counts
+from perfcattle.desktop.theme import (
+    COLORS,
+    Card,
+    set_status_pill,
+    set_variant,
+    status_state,
+)
 from perfcattle.desktop.widgets.capture_detail import (
     CaptureAccessError,
     CaptureDetail,
@@ -117,29 +125,39 @@ class ReportDetailPage(QWidget):
 
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(24, 18, 24, 18)
+        root.setSpacing(12)
 
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
-        self.back_button = QPushButton("← 返回报告列表", self)
+        top.setSpacing(8)
+        self.back_button = QPushButton(
+            icons.icon("back", COLORS["text_secondary"], 16), "返回报告列表", self
+        )
         self.back_button.setObjectName("reportBackButton")
-        self.title_label = QLabel("未加载报告", self)
-        self.title_label.setObjectName("reportTitleLabel")
-        self.title_label.setStyleSheet("font-weight: 600;")
-        self.export_html_button = QPushButton("导出 HTML", self)
-        self.export_html_button.setObjectName("exportHtmlButton")
-        self.open_folder_button = QPushButton("打开目录", self)
-        self.open_folder_button.setObjectName("reportOpenFolderButton")
+        set_variant(self.back_button, "ghost")
         self.status_label = QLabel("", self)
         self.status_label.setObjectName("reportDetailStatusLabel")
+        set_status_pill(self.status_label, "未加载报告", "idle")
+        self.export_html_button = QPushButton(
+            icons.icon("export", "#ffffff", 15), "导出 HTML", self
+        )
+        self.export_html_button.setObjectName("exportHtmlButton")
+        set_variant(self.export_html_button, "primary")
+        self.open_folder_button = QPushButton(
+            icons.icon("folder", COLORS["text_secondary"], 15), "打开目录", self
+        )
+        self.open_folder_button.setObjectName("reportOpenFolderButton")
         top.addWidget(self.back_button)
-        top.addWidget(self.title_label)
         top.addStretch(1)
+        top.addWidget(self.status_label)
         top.addWidget(self.export_html_button)
         top.addWidget(self.open_folder_button)
-        top.addWidget(self.status_label)
         root.addLayout(top)
+
+        self.title_label = QLabel("未加载报告", self)
+        self.title_label.setObjectName("reportTitleLabel")
+        root.addWidget(self.title_label)
 
         self.meta_label = QLabel("", self)
         self.meta_label.setObjectName("reportMetaLabel")
@@ -149,38 +167,48 @@ class ReportDetailPage(QWidget):
         self.splitter = QSplitter(Qt.Horizontal, self)
         self.splitter.setObjectName("reportDetailSplitter")
 
-        left = QWidget(self.splitter)
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(4)
-        self.logs_title = QLabel("日志概览", left)
+        left_card = Card(self.splitter, margins=(12, 10, 12, 12), spacing=8)
+        left_layout = left_card.layout()
+        self.logs_title = QLabel("日志概览", left_card)
+        self.logs_title.setProperty("role", "sectionTitle")
         left_layout.addWidget(self.logs_title)
-        self.log_table = QTableWidget(0, 2, left)
+        self.log_table = QTableWidget(0, 2, left_card)
         self.log_table.setObjectName("reportLogTable")
         self.log_table.setHorizontalHeaderLabels(["指标", "数据点"])
         self.log_table.verticalHeader().setVisible(False)
         self.log_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.log_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.log_table.setAlternatingRowColors(True)
         self.log_table.horizontalHeader().setStretchLastSection(True)
         left_layout.addWidget(self.log_table, 1)
 
-        self.captures_label = QLabel("抓取列表", left)
+        self.captures_label = QLabel("抓取列表", left_card)
+        self.captures_label.setProperty("role", "sectionTitle")
         left_layout.addWidget(self.captures_label)
-        self.capture_list = QListWidget(left)
+        self.capture_list = QListWidget(left_card)
         self.capture_list.setObjectName("reportCaptureList")
         self.capture_list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.capture_list.setWordWrap(True)
+        self.capture_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         left_layout.addWidget(self.capture_list, 1)
 
+        detail_card = Card(self.splitter, margins=(12, 10, 12, 12), spacing=6)
         self.capture_detail = CaptureDetail(
-            self.splitter, loader=self._capture_loader
+            detail_card, loader=self._capture_loader
         )
-        self.splitter.addWidget(left)
-        self.splitter.addWidget(self.capture_detail)
+        detail_card.layout().addWidget(self.capture_detail, 1)
+
+        self.splitter.addWidget(left_card)
+        self.splitter.addWidget(detail_card)
         self.splitter.setStretchFactor(0, 1)
         self.splitter.setStretchFactor(1, 3)
+        self.splitter.setSizes([340, 860])
         root.addWidget(self.splitter, 4)
 
-        self.log_panel = self._log_panel if self._log_panel is not None else LogPanel(self)
+        self.log_panel = (
+            self._log_panel if self._log_panel is not None else LogPanel(self)
+        )
+        self.log_panel.setMinimumHeight(140)
         root.addWidget(self.log_panel, 1)
 
     def _connect_controls(self):
@@ -192,7 +220,8 @@ class ReportDetailPage(QWidget):
     # ---------------------------------------------------------------- helpers
 
     def _set_status(self, text):
-        self.status_label.setText(str(text))
+        text = str(text)
+        set_status_pill(self.status_label, text, status_state(text))
 
     def _log(self, message):
         self.log_panel.append(message)

@@ -23,6 +23,15 @@ from PySide6.QtWidgets import (
 
 from perfcattle.core.selection_cache import ApmSelectionCache
 from perfcattle.core.settings_cache import ApmSettingsCache
+from perfcattle.desktop import icons
+from perfcattle.desktop.theme import (
+    COLORS,
+    PageHeader,
+    hline,
+    set_status_pill,
+    set_variant,
+    status_state,
+)
 
 LANGUAGES = (("中文", "cn"), ("English", "en"))
 PLATFORMS = ("Android", "iOS")
@@ -94,8 +103,19 @@ class SettingsPage(QWidget):
 
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(24, 20, 24, 18)
+        root.setSpacing(14)
+
+        header = PageHeader(
+            "设置",
+            "配置默认采集参数、采集指标与告警阈值，修改后请保存",
+            self,
+        )
+        self.status_label = QLabel("", header)
+        self.status_label.setObjectName("settingsStatusLabel")
+        set_status_pill(self.status_label, "", "idle")
+        header.actions.addWidget(self.status_label)
+        root.addWidget(header)
 
         self.report_dir_label = QLabel("", self)
         self.report_dir_label.setObjectName("settingsReportDirLabel")
@@ -111,13 +131,19 @@ class SettingsPage(QWidget):
         # --- basic tab
         basic = QWidget(self)
         form = QFormLayout(basic)
+        form.setContentsMargins(18, 16, 18, 16)
+        form.setHorizontalSpacing(16)
+        form.setVerticalSpacing(10)
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.language_combo = QComboBox(basic)
         self.language_combo.setObjectName("languageCombo")
         for label, value in LANGUAGES:
             self.language_combo.addItem(label, value)
+        self.language_combo.setMaximumWidth(220)
         self.platform_combo = QComboBox(basic)
         self.platform_combo.setObjectName("defaultPlatformCombo")
         self.platform_combo.addItems(list(PLATFORMS))
+        self.platform_combo.setMaximumWidth(220)
         self.package_edit = QLineEdit(basic)
         self.package_edit.setObjectName("defaultPackageEdit")
         self.package_edit.setPlaceholderText("默认包名 / Bundle ID")
@@ -130,6 +156,14 @@ class SettingsPage(QWidget):
         self.record_max_fps_edit.setObjectName("recordMaxFpsEdit")
         self.record_video_bitrate_edit = QLineEdit(basic)
         self.record_video_bitrate_edit.setObjectName("recordVideoBitRateEdit")
+        for edit in (
+            self.package_edit,
+            self.process_edit,
+            self.record_max_size_edit,
+            self.record_max_fps_edit,
+            self.record_video_bitrate_edit,
+        ):
+            edit.setMaximumWidth(640)
         self.record_no_audio_check = QCheckBox("录制时静音", basic)
         self.record_no_audio_check.setObjectName("recordNoAudioCheck")
         form.addRow("语言", self.language_combo)
@@ -145,19 +179,23 @@ class SettingsPage(QWidget):
         # --- collection metrics tab
         collect_tab = QWidget(self)
         collect_layout = QVBoxLayout(collect_tab)
+        collect_layout.setContentsMargins(16, 14, 16, 14)
         scroll = QScrollArea(collect_tab)
         scroll.setWidgetResizable(True)
         holder = QWidget(scroll)
         grid = QGridLayout(holder)
         grid.setContentsMargins(8, 8, 8, 8)
-        grid.setHorizontalSpacing(16)
-        grid.setVerticalSpacing(6)
+        grid.setHorizontalSpacing(24)
+        grid.setVerticalSpacing(12)
+        grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.collect_checks = {}
         for index, (key, title) in enumerate(COLLECT_LABELS.items()):
             check = QCheckBox(title, holder)
             check.setObjectName("collect_{}".format(key))
             grid.addWidget(check, index // 3, index % 3)
             self.collect_checks[key] = check
+        for column in range(3):
+            grid.setColumnStretch(column, 1)
         scroll.setWidget(holder)
         collect_layout.addWidget(scroll)
         self.tabs.addTab(collect_tab, "采集指标")
@@ -165,6 +203,10 @@ class SettingsPage(QWidget):
         # --- warnings / duration tab
         thresholds = QWidget(self)
         threshold_form = QFormLayout(thresholds)
+        threshold_form.setContentsMargins(18, 16, 18, 16)
+        threshold_form.setHorizontalSpacing(16)
+        threshold_form.setVerticalSpacing(10)
+        threshold_form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.cpu_warning_spin = self._spin(thresholds, "cpuWarningSpin")
         self.mem_warning_spin = self._spin(thresholds, "memWarningSpin")
         self.fps_warning_spin = self._spin(thresholds, "fpsWarningSpin")
@@ -180,26 +222,42 @@ class SettingsPage(QWidget):
         # --- persisted selections tab
         selections = QWidget(self)
         selection_layout = QVBoxLayout(selections)
+        selection_layout.setContentsMargins(18, 16, 18, 16)
+        selection_layout.setSpacing(12)
         self.selection_label = QLabel("", selections)
         self.selection_label.setObjectName("settingsSelectionLabel")
         self.selection_label.setWordWrap(True)
-        self.clear_selection_button = QPushButton("清空选择记录", selections)
+        self.selection_label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.clear_selection_button = QPushButton(
+            icons.icon("trash", "#c92a2a", 15), "清空选择记录", selections
+        )
         self.clear_selection_button.setObjectName("clearSelectionsButton")
+        set_variant(self.clear_selection_button, "danger")
         selection_layout.addWidget(self.selection_label, 1)
-        selection_layout.addWidget(self.clear_selection_button, 0)
+        clear_row = QHBoxLayout()
+        clear_row.setContentsMargins(0, 0, 0, 0)
+        clear_row.addWidget(self.clear_selection_button)
+        clear_row.addStretch(1)
+        selection_layout.addLayout(clear_row)
         self.tabs.addTab(selections, "已保存选择")
 
+        root.addWidget(hline(self))
         footer = QHBoxLayout()
         footer.setContentsMargins(0, 0, 0, 0)
-        self.reload_button = QPushButton("重新加载", self)
+        footer.setSpacing(8)
+        footer.addStretch(1)
+        self.reload_button = QPushButton(
+            icons.icon("refresh", COLORS["text_secondary"], 15), "重新加载", self
+        )
         self.reload_button.setObjectName("settingsReloadButton")
-        self.save_button = QPushButton("保存设置", self)
+        self.save_button = QPushButton(
+            icons.icon("save", "#ffffff", 15), "保存设置", self
+        )
         self.save_button.setObjectName("settingsSaveButton")
-        self.status_label = QLabel("", self)
-        self.status_label.setObjectName("settingsStatusLabel")
+        set_variant(self.save_button, "primary")
+        self.save_button.setMinimumHeight(32)
         footer.addWidget(self.reload_button)
         footer.addWidget(self.save_button)
-        footer.addWidget(self.status_label, 1)
         root.addLayout(footer)
 
         self._update_report_dir_label()
@@ -209,6 +267,7 @@ class SettingsPage(QWidget):
         spin.setObjectName(name)
         spin.setRange(0, maximum)
         spin.setValue(0)
+        spin.setMaximumWidth(220)
         return spin
 
     def _connect_controls(self):
@@ -219,7 +278,8 @@ class SettingsPage(QWidget):
     # ---------------------------------------------------------------- helpers
 
     def _set_status(self, text):
-        self.status_label.setText(str(text))
+        text = str(text)
+        set_status_pill(self.status_label, text, status_state(text))
 
     def _update_report_dir_label(self):
         report_dir = None

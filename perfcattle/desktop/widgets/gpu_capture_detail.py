@@ -158,8 +158,8 @@ class GpuCaptureDetail(QWidget):
         self.notes = []
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.setSpacing(6)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
 
         self.status_label = QLabel("GPU 抓帧", self)
         self.status_label.setObjectName("gpuCaptureStatus")

@@ -15,22 +15,23 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QFontMetrics,
+    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
 )
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
-#: Distinguishable series colours (dark enough on a light background).
+#: Distinguishable series colours matched to the PerfCattle accent palette.
 SERIES_COLORS = (
-    "#2563eb",
-    "#0d9488",
-    "#7c3aed",
-    "#ea580c",
-    "#db2777",
-    "#0891b2",
-    "#65a30d",
-    "#9333ea",
+    "#206bc4",
+    "#d63384",
+    "#2fb344",
+    "#f59f00",
+    "#6f42c1",
+    "#0ca678",
+    "#4299e1",
+    "#f76707",
 )
 
 MAX_POINTS = 2000
@@ -209,14 +210,70 @@ class LineChartWidget(QWidget):
         painter = QPainter(self)
         try:
             painter.setRenderHint(QPainter.Antialiasing, True)
-            painter.fillRect(self.rect(), QColor("#ffffff"))
-            bounds = self._bounds()
-            margin_left = 62 if self._y_label else 54
-            margin_right = 16
-            margin_top = 42 if self._title else 22
-            margin_bottom = 42 if self._x_label else 28
             width = self.width()
             height = self.height()
+
+            # White rounded card with a subtle border (matches theme cards).
+            painter.setPen(QPen(QColor("#e5e9f0"), 1.0))
+            painter.setBrush(QColor("#ffffff"))
+            painter.drawRoundedRect(
+                QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 10, 10
+            )
+
+            bounds = self._bounds()
+            has_series = bool(self._series)
+            title_font = QFont(self.font())
+            title_font.setBold(True)
+            title_font.setPointSize(max(10, title_font.pointSize() + 1))
+            small_font = QFont(self.font())
+            if small_font.pointSize() > 8:
+                small_font.setPointSize(8)
+
+            # Title (top-left).
+            if self._title:
+                painter.setFont(title_font)
+                painter.setPen(QColor("#182433"))
+                title_rect = QRectF(18, 10, max(20.0, width - 36), 24)
+                painter.drawText(
+                    title_rect,
+                    Qt.AlignLeft | Qt.AlignVCenter,
+                    QFontMetrics(title_font).elidedText(
+                        self._title, Qt.ElideRight, int(title_rect.width())
+                    ),
+                )
+
+            # Legend row (below title, left aligned with colour dots).
+            legend_bottom = 26 if self._title else 6
+            if has_series:
+                painter.setFont(small_font)
+                legend_metrics = QFontMetrics(small_font)
+                legend_x = 18.0
+                legend_y = legend_bottom + 8.0
+                for index, (name, _points) in enumerate(self._series):
+                    color = QColor(SERIES_COLORS[index % len(SERIES_COLORS)])
+                    label = name or "series {}".format(index + 1)
+                    available = width - legend_x - 18
+                    if available < 50:
+                        break
+                    text = legend_metrics.elidedText(
+                        label, Qt.ElideRight, max(40, int(available - 20))
+                    )
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(color)
+                    painter.drawEllipse(QPointF(legend_x + 4, legend_y + 8), 4.0, 4.0)
+                    painter.setPen(QColor("#475467"))
+                    painter.drawText(
+                        QRectF(legend_x + 13, legend_y, 400, 16),
+                        Qt.AlignLeft | Qt.AlignVCenter,
+                        text,
+                    )
+                    legend_x += 13 + legend_metrics.horizontalAdvance(text) + 16
+                legend_bottom += 18
+
+            margin_left = 76 if self._y_label else 52
+            margin_right = 22
+            margin_top = (legend_bottom + 14) if (has_series or self._title) else 20
+            margin_bottom = 44 if self._x_label else 30
             plot = QRectF(
                 margin_left,
                 margin_top,
@@ -224,27 +281,11 @@ class LineChartWidget(QWidget):
                 max(10.0, height - margin_top - margin_bottom),
             )
 
-            painter.setPen(QColor("#334155"))
-            title_font = QFont(self.font())
-            title_font.setBold(True)
-            title_font.setPointSize(max(9, title_font.pointSize() + 1))
-            painter.setFont(title_font)
-            if self._title:
-                title_rect = QRectF(8, 6, width - 16, margin_top - 8)
-                painter.drawText(
-                    title_rect, Qt.AlignLeft | Qt.AlignVCenter, self._title
-                )
-
-            small_font = QFont(self.font())
-            if small_font.pointSize() > 8:
-                small_font.setPointSize(8)
             painter.setFont(small_font)
-
             if bounds is None:
-                painter.setPen(QColor("#94a3b8"))
-                painter.drawText(
-                    plot, Qt.AlignCenter, "暂无数据"
-                )
+                painter.setPen(QColor("#8a94a6"))
+                painter.setFont(self.font())
+                painter.drawText(plot, Qt.AlignCenter, "暂无数据")
                 return
 
             xmin, xmax, ymin, ymax = bounds
@@ -254,11 +295,11 @@ class LineChartWidget(QWidget):
                 py = plot.bottom() - (y - ymin) / (ymax - ymin) * plot.height()
                 return QPointF(px, py)
 
-            # Grid and axis tick labels.
-            grid_pen = QPen(QColor("#e2e8f0"))
+            # Horizontal grid + y tick labels; light vertical grid + x ticks.
+            grid_pen = QPen(QColor("#edf1f6"))
             grid_pen.setWidthF(1.0)
-            axis_pen = QPen(QColor("#94a3b8"))
-            axis_pen.setWidthF(1.2)
+            vertical_pen = QPen(QColor("#f3f5f9"))
+            vertical_pen.setWidthF(1.0)
             metrics = QFontMetrics(small_font)
             for step in range(5):
                 fraction = step / 4.0
@@ -266,12 +307,12 @@ class LineChartWidget(QWidget):
                 py = plot.bottom() - fraction * plot.height()
                 painter.setPen(grid_pen)
                 painter.drawLine(QPointF(plot.left(), py), QPointF(plot.right(), py))
-                painter.setPen(QColor("#64748b"))
+                painter.setPen(QColor("#8a94a6"))
                 label = self._format_tick(y)
                 label_width = metrics.horizontalAdvance(label)
                 painter.drawText(
                     QRectF(
-                        plot.left() - label_width - 8,
+                        plot.left() - label_width - 10,
                         py - 8,
                         label_width,
                         16,
@@ -282,37 +323,37 @@ class LineChartWidget(QWidget):
 
                 x = xmin + (xmax - xmin) * fraction
                 px = plot.left() + fraction * plot.width()
-                painter.setPen(grid_pen)
-                painter.drawLine(QPointF(px, plot.top()), QPointF(px, plot.bottom()))
-                painter.setPen(QColor("#64748b"))
+                if 0 < step < 4:
+                    painter.setPen(vertical_pen)
+                    painter.drawLine(
+                        QPointF(px, plot.top()), QPointF(px, plot.bottom())
+                    )
+                painter.setPen(QColor("#8a94a6"))
                 label = self._format_tick(x)
                 painter.drawText(
-                    QRectF(px - 32, plot.bottom() + 4, 64, 16),
+                    QRectF(px - 32, plot.bottom() + 6, 64, 16),
                     Qt.AlignHCenter | Qt.AlignTop,
                     label,
                 )
 
+            axis_pen = QPen(QColor("#d5dce6"))
+            axis_pen.setWidthF(1.0)
             painter.setPen(axis_pen)
             painter.drawLine(plot.topLeft(), plot.bottomLeft())
             painter.drawLine(plot.bottomLeft(), plot.bottomRight())
 
             if self._x_label:
-                painter.setPen(QColor("#475569"))
+                painter.setPen(QColor("#667382"))
                 painter.drawText(
-                    QRectF(
-                        plot.left(),
-                        height - 20,
-                        plot.width(),
-                        18,
-                    ),
+                    QRectF(plot.left(), height - 22, plot.width(), 18),
                     Qt.AlignHCenter | Qt.AlignVCenter,
                     self._x_label,
                 )
             if self._y_label:
                 painter.save()
-                painter.translate(14, plot.center().y())
+                painter.translate(20, plot.center().y())
                 painter.rotate(-90)
-                painter.setPen(QColor("#475569"))
+                painter.setPen(QColor("#667382"))
                 painter.drawText(
                     QRectF(-plot.height() / 2, -9, plot.height(), 18),
                     Qt.AlignCenter,
@@ -320,55 +361,46 @@ class LineChartWidget(QWidget):
                 )
                 painter.restore()
 
-            # Clip lines to the plot rectangle.
+            # Clip series to the plot rectangle.
             painter.save()
-            painter.setClipRect(plot.adjusted(-1, -1, 1, 1))
+            painter.setClipRect(plot.adjusted(-1.5, -1.5, 1.5, 1.5))
             for index, (_name, points) in enumerate(self._series):
                 color = QColor(SERIES_COLORS[index % len(SERIES_COLORS)])
-                pen = QPen(color)
-                pen.setWidthF(2.0)
-                painter.setPen(pen)
                 if len(points) == 1:
                     x, y = points[0]
                     center = to_px(x, y)
-                    painter.setBrush(QBrush(color))
-                    painter.drawEllipse(center, 3.5, 3.5)
-                    painter.setBrush(Qt.NoBrush)
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(color)
+                    painter.drawEllipse(center, 4.0, 4.0)
                     continue
                 path = QPainterPath()
                 first = to_px(*points[0])
                 path.moveTo(first)
                 for point in points[1:]:
                     path.lineTo(to_px(*point))
+                if len(self._series) == 1:
+                    area = QPainterPath(path)
+                    last_point = to_px(*points[-1])
+                    area.lineTo(QPointF(last_point.x(), plot.bottom()))
+                    area.lineTo(QPointF(first.x(), plot.bottom()))
+                    area.closeSubpath()
+                    gradient = QLinearGradient(0, plot.top(), 0, plot.bottom())
+                    top_color = QColor(color)
+                    top_color.setAlpha(46)
+                    bottom_color = QColor(color)
+                    bottom_color.setAlpha(4)
+                    gradient.setColorAt(0.0, top_color)
+                    gradient.setColorAt(1.0, bottom_color)
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(QBrush(gradient))
+                    painter.drawPath(area)
+                pen = QPen(color)
+                pen.setWidthF(2.1)
+                pen.setJoinStyle(Qt.RoundJoin)
+                pen.setCapStyle(Qt.RoundCap)
+                painter.setPen(pen)
+                painter.setBrush(Qt.NoBrush)
                 painter.drawPath(path)
             painter.restore()
-
-            # Legend.
-            legend_x = plot.left() + 8
-            legend_y = plot.top() + 8
-            painter.setFont(small_font)
-            legend_metrics = QFontMetrics(small_font)
-            for index, (name, _points) in enumerate(self._series):
-                color = QColor(SERIES_COLORS[index % len(SERIES_COLORS)])
-                label = name or "series {}".format(index + 1)
-                painter.setPen(QPen(color, 2.0))
-                painter.drawLine(
-                    QPointF(legend_x, legend_y + 7),
-                    QPointF(legend_x + 16, legend_y + 7),
-                )
-                painter.setPen(QColor("#334155"))
-                painter.drawText(
-                    QRectF(legend_x + 21, legend_y - 1, 200, 16),
-                    Qt.AlignLeft | Qt.AlignVCenter,
-                    legend_metrics.elidedText(
-                        label, Qt.ElideRight, max(40, int(plot.width() / 2))
-                    ),
-                )
-                legend_x += 21 + min(
-                    200,
-                    legend_metrics.horizontalAdvance(label) + 14,
-                )
-                if legend_x > plot.right() - 80:
-                    break
         finally:
             painter.end()

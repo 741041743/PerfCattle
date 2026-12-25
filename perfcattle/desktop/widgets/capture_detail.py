@@ -256,8 +256,8 @@ class CaptureDetail(QWidget):
         self.event_count = 0
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.setSpacing(6)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
 
         self.status_label = QLabel("请选择抓取文件", self)
         self.status_label.setObjectName("captureStatus")
@@ -421,7 +421,9 @@ class CaptureDetail(QWidget):
         self.tables = {}
         if hasattr(self, "gpu_detail"):
             self.gpu_detail.clear()
+            self.gpu_detail.status_label.setVisible(True)
             self.gpu_detail.setHidden(True)
+        self.summary_label.setHidden(False)
         self.tabs.setHidden(False)
 
     def _add_tab(self, key, title, headers, rows):
@@ -744,6 +746,11 @@ class CaptureDetail(QWidget):
             except (TypeError, ValueError, OSError):
                 capture_dir = ""
         self.gpu_detail.set_document(data, capture_dir=capture_dir or None)
+        # The embedded GPU detail renders its own status and summary; avoid
+        # showing the same information twice inside the report detail card.
+        self.summary_label.setText("")
+        self.summary_label.setHidden(True)
+        self.gpu_detail.status_label.setHidden(True)
         self.gpu_detail.setHidden(False)
         self.summary = dict(self.gpu_detail.summary)
         self.event_count = self.gpu_detail.events_table.rowCount()
@@ -751,7 +758,6 @@ class CaptureDetail(QWidget):
             "events": self.gpu_detail.events_table,
             "resources": self.gpu_detail.resources_table,
         }
-        self.summary_label.setText(self.gpu_detail.summary_label.text())
 
     # ----------------------------------------------------------------- memory
 
