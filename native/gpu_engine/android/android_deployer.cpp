@@ -111,6 +111,45 @@ struct TempDirGuard {
   }
 };
 
+bool WriteDeviceStateSnapshotFile(
+    const std::filesystem::path& output_root,
+    const AndroidDeviceSnapshot& snapshot, const std::string& api,
+    const std::string& serial, const std::string& package,
+    std::string* out_path, std::string* error) {
+  std::error_code create_ec;
+  std::filesystem::create_directories(output_root, create_ec);
+  if (create_ec) {
+    *error = "failed to create output directory '" + output_root.string() +
+             "': " + create_ec.message();
+    return false;
+  }
+  nlohmann::json document = AndroidSnapshotToJson(snapshot, api);
+  if (!document.is_object()) {
+    document = {{"settings", nlohmann::json::object()},
+                {"properties", nlohmann::json::object()}};
+  }
+  document["format"] = "perfcattle-device-state-snapshot";
+  document["format_version"] = 1;
+  document["api"] = api;
+  document["serial"] = serial;
+  document["package"] = package;
+  const std::filesystem::path snapshot_path =
+      output_root / "device-state-snapshot.json";
+  const std::filesystem::path temp_path =
+      output_root / ".device-state-snapshot.json.tmp";
+  const std::string text = document.dump(2) + "\n";
+  if (!WriteBinaryFile(temp_path, text, error)) {
+    return false;
+  }
+  if (!ReplaceFileAtomic(temp_path, snapshot_path, error)) {
+    std::error_code remove_ec;
+    std::filesystem::remove(temp_path, remove_ec);
+    return false;
+  }
+  *out_path = snapshot_path.string();
+  return true;
+}
+
 std::string MakeTempDirName() {
   static std::atomic<uint32_t> counter{0};
   const uint32_t index = counter.fetch_add(1);
@@ -666,6 +705,20 @@ AndroidCaptureResult AndroidAdbController::Capture(
   }
   result.snapshot = snapshot;
 
+  // Persist the snapshot to disk BEFORE any mutation. A failure here aborts
+  // the capture with no device changes; the file is never deleted afterwards
+  // (including failure/timeout/cancel) so manual restore is always possible
+  // with `gpu_android cleanup --package P --snapshot <file>`.
+  const std::filesystem::path output_root(options.output_dir);
+  std::string snapshot_write_error;
+  if (!WriteDeviceStateSnapshotFile(output_root, snapshot, api_value, serial,
+                                    package, &result.snapshot_file,
+                                    &snapshot_write_error)) {
+    result.error =
+        "failed to persist device state snapshot: " + snapshot_write_error;
+    return result;
+  }
+
   auto finish_with_cleanup = [&](std::string error) {
     const AndroidCleanupResult cleanup =
         Cleanup(serial, package, &snapshot, options.remote_dir, api_value);
@@ -825,14 +878,6 @@ AndroidCaptureResult AndroidAdbController::Capture(
       return result;
     }
 
-    const std::filesystem::path output_root(options.output_dir);
-    std::filesystem::create_directories(output_root, ec);
-    if (ec) {
-      error = "failed to create output directory '" + output_root.string() +
-              "': " + ec.message();
-      finish_with_cleanup(error);
-      return result;
-    }
     // Validate pulled bytes in a temporary directory before replacing any
     // output artifacts, then atomically move them into place.
     TempDirGuard temp_dir;

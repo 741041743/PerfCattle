@@ -114,6 +114,32 @@ def _mark_gpu_capture_unverified(capture, reason):
         pass
 
 
+def _mark_gpu_capture_replay_failed(capture, reason):
+    """Record a replay-only export failure without invalidating the capture.
+
+    The capture binary and sidecar are structurally complete; only the
+    optional ``gpu_replay`` export failed. Keep ``complete=True`` so the
+    captured data remains openable, and persist an explicit verification
+    marker/warning instead of masking it as an invalid binary/sidecar pair.
+    """
+    try:
+        warnings = list(getattr(capture, "warnings", None) or [])
+        if reason not in warnings:
+            warnings.append(reason)
+        capture.warnings = warnings
+        capture.replay_error = reason
+        capture.verification = "replay_failed"
+        summary = getattr(capture, "summary", None)
+        if isinstance(summary, dict) and summary:
+            updated = dict(summary)
+            updated["warning_count"] = len(warnings)
+            updated["verification"] = "replay_failed"
+            updated["replay_error"] = reason
+            capture.summary = updated
+    except Exception:
+        pass
+
+
 class _StopOperation:
     """Outcome slot for one stop owner; waiters observe only this object.
 
@@ -2054,7 +2080,7 @@ class PerfCattleService:
                     exc,
                     capture_dir=str(getattr(capture, "capture_dir", "")),
                 )
-                _mark_gpu_capture_unverified(
+                _mark_gpu_capture_replay_failed(
                     capture, "replay export failed: {}".format(exc)
                 )
             else:

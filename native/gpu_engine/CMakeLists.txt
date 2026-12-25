@@ -325,26 +325,44 @@ if(BUILD_TESTING)
   set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
   set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
   # Offline test builds: FetchContent honors FETCHCONTENT_SOURCE_DIR_GOOGLETEST
-  # and skips the GitHub download entirely. Also accept PC_GOOGLETEST_SOURCE or
-  # the known local cache under D:/tools/third_party so clean configure works
-  # without network access. Packaging builds pass -DBUILD_TESTING=OFF and never
-  # need GoogleTest at all.
+  # and skips the GitHub download entirely. Candidate order matches
+  # scripts/check_native_toolchain.ps1's GoogleTest diagnostic:
+  #   1. FETCHCONTENT_SOURCE_DIR_GOOGLETEST env var
+  #   2. PC_GOOGLETEST_SOURCE env var
+  #   3. <repo>/third_party/googletest-1.15.2
+  #   4. <repo>/native/third_party/googletest-1.15.2
+  #   5. D:/tools/third_party/googletest-1.15.2 (known local cache)
+  # Packaging builds pass -DBUILD_TESTING=OFF and never need GoogleTest at all.
   if(NOT FETCHCONTENT_SOURCE_DIR_GOOGLETEST)
+    set(_pc_googletest_candidates "")
     if(DEFINED ENV{FETCHCONTENT_SOURCE_DIR_GOOGLETEST} AND
        NOT "$ENV{FETCHCONTENT_SOURCE_DIR_GOOGLETEST}" STREQUAL "")
-      set(FETCHCONTENT_SOURCE_DIR_GOOGLETEST
-          "$ENV{FETCHCONTENT_SOURCE_DIR_GOOGLETEST}"
-          CACHE PATH "Local googletest source for offline test builds" FORCE)
-    elseif(DEFINED ENV{PC_GOOGLETEST_SOURCE} AND
-           NOT "$ENV{PC_GOOGLETEST_SOURCE}" STREQUAL "")
-      set(FETCHCONTENT_SOURCE_DIR_GOOGLETEST
-          "$ENV{PC_GOOGLETEST_SOURCE}"
-          CACHE PATH "Local googletest source for offline test builds" FORCE)
-    elseif(EXISTS "D:/tools/third_party/googletest-1.15.2/CMakeLists.txt")
-      set(FETCHCONTENT_SOURCE_DIR_GOOGLETEST
-          "D:/tools/third_party/googletest-1.15.2"
-          CACHE PATH "Local googletest source for offline test builds" FORCE)
+      list(APPEND _pc_googletest_candidates
+           "$ENV{FETCHCONTENT_SOURCE_DIR_GOOGLETEST}")
     endif()
+    if(DEFINED ENV{PC_GOOGLETEST_SOURCE} AND
+       NOT "$ENV{PC_GOOGLETEST_SOURCE}" STREQUAL "")
+      list(APPEND _pc_googletest_candidates "$ENV{PC_GOOGLETEST_SOURCE}")
+    endif()
+    list(APPEND _pc_googletest_candidates
+         "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/googletest-1.15.2"
+         "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/googletest-1.15.2"
+         "D:/tools/third_party/googletest-1.15.2")
+    foreach(_pc_googletest_candidate IN LISTS _pc_googletest_candidates)
+      if(EXISTS "${_pc_googletest_candidate}/CMakeLists.txt" AND
+         EXISTS "${_pc_googletest_candidate}/googletest/CMakeLists.txt")
+        get_filename_component(_pc_googletest_resolved
+                               "${_pc_googletest_candidate}" ABSOLUTE)
+        set(FETCHCONTENT_SOURCE_DIR_GOOGLETEST
+            "${_pc_googletest_resolved}"
+            CACHE PATH "Local googletest source for offline test builds" FORCE)
+        message(STATUS "Using local GoogleTest source: ${_pc_googletest_resolved}")
+        break()
+      endif()
+    endforeach()
+    unset(_pc_googletest_candidates)
+    unset(_pc_googletest_candidate)
+    unset(_pc_googletest_resolved)
   endif()
   FetchContent_Declare(
     googletest

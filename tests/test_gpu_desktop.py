@@ -233,6 +233,51 @@ def test_capture_detail_loads_gpu_capture_by_name(tmp_path):
         detail.close()
 
 
+def test_capture_detail_opens_replay_failed_capture_with_warning(tmp_path):
+    scene = "gpu_20260101_000002"
+    scene_dir = tmp_path / scene
+    scene_dir.mkdir(parents=True, exist_ok=True)
+    (scene_dir / "result.json").write_text(
+        json.dumps(
+            {
+                "app": "demo",
+                "platform": "Windows",
+                "model": "gpu",
+                "devices": "local",
+                "ctime": "2026-01-01-00-00-00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    doc = _document(
+        verification="replay_failed",
+        replay_error="replay export failed: boom",
+        replay={"supported": False, "error": "replay export failed: boom"},
+        warnings=["capture warning", "replay export failed: boom"],
+    )
+    write_capture_files(scene_dir / "gpu" / "gpu_cap", doc)
+    report = ReportData(
+        scene=scene,
+        path=str(scene_dir),
+        metadata={"app": "demo"},
+        result={},
+        logs={},
+        captures=[{"name": "gpu_cap", "kind": "gpu", "size": 100}],
+    )
+    detail = CaptureDetail()
+    try:
+        detail.set_capture(report, "gpu_cap")
+        assert detail.error == ""
+        assert detail.kind == "gpu"
+        assert detail.gpu_detail.error == ""
+        assert detail.gpu_detail.summary["complete"] is True
+        notes = detail.gpu_detail.notes_label.text()
+        assert "replay export failed: boom" in notes
+        assert not detail.gpu_detail.notes_label.isHidden()
+    finally:
+        detail.close()
+
+
 def test_report_detail_page_renders_gpu_capture_entry(tmp_path):
     scene = "gpu_20260101_000001"
     scene_dir = tmp_path / scene

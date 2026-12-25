@@ -307,7 +307,7 @@ result = controller.capture(
     timeout=15.0,
 )
 # result.complete, result.api == "vulkan", result.summary, result.snapshot,
-# result.cleanup
+# result.snapshot_file, result.cleanup
 
 # GLES: pass api="gles" (or construct AndroidGpuController(api="gles")).
 gles = AndroidGpuController().capture(
@@ -353,6 +353,25 @@ for absent/unset entries (preserving any extra keys already in a snapshot file)
 so consumers see a stable JSON shape. `gpu_android cleanup --snapshot FILE`
 restores from that JSON (inferring `api="gles"` from GLES-only snapshots when
 `--api` is omitted).
+
+**Snapshot backup before mutation.** Before any device mutation, both the
+Python and C++ capture flows atomically write the exact pre-capture snapshot to
+`<output_dir>/device-state-snapshot.json` (sibling temp file + replace; never
+colliding with `capture.pccap` / `capture.json`, and not under the temporary
+capture subdirectories). The file is retained on success, failure, timeout, and
+cancellation (never deleted), and its path is reported as `snapshot_file` in
+`AndroidGpuCapture` / `AndroidCaptureResult`, `cleanup["snapshot_file"]`, and
+the `gpu_android capture` CLI JSON. If a capture is interrupted, state can be
+restored manually with:
+
+```powershell
+native/build/gpu_android.exe cleanup --serial R5CX21L23NE `
+  --package com.perfcattle.vulkantest `
+  --snapshot captures/out/device-state-snapshot.json
+```
+
+(Pass `--api gles` if the backup is for a GLES capture; it is also inferred
+from the snapshot keys when `--api` is omitted.)
 
 ### Cleanup
 
@@ -788,13 +807,21 @@ ctest --test-dir native/build --output-on-failure
 ### Offline GoogleTest and packaging builds
 
 `BUILD_TESTING` is ON by default (`include(CTest)`), and GoogleTest is fetched
-from GitHub only when no local source is supplied. For clean/offline test
-builds pass `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=<path>` (also accepted via
-environment variables `FETCHCONTENT_SOURCE_DIR_GOOGLETEST` or
-`PC_GOOGLETEST_SOURCE`; this machine's cache is
-`D:/tools/third_party/googletest-1.15.2` and is auto-detected when present).
-`scripts/check_native_toolchain.ps1` prints a diagnostic `GoogleTest:` line for
-the detected local source (it is informational; packaging does not need it).
+from GitHub only when no local source is supplied. Clean/offline test builds
+auto-detect a local source in the same order that
+`scripts/check_native_toolchain.ps1` uses for its diagnostic `GoogleTest:` line:
+
+1. `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=<path>` or the
+   `FETCHCONTENT_SOURCE_DIR_GOOGLETEST` environment variable
+2. `PC_GOOGLETEST_SOURCE` environment variable
+3. `<repo>/third_party/googletest-1.15.2`
+4. `<repo>/native/third_party/googletest-1.15.2`
+5. `D:/tools/third_party/googletest-1.15.2` (known local cache on this machine)
+
+The first candidate containing both `CMakeLists.txt` and
+`googletest/CMakeLists.txt` is used without network access; configure prints
+`Using local GoogleTest source: <path>`. The toolchain check's `GoogleTest:`
+line is informational only; packaging does not need it.
 
 Packaging builds (`packaging/windows/build.ps1`) configure with
 `-DBUILD_TESTING=OFF`, so they never download or compile GoogleTest and work

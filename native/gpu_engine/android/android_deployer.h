@@ -90,6 +90,9 @@ struct AndroidCaptureResult {
   std::map<std::string, uint64_t> resources_by_kind;
   std::vector<std::string> warnings;
   AndroidDeviceSnapshot snapshot;
+  /* Deterministic pre-mutation snapshot backup at
+   * <output_dir>/device-state-snapshot.json; retained on every exit path. */
+  std::string snapshot_file;
   AndroidCleanupResult cleanup;
 };
 

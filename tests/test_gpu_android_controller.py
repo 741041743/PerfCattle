@@ -21,6 +21,7 @@ from perfcattle.gpu.android_controller import (
     GPU_ANDROID_GLES_LAYER_PACKAGE,
     GPU_ANDROID_LAYER_NAME,
     GPU_ANDROID_LAYER_PACKAGE,
+    SNAPSHOT_BACKUP_FILENAME,
 )
 from perfcattle.gpu.schema import load_capture_json, validate_capture
 from tests.gpu_capture_helpers import encode_capture_binary
@@ -653,6 +654,176 @@ def test_capture_restores_preexisting_state_on_settings_failure(tmp_path, apks):
         make_controller(fake).capture(SERIAL, PACKAGE, layer, tmp_path / "out", timeout=5.0)
     assert excinfo.value.cleanup["ok"] is True, excinfo.value.cleanup
     _assert_prior_state_restored(fake)
+
+
+def test_capture_writes_snapshot_backup_before_any_mutation(tmp_path, apks):
+    layer, app = apks
+    fake = FakeAdb()
+    _seed_prior_state(fake)
+    out = tmp_path / "out"
+    snapshot_path = out / SNAPSHOT_BACKUP_FILENAME
+    observed = {}
+
+    def observe(args, text):
+        if (
+            "settings put global enable_gpu_debug_layers" in text
+            and "exists" not in observed
+        ):
+            observed["exists"] = snapshot_path.is_file()
+            if snapshot_path.is_file():
+                data = json.loads(snapshot_path.read_text(encoding="utf-8"))
+                observed["settings"] = data.get("settings")
+                observed["properties"] = data.get("properties")
+                observed["format"] = data.get("format")
+                observed["api"] = data.get("api")
+                observed["serial"] = data.get("serial")
+        return None
+
+    fake.fail = observe
+    result = make_controller(fake).capture(
+        SERIAL, PACKAGE, layer, out, app_apk=app, timeout=5.0
+    )
+
+    assert result.complete is True
+    assert result.snapshot_file == str(snapshot_path)
+    assert result.cleanup["snapshot_file"] == str(snapshot_path)
+    # The backup file existed with exact prior values *before* the first
+    # settings mutation command reached adb.
+    assert observed["exists"] is True
+    assert observed["settings"] == PRIOR_SETTINGS
+    assert observed["properties"] == PRIOR_PROPS
+    assert observed["format"] == "perfcattle-device-state-snapshot"
+    assert observed["api"] == "vulkan"
+    assert observed["serial"] == SERIAL
+    saved = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert saved["settings"] == PRIOR_SETTINGS
+    assert saved["properties"] == PRIOR_PROPS
+    assert not list(out.glob("*.tmp"))
+
+
+def test_capture_snapshot_backup_retained_on_failure_timeout_and_cancel(
+    tmp_path, apks
+):
+    layer, _app = apks
+
+    # Settings failure: snapshot retained with exact prior values.
+    fake = FakeAdb()
+    _seed_prior_state(fake)
+    fake.fail = lambda args, text: (
+        Result(1, "", "settings provider unavailable")
+        if "settings put global gpu_debug_layers VK_LAYER_perfcattle_capture" in text
+        else None
+    )
+    out_fail = tmp_path / "out-fail"
+    snap_fail = out_fail / SNAPSHOT_BACKUP_FILENAME
+    with pytest.raises(AndroidGpuError, match="settings provider unavailable") as excinfo:
+        make_controller(fake).capture(SERIAL, PACKAGE, layer, out_fail, timeout=5.0)
+    assert excinfo.value.snapshot_file == str(snap_fail)
+    assert excinfo.value.cleanup["snapshot_file"] == str(snap_fail)
+    assert snap_fail.is_file()
+    saved = json.loads(snap_fail.read_text(encoding="utf-8"))
+    assert saved["settings"] == PRIOR_SETTINGS
+    assert saved["properties"] == PRIOR_PROPS
+
+    # Timeout: snapshot retained.
+    timeout_fake = FakeAdb(json_ready_after=10_000)
+    _seed_prior_state(timeout_fake)
+    ticks = iter([0.0, 0.02, 0.04, 0.06, 10.0])
+    timeout_controller = AndroidGpuController(
+        runner=timeout_fake,
+        sleep=lambda _s: None,
+        clock=lambda: next(ticks, 10.0),
+    )
+    out_timeout = tmp_path / "out-timeout"
+    snap_timeout = out_timeout / SNAPSHOT_BACKUP_FILENAME
+    with pytest.raises(AndroidGpuError, match="timed out") as excinfo:
+        timeout_controller.capture(
+            SERIAL, PACKAGE, layer, out_timeout, timeout=0.05
+        )
+    assert excinfo.value.snapshot_file == str(snap_timeout)
+    assert snap_timeout.is_file()
+    saved = json.loads(snap_timeout.read_text(encoding="utf-8"))
+    assert saved["settings"] == PRIOR_SETTINGS
+    assert saved["properties"] == PRIOR_PROPS
+
+    # Cancel: snapshot retained.
+    cancel = threading.Event()
+    cancel_fake = FakeAdb(json_ready_after=10_000)
+    _seed_prior_state(cancel_fake)
+    cancel_controller = make_controller(cancel_fake)
+    cancel_controller.sleep = lambda _s: cancel.set()
+    cancel.set()
+    out_cancel = tmp_path / "out-cancel"
+    snap_cancel = out_cancel / SNAPSHOT_BACKUP_FILENAME
+    with pytest.raises(AndroidGpuError, match="cancelled|canceled") as excinfo:
+        cancel_controller.capture(
+            SERIAL,
+            PACKAGE,
+            layer,
+            out_cancel,
+            timeout=5.0,
+            cancel_event=cancel,
+        )
+    assert excinfo.value.snapshot_file == str(snap_cancel)
+    assert snap_cancel.is_file()
+    saved = json.loads(snap_cancel.read_text(encoding="utf-8"))
+    assert saved["settings"] == PRIOR_SETTINGS
+    assert saved["properties"] == PRIOR_PROPS
+
+
+def test_capture_snapshot_backup_failure_aborts_before_mutation(
+    tmp_path, apks, monkeypatch
+):
+    layer, _app = apks
+    fake = FakeAdb()
+    _seed_prior_state(fake)
+    controller = make_controller(fake)
+
+    def fail_backup(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(controller, "_write_snapshot_backup", fail_backup)
+    out = tmp_path / "out"
+    with pytest.raises(AndroidGpuError, match="persist device state snapshot") as excinfo:
+        controller.capture(SERIAL, PACKAGE, layer, out, timeout=5.0)
+    assert excinfo.value.stage == "snapshot"
+    joined = [" ".join(call) for call in fake.calls]
+    assert not any("settings put global" in call for call in joined)
+    assert not any("setprop debug.perfcattle" in call for call in joined)
+    assert not (out / SNAPSHOT_BACKUP_FILENAME).exists()
+
+
+def test_capture_snapshot_backup_file_restores_prior_state(tmp_path, apks):
+    layer, _app = apks
+    fake = FakeAdb()
+    _seed_prior_state(fake)
+    out = tmp_path / "out"
+    result = make_controller(fake).capture(SERIAL, PACKAGE, layer, out, timeout=5.0)
+    assert result.complete is True
+    saved = json.loads(Path(result.snapshot_file).read_text(encoding="utf-8"))
+
+    # Simulate a later interrupted capture leaving the keys at layer values.
+    dirty = FakeAdb()
+    dirty.settings.update(
+        {
+            "enable_gpu_debug_layers": "1",
+            "gpu_debug_app": PACKAGE,
+            "gpu_debug_layers": GPU_ANDROID_LAYER_NAME,
+            "gpu_debug_layer_app": GPU_ANDROID_LAYER_PACKAGE,
+        }
+    )
+    dirty.custom_props.update(
+        {
+            "debug.perfcattle.capture_dir": REMOTE_DIR,
+            "debug.perfcattle.frames": "1",
+        }
+    )
+    cleanup = make_controller(dirty).cleanup(
+        SERIAL, PACKAGE, snapshot=saved, api="vulkan"
+    )
+    assert cleanup["ok"] is True, cleanup
+    assert {k: dirty.settings.get(k) for k in ANDROID_GPU_DEBUG_SETTINGS} == PRIOR_SETTINGS
+    assert {p: dirty.custom_props.get(p) for p in ANDROID_CAPTURE_PROPS} == PRIOR_PROPS
 
 
 def test_capture_restores_preexisting_state_on_timeout(tmp_path, apks):

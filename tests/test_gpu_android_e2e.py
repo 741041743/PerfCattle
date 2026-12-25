@@ -121,6 +121,12 @@ def test_android_vulkan_capture_end_to_end(tmp_path):
         assert result.snapshot["properties"] == sentinel_props
         assert result.cleanup["snapshot"]["settings"] == sentinel_settings
         assert result.cleanup["snapshot"]["properties"] == sentinel_props
+        assert result.snapshot_file
+        snapshot_saved = json.loads(
+            Path(result.snapshot_file).read_text(encoding="utf-8")
+        )
+        assert snapshot_saved["settings"] == sentinel_settings
+        assert snapshot_saved["properties"] == sentinel_props
         assert (output_dir / "capture.pccap").is_file()
         assert (output_dir / "capture.json").is_file()
         assert (output_dir / "capture.pccap").read_bytes().startswith(b"PCGPUCAP")
@@ -249,6 +255,12 @@ def test_android_gles_capture_end_to_end(tmp_path):
         assert result.snapshot["properties"] == sentinel_props
         assert result.cleanup["snapshot"]["settings"] == sentinel_settings
         assert result.cleanup["snapshot"]["properties"] == sentinel_props
+        assert result.snapshot_file
+        snapshot_saved = json.loads(
+            Path(result.snapshot_file).read_text(encoding="utf-8")
+        )
+        assert snapshot_saved["settings"] == sentinel_settings
+        assert snapshot_saved["properties"] == sentinel_props
         assert (output_dir / "capture.pccap").is_file()
         assert (output_dir / "capture.json").is_file()
         assert (output_dir / "capture.pccap").read_bytes().startswith(b"PCGPUCAP")

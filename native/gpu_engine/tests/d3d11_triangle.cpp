@@ -153,6 +153,10 @@ int main() {
   HRESULT create_hr = E_FAIL;
   const D3D_DRIVER_TYPE driver_types[] = {D3D_DRIVER_TYPE_HARDWARE,
                                           D3D_DRIVER_TYPE_WARP};
+  // Keep the interposed DXGI factory alive until after teardown verification
+  // (mirrors d3d12_triangle): releasing it earlier leaves a stale patched
+  // object record whose freed memory may be reused before hooks are restored.
+  IDXGIFactory2* keep_factory = nullptr;
   // Default mode uses D3D11CreateDeviceAndSwapChain. The "factory" and
   // "getparent" modes exercise D3D11CreateDevice followed by DXGI factory
   // swapchain creation (CreateSwapChainForHwnd), via a newly created factory
@@ -171,6 +175,7 @@ int main() {
     desc1.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
     desc1.Scaling = DXGI_SCALING_STRETCH;
     for (D3D_DRIVER_TYPE driver_type : driver_types) {
+      release_com(keep_factory);
       release_com(swapchain);
       release_com(context);
       release_com(device);
@@ -217,17 +222,17 @@ int main() {
       if (factory2 == nullptr) {
         continue;
       }
+      keep_factory = factory2;
       IDXGISwapChain1* swapchain1 = nullptr;
-      create_hr = factory2->CreateSwapChainForHwnd(
+      create_hr = keep_factory->CreateSwapChainForHwnd(
           device, hwnd, &desc1, nullptr, nullptr, &swapchain1);
       if (FAILED(create_hr) || swapchain1 == nullptr) {
         release_com(swapchain1);
         DXGI_SWAP_CHAIN_DESC1 flip_desc = desc1;
         flip_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-        create_hr = factory2->CreateSwapChainForHwnd(
+        create_hr = keep_factory->CreateSwapChainForHwnd(
             device, hwnd, &flip_desc, nullptr, nullptr, &swapchain1);
       }
-      factory2->Release();
       if (SUCCEEDED(create_hr) && swapchain1 != nullptr) {
         swapchain = swapchain1;
         break;
@@ -542,6 +547,7 @@ int main() {
   context->ClearState();
   release_com(context);
   release_com(swapchain);
+  release_com(keep_factory);
   release_com(device);
   DestroyWindow(hwnd);
   if (exit_code != 0) {

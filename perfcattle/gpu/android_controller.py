@@ -28,6 +28,20 @@ controller, ``capture``, or ``cleanup``); unknown APIs raise a
    state. Calling ``cleanup`` directly without a snapshot performs an explicit
    destructive cleanup (clears those keys) for dedicated test devices.
 
+   The snapshot is also written atomically to
+   ``<output_dir>/device-state-snapshot.json`` *before* any device mutation is
+   attempted. The file is retained on success, failure, timeout, and
+   cancellation (never deleted), and its path is reported in
+   ``AndroidGpuCapture.snapshot_file`` and ``cleanup["snapshot_file"]``. If a
+   capture is interrupted before cleanup can restore state, restore the exact
+   prior values manually with::
+
+       gpu_android cleanup --package <package> \\
+           --snapshot <output_dir>/device-state-snapshot.json
+
+   or (in Python) by loading that JSON and passing it as ``snapshot=`` to
+   :meth:`AndroidGpuController.cleanup`.
+
 All adb invocations go through an injectable runner so tests never need a
 device. Commands are executed without a shell on the host, with timeouts.
 """
@@ -96,6 +110,7 @@ ANDROID_API_PROPS = {
     "gles": ANDROID_GLES_PROPS,
 }
 GPU_ANDROID_MAX_FRAMES = 1000
+SNAPSHOT_BACKUP_FILENAME = "device-state-snapshot.json"
 
 _PCCAP_MAGIC = b"PCGPUCAP"
 _PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
@@ -109,11 +124,14 @@ _REJECT_JSON_CONSTANTS = object()
 class AndroidGpuError(RuntimeError):
     """Raised when an Android GPU capture operation fails."""
 
-    def __init__(self, message, *, stage="", cleanup=None, returncode=None):
+    def __init__(
+        self, message, *, stage="", cleanup=None, returncode=None, snapshot_file=""
+    ):
         super().__init__(message)
         self.stage = stage
         self.cleanup = dict(cleanup or {})
         self.returncode = returncode
+        self.snapshot_file = snapshot_file
 
 
 @dataclass
@@ -130,6 +148,7 @@ class AndroidGpuCapture:
     warnings: list = field(default_factory=list)
     cleanup: dict = field(default_factory=dict)
     snapshot: dict = field(default_factory=dict)
+    snapshot_file: str = ""
     device: dict = field(default_factory=dict)
     error: str = ""
 
@@ -603,6 +622,42 @@ class AndroidGpuController:
             )
         return snapshot
 
+    def _write_snapshot_backup(
+        self, output_root: Path, snapshot: dict, *, serial: str, package: str, api: str
+    ) -> str:
+        """Atomically persist the pre-mutation device state snapshot.
+
+        The file lives at ``<output_dir>/device-state-snapshot.json`` (never
+        colliding with ``capture.pccap`` / ``capture.json``) and is written
+        via a sibling temp file + ``os.replace``.
+        """
+        output_root.mkdir(parents=True, exist_ok=True)
+        path = output_root / SNAPSHOT_BACKUP_FILENAME
+        document = {
+            "format": "perfcattle-device-state-snapshot",
+            "format_version": 1,
+            "api": api,
+            "serial": serial,
+            "package": package,
+            "settings": dict(snapshot.get("settings") or {}),
+            "properties": dict(snapshot.get("properties") or {}),
+        }
+        temp = path.with_name(path.name + ".tmp")
+        try:
+            temp.write_text(
+                json.dumps(document, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(temp, path)
+        except Exception:
+            try:
+                if temp.exists():
+                    temp.unlink()
+            except OSError:
+                pass
+            raise
+        return str(path)
+
     def cleanup(
         self, serial, package, snapshot=None, *, remote_dir=None, api=None
     ) -> dict:
@@ -615,6 +670,12 @@ class AndroidGpuController:
         explicitly clears those keys (destructive cleanup for dedicated test
         devices). ``api`` selects ``vulkan`` or ``gles`` (inferred from a
         GLES snapshot when omitted).
+
+        A snapshot backup written by ``capture`` is retained at
+        ``<output_dir>/device-state-snapshot.json`` even when capture fails,
+        times out, or is cancelled. Load that JSON and pass it as ``snapshot``
+        (or run ``gpu_android cleanup --package <pkg> --snapshot <file>``)
+        to restore the exact prior values manually.
         """
         if api is not None:
             api_value = _validate_api(api)
@@ -999,6 +1060,22 @@ class AndroidGpuController:
         # Snapshot before any device mutation so every exit path restores the
         # exact pre-capture settings and properties.
         snapshot = self._snapshot_device(selected, api_value)
+        # Persist the snapshot to disk before any mutation. If this fails the
+        # capture aborts with no device changes; the file is never deleted on
+        # later failure/timeout/cancel so manual restore is always possible.
+        try:
+            snapshot_file = self._write_snapshot_backup(
+                output_root,
+                snapshot,
+                serial=selected,
+                package=package_text,
+                api=api_value,
+            )
+        except Exception as exc:
+            raise AndroidGpuError(
+                f"failed to persist device state snapshot: {exc}",
+                stage="snapshot",
+            ) from exc
         device_info = {
             "serial": selected,
             "package": package_text,
@@ -1119,6 +1196,7 @@ class AndroidGpuController:
                 resources=list(resources) if isinstance(resources, list) else [],
                 warnings=[str(w) for w in warnings] if isinstance(warnings, list) else [],
                 snapshot=snapshot,
+                snapshot_file=snapshot_file,
                 device=device_info,
             )
         except BaseException as exc:
@@ -1129,9 +1207,12 @@ class AndroidGpuController:
                 remote_dir=remote_dir,
                 api=api_value,
             )
+            cleanup_result.setdefault("snapshot_file", snapshot_file)
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             if isinstance(exc, AndroidGpuError):
+                if not getattr(exc, "snapshot_file", ""):
+                    exc.snapshot_file = snapshot_file
                 if not cleanup_result.get("ok", False):
                     errors = "; ".join(cleanup_result.get("errors", []))
                     raise AndroidGpuError(
@@ -1139,6 +1220,7 @@ class AndroidGpuController:
                         stage=exc.stage or stage,
                         cleanup=cleanup_result,
                         returncode=exc.returncode,
+                        snapshot_file=snapshot_file,
                     ) from exc
                 exc.cleanup = cleanup_result
                 raise
@@ -1146,6 +1228,7 @@ class AndroidGpuController:
                 f"Android GPU capture failed: {exc}",
                 stage=stage,
                 cleanup=cleanup_result,
+                snapshot_file=snapshot_file,
             ) from exc
 
         cleanup_result = self.cleanup(
@@ -1155,6 +1238,7 @@ class AndroidGpuController:
             remote_dir=remote_dir,
             api=api_value,
         )
+        cleanup_result.setdefault("snapshot_file", snapshot_file)
         result.cleanup = cleanup_result
         if not cleanup_result.get("ok", False):
             warning = "Android GPU cleanup incomplete: " + "; ".join(

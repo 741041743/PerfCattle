@@ -699,6 +699,9 @@ size_t verify_function_hooks_restored() {
       record_d3d11_teardown_warning(
           "skipped verifying EAT entry at " + pointer_text(patch.entry) +
           ": memory is no longer accessible");
+      // A slot that could not be verified is a teardown failure, not a pass
+      // (same contract as D3D12PatchRegistry::verify_restored()).
+      ++mismatches;
       continue;
     }
     if (value != patch.original_rva) {
@@ -715,6 +718,7 @@ size_t verify_function_hooks_restored() {
       record_d3d11_teardown_warning(
           "skipped verifying IAT slot at " + pointer_text(patch.slot) +
           ": containing module is no longer loaded");
+      ++mismatches;
       continue;
     }
     void* value = nullptr;
@@ -722,6 +726,7 @@ size_t verify_function_hooks_restored() {
       record_d3d11_teardown_warning(
           "skipped verifying IAT slot at " + pointer_text(patch.slot) +
           ": memory is no longer accessible");
+      ++mismatches;
       continue;
     }
     if (value != patch.original) {

@@ -310,6 +310,7 @@ int capture_command(int argc, char** argv) {
       {"warnings", capture.warnings},
       {"snapshot", perfcattle::AndroidSnapshotToJson(capture.snapshot,
                                                      options.api)},
+      {"snapshot_file", capture.snapshot_file},
       {"cleanup",
        {
            {"ok", capture.cleanup.ok},

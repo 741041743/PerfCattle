@@ -488,10 +488,12 @@ function Find-GoogleTestSource {
     $candidates = New-Object System.Collections.Generic.List[string]
     Add-Candidate -List $candidates -Path $env:FETCHCONTENT_SOURCE_DIR_GOOGLETEST
     Add-Candidate -List $candidates -Path $env:PC_GOOGLETEST_SOURCE
-    Add-Candidate -List $candidates -Path 'D:\tools\third_party\googletest-1.15.2'
     if ($PSScriptRoot) {
-        Add-Candidate -List $candidates -Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'native\third_party\googletest-1.15.2')
+        $repoRoot = Split-Path -Parent $PSScriptRoot
+        Add-Candidate -List $candidates -Path (Join-Path $repoRoot 'third_party\googletest-1.15.2')
+        Add-Candidate -List $candidates -Path (Join-Path $repoRoot 'native\third_party\googletest-1.15.2')
     }
+    Add-Candidate -List $candidates -Path 'D:\tools\third_party\googletest-1.15.2'
     foreach ($candidate in $candidates) {
         if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
         $cmakeLists = Join-Path $candidate 'CMakeLists.txt'

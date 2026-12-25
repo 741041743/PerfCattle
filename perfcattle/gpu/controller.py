@@ -86,6 +86,8 @@ class GpuCapture:
     archive_dir: str = ""
     replay_path: str = ""
     temporary: bool = False
+    verification: str = ""
+    replay_error: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -500,6 +502,12 @@ class GpuCaptureController:
         resources = document.get("resources")
         warnings = document.get("warnings")
         replay = document.get("replay")
+        verification = document.get("verification")
+        replay_error = document.get("replay_error")
+        if not isinstance(replay_error, str) or not replay_error:
+            if isinstance(replay, dict) and replay.get("supported") is False:
+                candidate = replay.get("error")
+                replay_error = candidate if isinstance(candidate, str) else ""
         complete = document.get("complete") is True
         return GpuCapture(
             **base,
@@ -510,6 +518,8 @@ class GpuCaptureController:
             resources=list(resources) if isinstance(resources, list) else [],
             warnings=list(warnings) if isinstance(warnings, list) else [],
             replay=replay if isinstance(replay, dict) else None,
+            verification=verification if isinstance(verification, str) else "",
+            replay_error=replay_error if isinstance(replay_error, str) else "",
             error="" if complete else "GPU capture is incomplete",
         )
 
@@ -731,8 +741,11 @@ class GpuCaptureController:
                     code="timeout",
                 )
             capture = self.stop(session)
-            session = None
             if not capture.complete:
+                # Keep ``session`` set until after the completeness check so
+                # the cleanup path below removes a controller-created temp
+                # directory even when stop() loaded an incomplete/invalid
+                # re-read of the capture files.
                 exc = GpuBridgeError(
                     "GPU capture did not complete: {}".format(
                         capture.error or "incomplete"
@@ -741,6 +754,7 @@ class GpuCaptureController:
                 )
                 _mark_error_emitted(exc)
                 raise exc
+            session = None
             return capture
         except BaseException as exc:
             cleanup_error = None

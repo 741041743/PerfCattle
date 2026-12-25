@@ -892,9 +892,42 @@ TEST(AndroidDeployer, CaptureSnapshotsAndRestoresPreexistingState) {
   options.package = "com.perfcattle.vulkantest";
   options.layer_apk = layer.string();
   options.app_apk = app.string();
-  options.output_dir = (dir.path / "out").string();
+  const fs::path out_dir = dir.path / "out";
+  const fs::path snapshot_path = out_dir / "device-state-snapshot.json";
+  options.output_dir = out_dir.string();
   options.timeout_seconds = 5.0;
   options.poll_interval_ms = 5;
+
+  // Prove the snapshot backup exists (with exact prior values) before the
+  // first device mutation is issued.
+  bool snapshot_before_mutation = false;
+  bool snapshot_values_before_mutation = false;
+  fake->override_result = [&](const std::vector<std::string>&,
+                              const std::string& joined)
+      -> std::optional<AndroidCommandResult> {
+    if (!snapshot_before_mutation &&
+        joined.find("settings put global enable_gpu_debug_layers") !=
+            std::string::npos) {
+      snapshot_before_mutation = fs::exists(snapshot_path);
+      if (snapshot_before_mutation) {
+        try {
+          const nlohmann::json saved =
+              nlohmann::json::parse(read_file(snapshot_path));
+          snapshot_values_before_mutation =
+              saved["settings"]["enable_gpu_debug_layers"] == "0" &&
+              saved["settings"]["gpu_debug_app"] == "com.old.app" &&
+              saved["settings"]["gpu_debug_layers"] == "VK_LAYER_OLD" &&
+              saved["settings"]["gpu_debug_layer_app"] == "com.old.layer" &&
+              saved["properties"]["debug.perfcattle.capture_dir"] ==
+                  "/data/local/tmp/old" &&
+              saved["properties"]["debug.perfcattle.frames"] == "9";
+        } catch (const std::exception&) {
+          snapshot_values_before_mutation = false;
+        }
+      }
+    }
+    return std::nullopt;
+  };
 
   AndroidCaptureResult result = make_controller(fake).Capture(options);
   EXPECT_TRUE(result.ok) << result.error;
@@ -903,6 +936,17 @@ TEST(AndroidDeployer, CaptureSnapshotsAndRestoresPreexistingState) {
   EXPECT_TRUE(result.snapshot.captured);
   EXPECT_EQ(result.snapshot.settings.at("gpu_debug_layers"), "VK_LAYER_OLD");
   EXPECT_EQ(result.snapshot.properties.at("debug.perfcattle.frames"), "9");
+  EXPECT_TRUE(snapshot_before_mutation);
+  EXPECT_TRUE(snapshot_values_before_mutation);
+  EXPECT_EQ(result.snapshot_file, snapshot_path.string());
+  EXPECT_TRUE(fs::exists(snapshot_path));
+  const nlohmann::json saved_snapshot =
+      nlohmann::json::parse(read_file(snapshot_path));
+  EXPECT_EQ(saved_snapshot["format"], "perfcattle-device-state-snapshot");
+  EXPECT_EQ(saved_snapshot["api"], "vulkan");
+  EXPECT_EQ(saved_snapshot["serial"], "R5CX21L23NE");
+  EXPECT_EQ(saved_snapshot["settings"]["gpu_debug_layers"], "VK_LAYER_OLD");
+  EXPECT_EQ(saved_snapshot["properties"]["debug.perfcattle.frames"], "9");
   EXPECT_EQ(fake->settings.at("enable_gpu_debug_layers"), "0");
   EXPECT_EQ(fake->settings.at("gpu_debug_layers"), "VK_LAYER_OLD");
   EXPECT_EQ(fake->dynamic_props.at("debug.perfcattle.capture_dir"),
@@ -913,7 +957,7 @@ TEST(AndroidDeployer, CaptureSnapshotsAndRestoresPreexistingState) {
   EXPECT_TRUE(has_command(fake->calls,
                           "settings put global gpu_debug_layers VK_LAYER_OLD"));
 
-  // Timeout still restores pre-existing state.
+  // Timeout still restores pre-existing state and retains the snapshot file.
   auto timeout_fake = std::make_shared<FakeAdb>();
   timeout_fake->settings = fake->settings;
   timeout_fake->dynamic_props = fake->dynamic_props;
@@ -932,7 +976,9 @@ TEST(AndroidDeployer, CaptureSnapshotsAndRestoresPreexistingState) {
     }
     return std::nullopt;
   };
-  options.output_dir = (dir.path / "out-timeout").string();
+  const fs::path timeout_out = dir.path / "out-timeout";
+  const fs::path timeout_snapshot = timeout_out / "device-state-snapshot.json";
+  options.output_dir = timeout_out.string();
   options.timeout_seconds = 0.05;
   result = make_controller(timeout_fake).Capture(options);
   EXPECT_FALSE(result.ok);
@@ -940,6 +986,12 @@ TEST(AndroidDeployer, CaptureSnapshotsAndRestoresPreexistingState) {
   EXPECT_TRUE(result.cleanup.ok);
   EXPECT_EQ(timeout_fake->settings.at("gpu_debug_layers"), "VK_LAYER_OLD");
   EXPECT_EQ(timeout_fake->dynamic_props.at("debug.perfcattle.frames"), "9");
+  EXPECT_EQ(result.snapshot_file, timeout_snapshot.string());
+  EXPECT_TRUE(fs::exists(timeout_snapshot));
+  const nlohmann::json timeout_saved =
+      nlohmann::json::parse(read_file(timeout_snapshot));
+  EXPECT_EQ(timeout_saved["settings"]["gpu_debug_layers"], "VK_LAYER_OLD");
+  EXPECT_EQ(timeout_saved["properties"]["debug.perfcattle.frames"], "9");
 }
 
 TEST(AndroidDeployer, CaptureSnapshotFailureAbortsWithoutMutation) {
@@ -970,6 +1022,7 @@ TEST(AndroidDeployer, CaptureSnapshotFailureAbortsWithoutMutation) {
   options.poll_interval_ms = 5;
   const AndroidCaptureResult result = make_controller(fake).Capture(options);
   EXPECT_FALSE(result.ok);
+  EXPECT_TRUE(result.snapshot_file.empty());
   EXPECT_NE(result.error.find("snapshot"), std::string::npos) << result.error;
   EXPECT_FALSE(result.cleanup.executed);
   EXPECT_EQ(fake->settings.at("gpu_debug_layers"), "VK_LAYER_OLD");

@@ -256,6 +256,35 @@ def _entry_from_directory(scene_dir, name: str) -> dict | None:
     if not verified_complete and isinstance(summary, dict) and summary:
         summary = dict(summary)
         summary["complete"] = False
+    meta_document = (
+        sidecar_document if isinstance(sidecar_document, dict) else document
+    )
+    verification_text = ""
+    replay_error_text = ""
+    entry_warnings: list[str] = []
+    if isinstance(meta_document, dict):
+        raw_verification = meta_document.get("verification")
+        if isinstance(raw_verification, str):
+            verification_text = raw_verification
+        raw_replay_error = meta_document.get("replay_error")
+        if isinstance(raw_replay_error, str):
+            replay_error_text = raw_replay_error
+        replay_meta = meta_document.get("replay")
+        if isinstance(replay_meta, dict) and replay_meta.get("supported") is False:
+            error_value = replay_meta.get("error")
+            if isinstance(error_value, str) and error_value and not replay_error_text:
+                replay_error_text = error_value
+        raw_warnings = meta_document.get("warnings")
+        if isinstance(raw_warnings, list):
+            entry_warnings = [
+                str(item) for item in raw_warnings if isinstance(item, str) and item
+            ]
+    if isinstance(summary, dict) and summary and (verification_text or replay_error_text):
+        summary = dict(summary)
+        if verification_text:
+            summary["verification"] = verification_text
+        if replay_error_text:
+            summary["replay_error"] = replay_error_text
     if (directory / CAPTURE_SIDECAR_FILENAME).is_file():
         relative = "{}/{}/{}".format(GPU_DIRNAME, name, CAPTURE_SIDECAR_FILENAME)
     elif json_path is not None:
@@ -269,7 +298,7 @@ def _entry_from_directory(scene_dir, name: str) -> dict | None:
         )
     except OSError:
         created_at = ""
-    return {
+    entry = {
         "name": name,
         "size": _directory_size(directory),
         "kind": "gpu",
@@ -284,6 +313,13 @@ def _entry_from_directory(scene_dir, name: str) -> dict | None:
         "valid": not validation_errors,
         "validation_errors": list(validation_errors),
     }
+    if verification_text:
+        entry["verification"] = verification_text
+    if replay_error_text:
+        entry["replay_error"] = replay_error_text
+    if entry_warnings:
+        entry["warnings"] = entry_warnings
+    return entry
 
 
 def list_gpu_report_captures(scene_dir) -> list[dict]:
@@ -415,6 +451,57 @@ def _update_sidecar_warnings(sidecar: Path, extra_warnings) -> None:
         )
 
 
+def _update_sidecar_replay_failure(
+    sidecar: Path, *, verification: str, replay_error: str
+) -> None:
+    """Persist replay-only failure metadata into an archived sidecar.
+
+    The sidecar and binary stay ``complete: true`` (the capture itself is
+    structurally valid); the failure is recorded as an explicit verification
+    marker, error field, replay metadata and warning so consumers can open the
+    capture and show why replay export is unavailable.
+    """
+    marker = verification or ("replay_failed" if replay_error else "")
+    if not marker and not replay_error:
+        return
+    if not sidecar.is_file() or sidecar.is_symlink():
+        return
+    try:
+        document = load_capture_json(sidecar)
+    except Exception:
+        return
+    if not isinstance(document, dict):
+        return
+    updated = dict(document)
+    if marker:
+        updated["verification"] = marker
+    if replay_error:
+        updated["replay_error"] = replay_error
+        replay_meta = updated.get("replay")
+        if not isinstance(replay_meta, dict):
+            replay_meta = {}
+        else:
+            replay_meta = dict(replay_meta)
+        if replay_meta.get("supported") is not False:
+            replay_meta["supported"] = False
+        if replay_meta.get("error") != replay_error:
+            replay_meta["error"] = replay_error
+        updated["replay"] = replay_meta
+    if updated == document:
+        return
+    try:
+        _atomic_write_text(
+            sidecar,
+            json.dumps(updated, ensure_ascii=False, indent=2) + "\n",
+        )
+    except OSError:
+        logger.warning(
+            "failed to persist replay failure metadata into %s",
+            sidecar,
+            exc_info=True,
+        )
+
+
 def archive_gpu_capture(
     scene_dir,
     capture,
@@ -516,6 +603,18 @@ def archive_gpu_capture(
         _update_sidecar_warnings(
             dest_dir / CAPTURE_SIDECAR_FILENAME, extra_warnings
         )
+        replay_error_text = str(
+            getattr(capture, "replay_error", "") or ""
+        ).strip()
+        verification_text = str(
+            getattr(capture, "verification", "") or ""
+        ).strip()
+        if replay_error_text or verification_text:
+            _update_sidecar_replay_failure(
+                dest_dir / CAPTURE_SIDECAR_FILENAME,
+                verification=verification_text,
+                replay_error=replay_error_text,
+            )
         if not getattr(capture, "complete", False):
             sidecar_path = dest_dir / CAPTURE_SIDECAR_FILENAME
             if sidecar_path.is_file() and not sidecar_path.is_symlink():
@@ -574,6 +673,14 @@ def archive_gpu_capture(
                 summary = dict(summary)
                 summary["complete"] = False
             summary["validation_errors"] = list(validation_errors)
+        if isinstance(summary, dict) and summary and (
+            verification_text or replay_error_text
+        ):
+            summary = dict(summary)
+            if verification_text:
+                summary["verification"] = verification_text
+            if replay_error_text:
+                summary["replay_error"] = replay_error_text
         complete = bool(
             not validation_errors
             and getattr(capture, "complete", False)
@@ -608,6 +715,16 @@ def archive_gpu_capture(
             "summary": summary,
             "has_replay": (dest_dir / REPLAY_FILENAME).is_file(),
         }
+        merged_warnings = _merge_warnings(
+            getattr(capture, "warnings", None),
+            summary.get("warnings") if isinstance(summary, dict) else None,
+        )
+        if verification_text:
+            entry["verification"] = verification_text
+        if replay_error_text:
+            entry["replay_error"] = replay_error_text
+        if merged_warnings:
+            entry["warnings"] = merged_warnings
         if isinstance(extra, dict):
             entry.update(extra)
         manifest = load_manifest(scene)

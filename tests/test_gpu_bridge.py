@@ -1831,25 +1831,57 @@ def test_service_gpu_replay_failure_updates_manifest_warning_count(tmp_path):
     exe = tmp_path / "game.exe"
     exe.write_bytes(b"MZ")
     capture = service.gpu_capture_desktop_frame(str(exe), "", options={"app": "demo"})
-    assert capture.complete is False
-    assert "replay export failed" in capture.error
+    # Replay export is optional metadata: the structurally valid capture stays
+    # complete and openable, with an explicit replay-failure marker/warning.
+    assert capture.complete is True
+    assert capture.error == ""
+    assert capture.verification == "replay_failed"
+    assert "replay export failed" in capture.replay_error
     assert any("replay export failed" in warning for warning in capture.warnings)
     assert len(capture.warnings) == 2
-    assert capture.summary["complete"] is False
+    assert capture.summary["complete"] is True
     assert capture.summary["warning_count"] == 2
+    assert capture.summary["verification"] == "replay_failed"
+    assert capture.summary["replay_error"] == capture.replay_error
     scene_dir = Path(service.store.report_dir) / capture.scene
     manifest = load_manifest(scene_dir)
     entry = manifest["captures"][0]
     assert entry["name"] == capture.name
-    assert entry["complete"] is False
+    assert entry["complete"] is True
+    assert entry["valid"] is True
+    assert entry["validation_errors"] == []
+    assert entry["verification"] == "replay_failed"
+    assert entry["replay_error"] == capture.replay_error
     assert entry["warning_count"] == 2
     assert entry["summary"]["warning_count"] == 2
+    assert entry["summary"]["verification"] == "replay_failed"
+    assert any("replay export failed" in warning for warning in entry["warnings"])
     archived = load_capture_json(Path(capture.archive_dir) / CAPTURE_SIDECAR_FILENAME)
-    assert archived["complete"] is False
+    assert archived["complete"] is True
+    assert archived["verification"] == "replay_failed"
+    assert archived["replay_error"] == capture.replay_error
+    assert archived["replay"]["supported"] is False
+    assert archived["replay"]["error"] == capture.replay_error
     assert any("replay export failed" in warning for warning in archived["warnings"])
     listed = list_gpu_report_captures(scene_dir)
-    assert listed[0]["complete"] is False
+    assert listed[0]["complete"] is True
+    assert listed[0]["valid"] is True
+    assert listed[0]["validation_errors"] == []
+    assert listed[0]["verification"] == "replay_failed"
     assert listed[0]["summary"]["warning_count"] >= 2
+    assert any("replay export failed" in warning for warning in listed[0]["warnings"])
+
+    # Desktop capture loading opens the capture (pair is valid) instead of
+    # refusing it; the replay failure remains visible in the loaded document.
+    from perfcattle.desktop.widgets.capture_detail import load_capture
+
+    report = {"scene": capture.scene, "path": str(scene_dir)}
+    kind, document, _path = load_capture(report, capture.name)
+    assert kind == "gpu"
+    assert document["complete"] is True
+    assert document["verification"] == "replay_failed"
+    assert document["replay"]["supported"] is False
+    assert any("replay export failed" in warning for warning in document["warnings"])
 
 
 def test_service_gpu_cancel_during_wait_stops_and_emits_once(tmp_path):
@@ -2382,6 +2414,40 @@ def test_controller_temp_dir_removed_on_success_archive_failure_timeout_and_canc
             str(exe), "", frames=1, timeout=1.0, options=options
         )
     assert out_dir.is_dir()
+
+
+def test_controller_temp_dir_removed_when_stop_rereads_incomplete_capture(
+    tmp_path, monkeypatch
+):
+    import perfcattle.gpu.controller as controller_module
+
+    controller, bridge, events, exe, hook, out_dir, options = _controller_env(
+        tmp_path
+    )
+    base = tmp_path / "created"
+    base.mkdir()
+    temp_dir = base / "perfcattle_gpu_incomplete"
+
+    def fake_mkdtemp(prefix=None):
+        temp_dir.mkdir()
+        # Simulate a capture that earlier looked complete to wait_for_capture
+        # but whose re-read in stop() is incomplete/invalid.
+        write_capture_dir(temp_dir, make_document(complete=False))
+        return str(temp_dir)
+
+    monkeypatch.setattr(
+        controller_module,
+        "tempfile",
+        types.SimpleNamespace(mkdtemp=fake_mkdtemp),
+    )
+    monkeypatch.setattr(controller, "wait_for_capture", lambda *a, **k: True)
+    with pytest.raises(GpuBridgeError) as excinfo:
+        controller.capture_desktop_frame(
+            str(exe), "", frames=1, timeout=1.0, options={"hook_dll": str(hook)}
+        )
+    assert excinfo.value.code == "incomplete"
+    assert not temp_dir.exists()
+    assert controller.active_sessions == []
 
 
 def test_store_rejects_replay_claiming_complete_when_sidecar_incomplete(tmp_path):

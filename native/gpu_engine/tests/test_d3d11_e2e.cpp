@@ -410,15 +410,37 @@ TEST_F(D3D11E2ECapture, CapturesSwapChainCreatedViaDxgiFactoryForD3D11Device) {
     const std::filesystem::path mode_dir = capture_dir / mode;
     const std::filesystem::path mode_log =
         unique_temp_path(L"perfcattle_d3d11_factory_log");
+    const std::filesystem::path report_path =
+        unique_temp_path(L"perfcattle_d3d11_factory_teardown_report");
+    {
+      std::error_code ec;
+      std::filesystem::remove(report_path, ec);
+    }
+    // Driver-side teardown verification for the factory path too: keep the
+    // target alive long enough to observe hook teardown and verify that the
+    // factory/device/swapchain patches were restored.
+    ScopedEnvVar stay_alive(L"PERFCATTLE_TEST_STAY_ALIVE_MS", L"8000");
+    ScopedEnvVar verify_teardown(L"PERFCATTLE_TEST_VERIFY_TEARDOWN", L"1");
+    ScopedEnvVar report_env(L"PERFCATTLE_TEST_TEARDOWN_REPORT",
+                            report_path.wstring());
     const std::wstring command = quote_arg(gpu_capture) + L" --exe " +
                                  quote_arg(triangle) + L" --output " +
-                                 quote_arg(mode_dir) + L" --frames 1";
+                                 quote_arg(mode_dir) +
+                                 L" --frames 1 --timeout-ms 6000";
     const ProcessResult run =
         run_and_wait(gpu_capture.wstring(), command, mode_log, 60000);
     ASSERT_TRUE(run.launched) << run.output;
     ASSERT_FALSE(run.timed_out)
         << "gpu_capture timed out; output:\n" << run.output;
     ASSERT_EQ(run.exit_code, 0ul) << "gpu_capture output:\n" << run.output;
+
+    const std::string teardown_report = read_text_file(report_path);
+    std::error_code remove_report_ec;
+    std::filesystem::remove(report_path, remove_report_ec);
+    ASSERT_FALSE(teardown_report.empty())
+        << "target did not write teardown verification report";
+    EXPECT_EQ(teardown_report.rfind("ok", 0), 0u)
+        << "teardown report: " << teardown_report;
 
     CaptureDocument doc;
     ASSERT_NO_THROW(doc = CaptureReader::read(mode_dir))
