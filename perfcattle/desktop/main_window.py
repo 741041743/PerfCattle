@@ -161,6 +161,12 @@ class MainWindow(QMainWindow):
                 logger.exception("failed to connect service error signal")
 
     def _connect_pages(self):
+        event_signal = getattr(self.service, "eventReceived", None)
+        if event_signal is not None:
+            try:
+                event_signal.connect(self._on_service_event)
+            except Exception:
+                logger.exception("failed to connect service event signal")
         self.reports_page.reportOpened.connect(self._show_report_detail)
         self.reports_page.sceneOpened.connect(self._on_report_opened)
         self.reports_page.reportExported.connect(self._on_report_exported)
@@ -173,6 +179,27 @@ class MainWindow(QMainWindow):
             lambda: self.nav_list.setCurrentRow(4)
         )
         self.settings_page.settingsSaved.connect(self._on_settings_saved)
+
+    def _on_service_event(self, event):
+        kind = getattr(event, "kind", None)
+        payload = getattr(event, "payload", None)
+        if isinstance(event, dict):
+            kind = event.get("kind")
+            payload = event.get("payload", event)
+        if kind == "report_complete":
+            self.reports_page._on_report_changed(payload)
+            return
+        if kind == "capture_progress" and isinstance(payload, dict):
+            phase = payload.get("phase")
+            action = str(payload.get("action", ""))
+            # Capture archiving publishes either phase="completed" (legacy
+            # aliases) or phase="archived" for GPU/unified captures.
+            if phase in {"completed", "archived"} and action in {
+                "archived",
+                "gpu_capture",
+                "unified_capture",
+            }:
+                self.reports_page._on_report_changed(payload)
 
     def _on_settings_saved(self, values=None):
         self.live_page.apply_saved_settings(values)
@@ -293,6 +320,12 @@ class MainWindow(QMainWindow):
             if error_signal is not None:
                 try:
                     error_signal.disconnect(self._on_service_error)
+                except (RuntimeError, TypeError, AttributeError):
+                    pass
+            event_signal = getattr(self.service, "eventReceived", None)
+            if event_signal is not None:
+                try:
+                    event_signal.disconnect(self._on_service_event)
                 except (RuntimeError, TypeError, AttributeError):
                     pass
             close = getattr(self.service, "close", None)

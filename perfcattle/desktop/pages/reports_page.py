@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 
 from logzero import logger
-from PySide6.QtCore import QThreadPool, Signal
+from PySide6.QtCore import QThreadPool, QTimer, Signal
 from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -37,6 +37,7 @@ class ReportsPage(QWidget):
     reportOpened = Signal(object)
     sceneOpened = Signal(str)
     reportExported = Signal(str)
+    reportChanged = Signal(object)
 
     def __init__(
         self,
@@ -63,6 +64,10 @@ class ReportsPage(QWidget):
         self._export_token = None
         self.reports = []
         self.current_report = None
+        self._reload_timer = QTimer(self)
+        self._reload_timer.setSingleShot(True)
+        # Resolve ``reload`` at timeout so callers/tests can replace it.
+        self._reload_timer.timeout.connect(lambda: self.reload())
 
         self._build_ui()
         self._connect_controls()
@@ -289,6 +294,19 @@ class ReportsPage(QWidget):
         if worker is None:
             self._set_status("服务已关闭")
 
+    def _on_report_changed(self, payload=None):
+        """Handle a report-affecting service event, debouncing the reload."""
+        if self._closed or self._service_closed():
+            return
+        self.reportChanged.emit(payload or {})
+        self.schedule_reload()
+
+    def schedule_reload(self, delay_ms=150):
+        """Schedule a debounced report list reload."""
+        if self._closed or self._service_closed():
+            return
+        self._reload_timer.start(max(0, int(delay_ms)))
+
     def _on_reports_result(self, outcome):
         if self._closed:
             return
@@ -303,7 +321,15 @@ class ReportsPage(QWidget):
     def _apply_reports(self, reports):
         reports = list(reports or [])
         self.reports = reports
+        filter_text = self.filter_edit.text()
+        selected_scene = self.table.selected_scene()
+        if self.filter_edit.text() != filter_text:
+            self.filter_edit.blockSignals(True)
+            self.filter_edit.setText(filter_text)
+            self.filter_edit.blockSignals(False)
         self._apply_filter()
+        if selected_scene:
+            self.table.select_scene(selected_scene)
         if reports:
             self._set_status("共 {} 个报告".format(len(reports)))
             self._log("已加载 {} 个报告".format(len(reports)))
@@ -483,6 +509,7 @@ class ReportsPage(QWidget):
 
     def mark_closed(self):
         self._closed = True
+        self._reload_timer.stop()
 
     def close(self):
         self.mark_closed()

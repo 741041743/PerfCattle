@@ -21,6 +21,9 @@ class DesktopService(QObject):
 
     #: Emitted for every facade ``AppEvent`` (metric, capture_progress,
     #: unity_status, error, report_complete). Payload is the AppEvent itself.
+    #: ``MainWindow`` listens for ``report_complete`` and terminal
+    #: ``capture_progress`` archive events to refresh the report list; other
+    #: events (including ordinary ``metric`` samples) must not trigger scans.
     eventReceived = Signal(object)
     #: Convenience signal with the human-readable message of ``error`` events.
     errorOccurred = Signal(str)
