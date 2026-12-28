@@ -1,24 +1,44 @@
-"""Report list table widget with stable scene selection."""
+"""Report list table and card widgets with stable scene selection."""
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCore import Qt, Signal
-from perfcattle.desktop import i18n
-from perfcattle.desktop.model_utils import field as _field
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QFrame,
     QHeaderView,
     QLabel,
+    QPushButton,
+    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-COLUMNS = ("场景", "应用", "平台", "设备", "创建时间", "类型", "健康度", "摘要")
-SCENE_ROLE = Qt.UserRole + 1
+from perfcattle.desktop import i18n
+from perfcattle.desktop.model_utils import field as _field
+from perfcattle.desktop.theme import COLORS
 
-# Keep in sync with ApplicationService._REPORT_TYPE_LABELS; Task 5 owns the
-# richer report-list filtering/labels layer.
+COLUMNS = (
+    "场景",
+    "应用",
+    "平台",
+    "设备",
+    "创建时间",
+    "类型",
+    "健康度",
+    "摘要",
+    "异常数",
+    "完整度",
+)
+SCENE_ROLE = Qt.UserRole + 1
+EMPTY_REPORTS_TEXT = (
+    "暂无报告\n\n在「实时采集」页面完成一次采集后，报告会自动出现在这里"
+)
+
+# Keep in sync with ApplicationService._REPORT_TYPE_LABELS.
 _TYPE_LABELS = {
     "performance": "普通性能",
     "memory": "内存快照",
@@ -33,6 +53,93 @@ _HEALTH_LABELS = {
     "critical": "严重",
     "incomplete": "不完整",
 }
+_COMPLETENESS_STATUS_LABELS = {
+    "complete": "完整",
+    "partial": "部分",
+    "incomplete": "不完整",
+    "not_collected": "未采集",
+}
+
+
+def report_type_choices():
+    return list(_TYPE_LABELS.items())
+
+
+def health_choices():
+    return list(_HEALTH_LABELS.items())
+
+
+def report_type_label(value):
+    text = str(value or "")
+    return i18n.translate_text(_TYPE_LABELS.get(text, text))
+
+
+def health_label(value):
+    text = str(value or "")
+    return i18n.translate_text(_HEALTH_LABELS.get(text, text))
+
+
+def anomaly_text(value):
+    if value is None or isinstance(value, bool):
+        return i18n.translate_text("未采集")
+    try:
+        return str(int(value))
+    except (TypeError, ValueError):
+        return i18n.translate_text("未采集")
+
+
+def completeness_text(completeness):
+    """Return a compact translated completeness summary for list views."""
+    if not isinstance(completeness, dict) or not completeness:
+        return i18n.translate_text("未采集")
+    status = str(completeness.get("status") or "")
+    parts = []
+    base = _COMPLETENESS_STATUS_LABELS.get(status)
+    if base:
+        parts.append(i18n.translate_text(base))
+    coverage = completeness.get("coverage")
+    if isinstance(coverage, (int, float)) and not isinstance(coverage, bool):
+        parts.append(
+            "{} {}%".format(
+                i18n.translate_text("覆盖率"),
+                int(round(float(coverage) * 100)),
+            )
+        )
+    missing_count = completeness.get("missing_count")
+    if (
+        isinstance(missing_count, int)
+        and not isinstance(missing_count, bool)
+        and missing_count > 0
+    ):
+        parts.append(
+            "{} {}".format(i18n.translate_text("缺失"), missing_count)
+        )
+    if not parts:
+        return i18n.translate_text("未采集")
+    return " · ".join(parts)
+
+
+def format_metric(value, unit=""):
+    """Format an optional metric without inventing zeros for missing data."""
+    not_collected = i18n.translate_text("未采集")
+    if value is None or isinstance(value, bool):
+        return not_collected
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return not_collected
+    if not math.isfinite(number):
+        return not_collected
+    if abs(number - round(number)) < 1e-9:
+        text = str(int(round(number)))
+    else:
+        text = "{:.1f}".format(number)
+    unit = str(unit or "")
+    if not unit:
+        return text
+    if unit == "%":
+        return text + "%"
+    return "{} {}".format(text, unit)
 
 
 class ReportTable(QWidget):
@@ -74,10 +181,7 @@ class ReportTable(QWidget):
             header.setSectionResizeMode(column, mode)
         layout.addWidget(self.table, 1)
 
-        self.empty_label = QLabel(
-            "暂无报告\n\n在「实时采集」页面完成一次采集后，报告会自动出现在这里",
-            self,
-        )
+        self.empty_label = QLabel(EMPTY_REPORTS_TEXT, self)
         self.empty_label.setObjectName("reportEmptyState")
         self.empty_label.setAlignment(Qt.AlignCenter)
         self.empty_label.setWordWrap(True)
@@ -110,12 +214,14 @@ class ReportTable(QWidget):
                     str(_field(report, "platform", "")),
                     str(_field(report, "devices", "")),
                     str(_field(report, "ctime", "")),
-                    i18n.translate_text(
-                        _TYPE_LABELS.get(report_type, report_type)
-                    ),
-                    i18n.translate_text(_HEALTH_LABELS.get(health, health)),
+                    report_type_label(report_type),
+                    health_label(health),
                     i18n.translate_text(
                         str(_field(report, "summary", "") or "")
+                    ),
+                    anomaly_text(_field(report, "anomaly_count", None)),
+                    completeness_text(
+                        _field(report, "completeness", None)
                     ),
                 )
                 for column, value in enumerate(values):
@@ -143,7 +249,7 @@ class ReportTable(QWidget):
         self.empty_label.setVisible(empty)
 
     def retranslate(self):
-        """Re-render translated type/health/summary cells after language switch."""
+        """Re-render translated cells after a language switch."""
         if self._reports:
             self.set_reports(self._reports)
 
@@ -218,3 +324,178 @@ class ReportTable(QWidget):
                 event.accept()
                 return
         super().keyPressEvent(event)
+
+
+class ReportCardView(QWidget):
+    """Scrollable card list for archived reports."""
+
+    reportActivated = Signal(str)
+
+    _CARD_STYLE = (
+        "QPushButton#reportCard {{"
+        " text-align: left;"
+        " padding: 12px 14px;"
+        " background: {surface};"
+        " border: 1px solid {border};"
+        " border-radius: 8px;"
+        " color: {text};"
+        " font-weight: normal;"
+        "}}"
+        "QPushButton#reportCard:hover {{"
+        " background: {surface_alt};"
+        " border-color: {primary};"
+        "}}"
+        "QPushButton#reportCard:pressed {{"
+        " background: {primary_light};"
+        "}}"
+    ).format(
+        surface=COLORS["surface"],
+        border=COLORS["border"],
+        text=COLORS["text"],
+        primary=COLORS["primary"],
+        surface_alt=COLORS["surface_alt"],
+        primary_light=COLORS["primary_light"],
+    )
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("reportCardView")
+        self._reports = []
+        self.cards = []
+        self._cards_by_scene = {}
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.scroll = QScrollArea(self)
+        self.scroll.setObjectName("reportCardScroll")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.container = QWidget(self.scroll)
+        self.container.setObjectName("reportCardContainer")
+        self.cards_layout = QVBoxLayout(self.container)
+        self.cards_layout.setContentsMargins(0, 0, 0, 0)
+        self.cards_layout.setSpacing(8)
+        self.cards_layout.setAlignment(Qt.AlignTop)
+        self.scroll.setWidget(self.container)
+        layout.addWidget(self.scroll, 1)
+
+        self.empty_label = QLabel(EMPTY_REPORTS_TEXT, self)
+        self.empty_label.setObjectName("reportCardEmptyState")
+        self.empty_label.setAlignment(Qt.AlignCenter)
+        self.empty_label.setWordWrap(True)
+        self.empty_label.setMinimumHeight(160)
+        layout.addWidget(self.empty_label, 1)
+        self.empty_label.setVisible(False)
+
+    def set_reports(self, reports):
+        self._reports = list(reports or [])
+        self._clear_cards()
+        for report in self._reports:
+            scene = str(_field(report, "scene", "") or "")
+            button = QPushButton(self._card_text(report), self.container)
+            button.setObjectName("reportCard")
+            button.setProperty("scene", scene)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setStyleSheet(self._CARD_STYLE)
+            button.clicked.connect(
+                lambda checked=False, target=scene: self._on_card_clicked(
+                    target
+                )
+            )
+            self.cards_layout.addWidget(button)
+            self.cards.append(button)
+            if scene:
+                self._cards_by_scene[scene] = button
+        empty = not self._reports
+        self.scroll.setVisible(not empty)
+        self.empty_label.setVisible(empty)
+
+    def _clear_cards(self):
+        while self.cards_layout.count():
+            item = self.cards_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self.cards = []
+        self._cards_by_scene = {}
+
+    def _card_text(self, report):
+        scene = str(_field(report, "scene", "") or "")
+        app = str(_field(report, "app", "") or "")
+        platform = str(_field(report, "platform", "") or "")
+        devices = str(_field(report, "devices", "") or "")
+        ctime = str(_field(report, "ctime", "") or "")
+        report_type = str(_field(report, "report_type", "") or "")
+        health = str(_field(report, "health", "") or "")
+        summary = i18n.translate_text(str(_field(report, "summary", "") or ""))
+
+        lines = [scene or i18n.translate_text("未命名")]
+        meta_parts = [
+            value for value in (app, platform, devices, ctime) if value
+        ]
+        if meta_parts:
+            lines.append(" · ".join(meta_parts))
+        lines.append(
+            "{}: {} · {}: {}".format(
+                i18n.translate_text("类型"),
+                report_type_label(report_type)
+                or i18n.translate_text("未采集"),
+                i18n.translate_text("健康度"),
+                health_label(health) or i18n.translate_text("未采集"),
+            )
+        )
+        if summary:
+            lines.append(
+                "{}: {}".format(i18n.translate_text("摘要"), summary)
+            )
+        fps_text = format_metric(_field(report, "fps_p1", None))
+        cpu_text = format_metric(
+            _field(report, "cpu_p95", None),
+            str(_field(report, "cpu_p95_unit", "") or ""),
+        )
+        mem_text = format_metric(
+            _field(report, "memory_peak", None), "MB"
+        )
+        lines.append(
+            "{}: {}   {}: {}   {}: {}".format(
+                i18n.translate_text("FPS P1%"),
+                fps_text,
+                i18n.translate_text("CPU P95"),
+                cpu_text,
+                i18n.translate_text("内存峰值"),
+                mem_text,
+            )
+        )
+        lines.append(
+            "{}: {}   {}: {}".format(
+                i18n.translate_text("异常数"),
+                anomaly_text(_field(report, "anomaly_count", None)),
+                i18n.translate_text("完整度"),
+                completeness_text(_field(report, "completeness", None)),
+            )
+        )
+        return "\n".join(lines)
+
+    def _on_card_clicked(self, scene):
+        if scene:
+            self.reportActivated.emit(str(scene))
+
+    # ---------------------------------------------------------- accessors
+
+    def reports(self):
+        return list(self._reports)
+
+    def rowCount(self):
+        return len(self._reports)
+
+    def clear(self):
+        self.set_reports([])
+
+    def card_for(self, scene):
+        return self._cards_by_scene.get(str(scene or ""))
+
+    def retranslate(self):
+        if self._reports:
+            self.set_reports(self._reports)

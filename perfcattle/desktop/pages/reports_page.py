@@ -6,11 +6,13 @@ import os
 from logzero import logger
 from PySide6.QtCore import QThreadPool, QTimer, Signal
 from PySide6.QtWidgets import (
+    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -27,7 +29,12 @@ from perfcattle.desktop.theme import (
     status_state,
 )
 from perfcattle.desktop.widgets.log_panel import LogPanel
-from perfcattle.desktop.widgets.report_table import ReportTable
+from perfcattle.desktop.widgets.report_table import (
+    ReportCardView,
+    ReportTable,
+    health_choices,
+    report_type_choices,
+)
 from perfcattle.desktop.workers import ServiceWorker, format_exception
 
 
@@ -64,6 +71,9 @@ class ReportsPage(QWidget):
         self._export_token = None
         self.reports = []
         self.current_report = None
+        self.report_type_filter = ""
+        self.health_filter = ""
+        self.view_mode = "table"
         self._reload_timer = QTimer(self)
         self._reload_timer.setSingleShot(True)
         # Resolve ``reload`` at timeout so callers/tests can replace it.
@@ -107,6 +117,29 @@ class ReportsPage(QWidget):
         self.filter_edit.setMinimumWidth(260)
         self.filter_edit.textChanged.connect(self._on_filter_changed)
 
+        self.type_combo = QComboBox(toolbar_card)
+        self.type_combo.setObjectName("reportsTypeFilter")
+        self.type_combo.addItem("全部类型", "")
+        for value, label in report_type_choices():
+            self.type_combo.addItem(label, value)
+        self.type_combo.setMinimumWidth(112)
+
+        self.health_combo = QComboBox(toolbar_card)
+        self.health_combo.setObjectName("reportsHealthFilter")
+        self.health_combo.addItem("全部健康度", "")
+        for value, label in health_choices():
+            self.health_combo.addItem(label, value)
+        self.health_combo.setMinimumWidth(104)
+
+        self.table_view_button = QPushButton("表格视图", toolbar_card)
+        self.table_view_button.setObjectName("reportsTableViewButton")
+        self.table_view_button.setCheckable(True)
+        self.table_view_button.setChecked(True)
+        self.card_view_button = QPushButton("卡片视图", toolbar_card)
+        self.card_view_button.setObjectName("reportsCardViewButton")
+        self.card_view_button.setCheckable(True)
+        set_variant(self.table_view_button, "primary")
+
         self.reload_button = QPushButton(
             icons.icon("refresh", COLORS["text_secondary"], 15), "刷新", toolbar_card
         )
@@ -128,6 +161,10 @@ class ReportsPage(QWidget):
         self.open_folder_button.setObjectName("reportsOpenFolderButton")
 
         toolbar.addWidget(self.filter_edit, 1)
+        toolbar.addWidget(self.type_combo)
+        toolbar.addWidget(self.health_combo)
+        toolbar.addWidget(self.table_view_button)
+        toolbar.addWidget(self.card_view_button)
         toolbar.addWidget(self.reload_button)
         toolbar.addWidget(self.open_button)
         toolbar.addWidget(self.export_button)
@@ -145,8 +182,12 @@ class ReportsPage(QWidget):
                 parent=self.table_card,
             )
         )
+        self.view_stack = QStackedWidget(self.table_card)
         self.table = ReportTable(self.table_card)
-        self.table_card.layout().addWidget(self.table, 1)
+        self.card_view = ReportCardView(self.table_card)
+        self.view_stack.addWidget(self.table)
+        self.view_stack.addWidget(self.card_view)
+        self.table_card.layout().addWidget(self.view_stack, 1)
         root.addWidget(self.table_card, 3)
 
         self.log_panel = (
@@ -158,28 +199,60 @@ class ReportsPage(QWidget):
     def _on_filter_changed(self, _text):
         self._apply_filter()
 
+    @staticmethod
+    def _report_value(report, key):
+        if isinstance(report, dict):
+            return report.get(key)
+        return getattr(report, key, None)
+
     def _filtered_reports(self):
         keyword = self.filter_edit.text().strip().casefold()
-        if not keyword:
+        report_type = str(self.report_type_filter or "").strip().casefold()
+        health = str(self.health_filter or "").strip().casefold()
+        if not keyword and not report_type and not health:
             return list(self.reports)
         filtered = []
         for report in self.reports:
-            values = [
-                report.get(key, "") if isinstance(report, dict) else getattr(report, key, "")
-                for key in (
-                    "scene", "app", "platform", "devices", "ctime",
-                    "report_type", "health", "summary",
-                )
-            ]
-            haystack = " ".join(str(value or "") for value in values).casefold()
-            if keyword in haystack:
-                filtered.append(report)
+            if report_type:
+                value = str(
+                    self._report_value(report, "report_type") or ""
+                ).strip().casefold()
+                if value != report_type:
+                    continue
+            if health:
+                value = str(
+                    self._report_value(report, "health") or ""
+                ).strip().casefold()
+                if value != health:
+                    continue
+            if keyword:
+                values = [
+                    self._report_value(report, key)
+                    for key in (
+                        "scene", "app", "platform", "devices", "ctime",
+                        "report_type", "health", "summary",
+                    )
+                ]
+                haystack = " ".join(
+                    str(value or "") for value in values
+                ).casefold()
+                if keyword not in haystack:
+                    continue
+            filtered.append(report)
         return filtered
+
+    def _has_active_filter(self):
+        return bool(
+            self.filter_edit.text().strip()
+            or self.report_type_filter
+            or self.health_filter
+        )
 
     def _apply_filter(self):
         filtered = self._filtered_reports()
         self.table.set_reports(filtered)
-        if self.filter_edit.text().strip():
+        self.card_view.set_reports(filtered)
+        if self._has_active_filter():
             self._update_count_label(len(filtered), len(self.reports))
         else:
             self._update_count_label(len(self.reports), len(self.reports))
@@ -195,12 +268,48 @@ class ReportsPage(QWidget):
         if label is not None:
             label.setText(text)
 
+    def _sync_combo(self, combo, value):
+        index = combo.findData(value)
+        if index < 0:
+            combo.addItem(value, value)
+            index = combo.count() - 1
+        if combo.currentIndex() == index:
+            return
+        combo.blockSignals(True)
+        combo.setCurrentIndex(index)
+        combo.blockSignals(False)
+
+    def _on_type_combo_changed(self, _index):
+        value = str(self.type_combo.currentData() or "").strip()
+        if value == self.report_type_filter:
+            return
+        self.report_type_filter = value
+        self._apply_filter()
+
+    def _on_health_combo_changed(self, _index):
+        value = str(self.health_combo.currentData() or "").strip()
+        if value == self.health_filter:
+            return
+        self.health_filter = value
+        self._apply_filter()
+
     def _connect_controls(self):
         self.reload_button.clicked.connect(self.reload)
         self.open_button.clicked.connect(self._open_selected)
         self.export_button.clicked.connect(self._export_selected)
         self.open_folder_button.clicked.connect(self._open_selected_folder)
         self.table.reportActivated.connect(self.open_report)
+        self.card_view.reportActivated.connect(self.open_report)
+        self.type_combo.currentIndexChanged.connect(self._on_type_combo_changed)
+        self.health_combo.currentIndexChanged.connect(
+            self._on_health_combo_changed
+        )
+        self.table_view_button.clicked.connect(
+            lambda _checked=False: self.toggle_view("table")
+        )
+        self.card_view_button.clicked.connect(
+            lambda _checked=False: self.toggle_view("card")
+        )
 
     # ---------------------------------------------------------------- helpers
 
@@ -270,6 +379,33 @@ class ReportsPage(QWidget):
             self._workers.discard(worker)
 
     # ---------------------------------------------------------------- public
+
+    def set_type_filter(self, report_type):
+        """Filter the report list by report type ('' clears the filter)."""
+        value = str(report_type or "").strip()
+        self.report_type_filter = value
+        self._sync_combo(self.type_combo, value)
+        self._apply_filter()
+
+    def set_health_filter(self, health):
+        """Filter the report list by health state ('' clears the filter)."""
+        value = str(health or "").strip()
+        self.health_filter = value
+        self._sync_combo(self.health_combo, value)
+        self._apply_filter()
+
+    def toggle_view(self, mode):
+        """Switch the report list between ``table`` and ``card`` views."""
+        mode = str(mode or "table").strip().lower()
+        if mode not in ("table", "card"):
+            mode = "table"
+        self.view_mode = mode
+        target = self.card_view if mode == "card" else self.table
+        self.view_stack.setCurrentWidget(target)
+        self.table_view_button.setChecked(mode == "table")
+        self.card_view_button.setChecked(mode == "card")
+        set_variant(self.table_view_button, "primary" if mode == "table" else "")
+        set_variant(self.card_view_button, "primary" if mode == "card" else "")
 
     def ensure_loaded(self):
         if not self._loaded:

@@ -165,6 +165,10 @@ class ReportInfo:
     anomaly_count: int = 0
     completeness: dict = field(default_factory=dict)
     summary: str = ""
+    fps_p1: float | None = None
+    cpu_p95: float | None = None
+    cpu_p95_unit: str = ""
+    memory_peak: float | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)

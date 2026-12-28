@@ -2102,10 +2102,68 @@ def test_list_reports_exposes_lightweight_presentation_summary(tmp_path):
     assert payload["report_type"] == "performance"
     assert "completeness" in payload
     assert "summary" in payload
+    assert perf.fps_p1 is None
+    assert perf.cpu_p95 is None
+    assert perf.cpu_p95_unit == ""
+    assert perf.memory_peak is None
 
     gpu = reports["scene_gpu"]
     assert gpu.report_type == "gpu_frame"
     assert gpu.to_dict()["report_type"] == "gpu_frame"
+
+
+def test_list_reports_extracts_card_metrics_from_presentation(tmp_path, monkeypatch):
+    from perfcattle.report.presentation import ReportPresentation
+
+    report_dir = tmp_path / "report"
+    _write_scene(report_dir, "scene_a")
+    service, _, _, _ = make_service(tmp_path, store=_real_store(report_dir))
+
+    def fake_build(report):
+        return ReportPresentation(
+            report_type="performance",
+            health="good",
+            completeness={"status": "complete", "coverage": 1.0},
+            kpis=[
+                {
+                    "key": "fps_p1",
+                    "label": "FPS 1% Low",
+                    "value": 28.5,
+                    "unit": "fps",
+                },
+                {
+                    "key": "cpu_p95",
+                    "label": "CPU P95",
+                    "value": 62.0,
+                    "unit": "%",
+                },
+                {
+                    "key": "memory_peak",
+                    "label": "内存峰值",
+                    "value": 512.0,
+                    "unit": "MB",
+                },
+            ],
+            charts={},
+            compositions={},
+            hotspots=[],
+            evidence=[],
+            recommendations=[],
+            summary="普通性能 · 覆盖率 100%",
+        )
+
+    monkeypatch.setattr(service_module, "build_presentation", fake_build)
+
+    info = service.list_reports()[0]
+
+    assert info.fps_p1 == 28.5
+    assert info.cpu_p95 == 62.0
+    assert info.cpu_p95_unit == "%"
+    assert info.memory_peak == 512.0
+    payload = info.to_dict()
+    assert payload["fps_p1"] == 28.5
+    assert payload["cpu_p95_unit"] == "%"
+    assert payload["memory_peak"] == 512.0
 
 
 def test_list_reports_does_not_load_full_logs(tmp_path, monkeypatch):

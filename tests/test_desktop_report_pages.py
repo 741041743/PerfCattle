@@ -598,7 +598,8 @@ def test_report_table_type_health_summary_headers_are_translated():
             for col in range(table.columnCount())
         ]
         assert headers[:5] == ["Scene", "App", "Platform", "Device", "Created"]
-        assert headers[5:] == ["Type", "Health", "Summary"]
+        assert headers[5:8] == ["Type", "Health", "Summary"]
+        assert headers[8:] == ["Anomalies", "Completeness"]
         assert table.table.item(0, 5).text() == "GPU Capture"
         assert table.table.item(0, 6).text() == "Warning"
         assert table.table.item(0, 7).text() == (
@@ -613,7 +614,7 @@ def test_report_table_type_health_summary_headers_are_translated():
         ]
         assert headers == [
             "场景", "应用", "平台", "设备", "创建时间",
-            "类型", "健康度", "摘要",
+            "类型", "健康度", "摘要", "异常数", "完整度",
         ]
         assert table.table.item(0, 5).text() == "GPU 抓帧"
         assert table.table.item(0, 6).text() == "警告"
@@ -649,6 +650,284 @@ def test_report_summary_dynamic_phrases_translate_to_english():
 
 
 # -------------------------------------------------------------- reports page
+
+
+def test_report_table_adds_anomaly_and_completeness_columns():
+    from perfcattle.desktop import i18n
+
+    table = ReportTable()
+    table.set_reports([
+        ReportInfo(
+            scene="scene_a",
+            app="com.demo.game",
+            platform="Android",
+            report_type="gpu_frame",
+            health="warning",
+            anomaly_count=2,
+            completeness={
+                "status": "partial",
+                "coverage": 0.8,
+                "missing_count": 1,
+            },
+            summary="GPU 抓帧 · 1 个捕获 · 未严格校验",
+        )
+    ])
+    try:
+        assert table.columnCount() == 10
+        headers = [
+            table.table.horizontalHeaderItem(col).text()
+            for col in range(table.columnCount())
+        ]
+        assert headers[-2:] == ["异常数", "完整度"]
+        assert table.table.item(0, 8).text() == "2"
+        completeness_cell = table.table.item(0, 9).text()
+        assert "部分" in completeness_cell
+        assert "80%" in completeness_cell
+        assert "1" in completeness_cell
+
+        i18n.set_language("en")
+        i18n.apply_language(table)
+        assert table.table.horizontalHeaderItem(8).text() == "Anomalies"
+        assert table.table.horizontalHeaderItem(9).text() == "Completeness"
+        completeness_cell = table.table.item(0, 9).text()
+        assert "Partial" in completeness_cell
+        assert "Coverage" in completeness_cell
+        assert "Missing" in completeness_cell
+    finally:
+        i18n.set_language("cn")
+
+
+def test_report_info_card_metric_fields_have_compatible_defaults():
+    info = ReportInfo(scene="scene_a")
+    assert info.fps_p1 is None
+    assert info.cpu_p95 is None
+    assert info.cpu_p95_unit == ""
+    assert info.memory_peak is None
+
+    payload = info.to_dict()
+    assert payload["scene"] == "scene_a"
+    assert payload["report_type"] == ""
+    assert payload["anomaly_count"] == 0
+    assert payload["completeness"] == {}
+    assert payload["fps_p1"] is None
+    assert payload["cpu_p95"] is None
+    assert payload["cpu_p95_unit"] == ""
+    assert payload["memory_peak"] is None
+
+
+def test_reports_page_filters_by_report_type_health_and_keyword(tmp_path):
+    service = FakeReportService(tmp_path)
+    page = ReportsPage(service)
+    try:
+        page._apply_reports([
+            {"scene": "a", "report_type": "performance", "health": "good"},
+            {"scene": "b", "report_type": "gpu_frame", "health": "warning"},
+            {"scene": "c", "report_type": "gpu_frame", "health": "good"},
+        ])
+        assert [row["scene"] for row in page.table.reports()] == ["a", "b", "c"]
+
+        page.set_type_filter("gpu_frame")
+        assert [row["scene"] for row in page.table.reports()] == ["b", "c"]
+        assert page.type_combo.currentData() == "gpu_frame"
+        assert "显示 2 / 3 个" in page.table_title_label.text()
+
+        page.set_health_filter("warning")
+        assert [row["scene"] for row in page.table.reports()] == ["b"]
+        assert page.health_combo.currentData() == "warning"
+
+        page.filter_edit.setText("zzz")
+        assert page.table.reports() == []
+        page.filter_edit.setText("b")
+        assert [row["scene"] for row in page.table.reports()] == ["b"]
+        page.filter_edit.setText("")
+
+        page.health_combo.setCurrentIndex(page.health_combo.findData("good"))
+        assert page.health_filter == "good"
+        assert [row["scene"] for row in page.table.reports()] == ["c"]
+
+        page.set_type_filter("")
+        page.set_health_filter("")
+        assert [row["scene"] for row in page.table.reports()] == ["a", "b", "c"]
+        assert "共 3 个" in page.table_title_label.text()
+    finally:
+        page.close()
+
+
+def test_reports_page_reload_preserves_type_health_filters_and_card_view(tmp_path):
+    service = FakeReportService(tmp_path)
+    service.reports = [
+        ReportInfo(
+            scene="scene_a",
+            app="com.demo.game",
+            platform="Android",
+            ctime="2026-01-01-10-00-00",
+            report_type="performance",
+            health="good",
+        ),
+        ReportInfo(
+            scene="scene_b",
+            app="com.demo.game",
+            platform="Android",
+            ctime="2026-01-01-09-00-00",
+            report_type="gpu_frame",
+            health="warning",
+        ),
+    ]
+    page = ReportsPage(service)
+    try:
+        page.reload()
+        assert _wait_until(lambda: page.table.rowCount() == 2)
+
+        page.set_type_filter("gpu_frame")
+        page.set_health_filter("warning")
+        assert [row.scene for row in page.table.reports()] == ["scene_b"]
+        assert page.table.selected_scene() == "scene_b"
+        page.toggle_view("card")
+        assert page.view_mode == "card"
+        assert [row.scene for row in page.card_view.reports()] == ["scene_b"]
+
+        service.reports.append(
+            ReportInfo(
+                scene="scene_c",
+                app="com.demo.game",
+                platform="Android",
+                ctime="2026-01-01-08-00-00",
+                report_type="gpu_frame",
+                health="warning",
+            )
+        )
+        page.reload()
+        assert _wait_until(
+            lambda: len(service.list_calls) == 2 and len(page.reports) == 3
+        )
+        assert page.report_type_filter == "gpu_frame"
+        assert page.health_filter == "warning"
+        assert page.view_mode == "card"
+        assert page.view_stack.currentWidget() is page.card_view
+        assert [row.scene for row in page.table.reports()] == [
+            "scene_b",
+            "scene_c",
+        ]
+        assert [row.scene for row in page.card_view.reports()] == [
+            "scene_b",
+            "scene_c",
+        ]
+        assert page.table.selected_scene() == "scene_b"
+    finally:
+        page.close()
+
+
+def test_reports_page_card_view_shows_metrics_and_opens_report(tmp_path):
+    service = FakeReportService(tmp_path)
+    service.documents["scene_a"] = _report_data("scene_a", logs={})
+    page = ReportsPage(service)
+    try:
+        assert page.view_mode == "table"
+        assert page.view_stack.currentWidget() is page.table
+        page._apply_reports([
+            {
+                "scene": "scene_a",
+                "app": "com.demo.game",
+                "platform": "Android",
+                "report_type": "gpu_frame",
+                "health": "warning",
+                "summary": "GPU 抓帧 · 1 个捕获 · 未严格校验",
+                "anomaly_count": 2,
+                "completeness": {
+                    "status": "partial",
+                    "coverage": 0.8,
+                    "missing_count": 1,
+                },
+                "fps_p1": 28.5,
+                "cpu_p95": 62.0,
+                "cpu_p95_unit": "%",
+                "memory_peak": 512.0,
+            },
+            {
+                "scene": "scene_b",
+                "app": "com.demo.game",
+                "platform": "Android",
+                "report_type": "performance",
+                "health": "incomplete",
+                "completeness": {"status": "incomplete"},
+            },
+        ])
+
+        page.toggle_view("card")
+        assert page.view_mode == "card"
+        assert page.view_stack.currentWidget() is page.card_view
+        assert len(page.card_view.cards) == 2
+
+        card_a = page.card_view.card_for("scene_a")
+        text_a = card_a.text()
+        for expected in (
+            "scene_a",
+            "GPU 抓帧",
+            "警告",
+            "28.5",
+            "62%",
+            "512",
+            "MB",
+            "2",
+            "部分",
+            "80%",
+            "未严格校验",
+        ):
+            assert expected in text_a
+        card_b = page.card_view.card_for("scene_b")
+        assert "未采集" in card_b.text()
+
+        card_a.click()
+        assert _wait_until(lambda: service.load_calls == ["scene_a"])
+        assert _wait_until(lambda: page.current_report is not None)
+        assert page.current_report.scene == "scene_a"
+        assert service.load_calls == ["scene_a"]
+
+        page.toggle_view("table")
+        assert page.view_mode == "table"
+        assert page.view_stack.currentWidget() is page.table
+    finally:
+        page.close()
+
+
+def test_reports_page_card_view_and_filter_labels_translate(tmp_path):
+    from perfcattle.desktop import i18n
+
+    service = FakeReportService(tmp_path)
+    page = ReportsPage(service)
+    try:
+        page._apply_reports([
+            {
+                "scene": "scene_a",
+                "app": "com.demo.game",
+                "platform": "Android",
+                "report_type": "gpu_frame",
+                "health": "warning",
+                "summary": "GPU 抓帧 · 1 个捕获 · 未严格校验",
+                "anomaly_count": 1,
+                "completeness": {"status": "complete", "coverage": 1.0},
+            }
+        ])
+        i18n.set_language("en")
+        i18n.apply_language(page)
+        assert page.type_combo.itemText(0) == "All Types"
+        assert page.health_combo.itemText(0) == "All Health"
+        assert page.table_view_button.text() == "Table View"
+        assert page.card_view_button.text() == "Card View"
+        assert page.table.table.horizontalHeaderItem(8).text() == "Anomalies"
+        assert page.table.table.horizontalHeaderItem(9).text() == "Completeness"
+
+        page.toggle_view("card")
+        text = page.card_view.card_for("scene_a").text()
+        assert "GPU Capture" in text
+        assert "Warning" in text
+        assert "Complete" in text
+        assert "Anomalies: 1" in text
+        assert "Not collected" in text
+        assert "Not strictly verified" in text
+    finally:
+        i18n.set_language("cn")
+        page.close()
 
 
 def test_reports_page_reload_open_export_in_workers(tmp_path):
