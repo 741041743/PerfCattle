@@ -12,10 +12,11 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
+from perfcattle.desktop import i18n
 from perfcattle.desktop.widgets.charts import LineChartWidget
 from perfcattle.desktop.widgets.hotspot_table import HotspotTable
 from perfcattle.desktop.widgets.pie_chart import PieChartWidget
@@ -26,6 +27,13 @@ from perfcattle.desktop.widgets.report_evidence import ReportEvidencePanel
 def _qapp():
     app = QApplication.instance() or QApplication([])
     yield app
+
+
+@pytest.fixture(autouse=True)
+def _reset_language():
+    i18n.set_language("cn")
+    yield
+    i18n.set_language("cn")
 
 
 def _pump(app):
@@ -318,3 +326,347 @@ def test_line_chart_clicks_series_point_without_annotations():
         assert payload["y"] == pytest.approx(y)
     finally:
         chart.close()
+
+
+# ------------------------------------------------------- review fix round 1
+
+
+def test_hotspot_table_missing_fields_show_placeholders_and_primary_fallback():
+    table = HotspotTable()
+    table.set_hotspots(
+        [
+            {
+                "time": None,
+                "type": "",
+                "label": "",
+                "primary": "",
+                "value": None,
+                "secondary": "",
+                "risk": "",
+                "source": "",
+                "action": "",
+            },
+            {
+                "time": 1.0,
+                "type": "slow_frame",
+                "primary": "",
+                "value": 12,
+                "unit": "fps",
+                "risk": "warning",
+                "source": "fps",
+            },
+        ]
+    )
+    row0 = [table.item(0, column).text() for column in range(8)]
+    assert row0 == [
+        "未采集",
+        "未采集",
+        "未采集",
+        "未采集",
+        "未采集",
+        "未采集",
+        "不适用",
+        "不适用",
+    ]
+    assert "12" in table.item(1, 3).text()
+
+    # Sorting by a text primary metric keeps the raw dict aligned.
+    table.set_hotspots(
+        [
+            {"time": 1.0, "type": "jank", "primary": "B metric", "risk": "info", "source": "jank"},
+            {"time": 2.0, "type": "jank", "primary": "A metric", "risk": "info", "source": "jank"},
+        ]
+    )
+    table.sortItems(3, Qt.AscendingOrder)
+    assert table.item(0, 3).text() == "A metric"
+    assert table.item(0, 0).data(Qt.UserRole)["time"] == 2.0
+
+
+def test_pie_chart_leave_event_clears_tooltip_and_repeated_set_data():
+    app = QApplication.instance()
+    widget = PieChartWidget()
+    widget.resize(240, 200)
+    widget.set_data(
+        [
+            {"label": "A", "value": 60},
+            {"label": "B", "value": 40},
+        ]
+    )
+    widget.show()
+    _pump(app)
+    try:
+        widget.grab()
+        center, outer, inner = widget._donut_geometry()
+        QTest.mouseMove(
+            widget,
+            QPointF(center.x() + (outer + inner) / 2.0, center.y()).toPoint(),
+        )
+        _pump(app)
+        assert widget.toolTip()
+        QApplication.sendEvent(widget, QEvent(QEvent.Leave))
+        assert widget.toolTip() == ""
+
+        # Replacing data must not duplicate clicks or leave stale sectors.
+        spy = QSignalSpy(widget.categorySelected)
+        widget.set_data([{"label": "Only", "value": 100}])
+        widget.set_data([{"label": "New", "value": 100}])
+        assert len(widget.data()) == 1
+        assert widget.data()[0]["label"] == "New"
+        center, outer, inner = widget._donut_geometry()
+        QTest.mouseClick(
+            widget,
+            Qt.LeftButton,
+            pos=QPointF(
+                center.x() + (outer + inner) / 2.0, center.y()
+            ).toPoint(),
+        )
+        assert spy.count() == 1
+        assert spy.at(0)[0] == "New"
+    finally:
+        widget.close()
+
+
+def test_report_evidence_panel_initial_empty_relative_path_and_directories(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "cpu.log").write_text("x", encoding="utf-8")
+    folder = tmp_path / "captures"
+    folder.mkdir()
+
+    panel = ReportEvidencePanel()
+    assert panel.empty_label.isHidden() is False
+    assert panel.empty_label.text() == "暂无证据"
+    assert panel.buttons() == []
+
+    evidence = [
+        {"kind": "log", "label": "cpu.log", "path": "cpu.log", "available": True},
+        {"kind": "dir", "label": "captures", "path": str(folder), "available": True},
+        {"kind": "log", "label": "dir-as-file", "path": str(folder), "available": True},
+        {"kind": "dir", "label": "file-as-dir", "path": "cpu.log", "available": True},
+        {"kind": "log", "label": "missing", "path": "nope.log", "available": True},
+    ]
+    panel.set_evidence(evidence)
+    buttons = panel.buttons()
+    assert [button.isEnabled() for button in buttons] == [
+        True,
+        True,
+        False,
+        False,
+        False,
+    ]
+    # Relative path is resolved against the current working directory.
+    assert str(tmp_path / "cpu.log") in buttons[0].toolTip()
+    assert "目录" in buttons[1].toolTip() or "Directory" in buttons[1].toolTip()
+    assert "不是文件" in buttons[2].toolTip()
+    assert "不是目录" in buttons[3].toolTip()
+    assert "文件不存在" in buttons[4].toolTip()
+
+    spy = QSignalSpy(panel.evidenceActivated)
+    old_button = buttons[0]
+    panel.set_evidence([{"kind": "log", "label": "cpu.log", "path": "cpu.log", "available": True}])
+    assert len(panel.findChildren(QPushButton)) == 1
+    assert len(panel.buttons()) == 1
+    # Old button is disconnected and removed; clicking it must not leak.
+    old_button.click()
+    assert spy.count() == 0
+    panel.buttons()[0].click()
+    assert spy.count() == 1
+
+
+def test_line_chart_reference_and_annotation_only_mode_and_validation():
+    app = QApplication.instance()
+    chart = LineChartWidget()
+    chart.resize(480, 320)
+    chart.set_reference_lines(
+        [{"value": 30.0, "label": "limit", "color": "not-a-color"}]
+    )
+    annotations = [
+        {"label": "no-x", "value": 10.0},  # missing x must be skipped
+        {"x": 2.0, "y": 15.0, "label": "only", "risk": "warning", "color": "bogus"},
+    ]
+    chart.set_annotations(annotations)
+    assert len(chart.reference_lines()) == 1
+    assert chart.reference_lines()[0]["color"] == "#8a94a6"
+    assert len(chart.annotations()) == 1
+    assert chart.annotations()[0]["color"] == "#f59f00"
+    assert chart.has_data() is False
+    chart.show()
+    _pump(app)
+    try:
+        assert not chart.grab().isNull()
+        assert chart._annotation_pixels
+        pixel = chart._annotation_pixels[0][0]
+        spy = QSignalSpy(chart.pointActivated)
+        QTest.mouseClick(chart, Qt.LeftButton, pos=pixel.toPoint())
+        assert spy.count() == 1
+        assert spy.at(0)[0] is annotations[1]
+    finally:
+        chart.close()
+
+
+def test_report_widget_copy_translates_to_english(monkeypatch):
+    expected = {
+        "时间": "Time",
+        "主指标": "Primary Metric",
+        "次指标": "Secondary Metric",
+        "风险": "Risk",
+        "证据": "Evidence",
+        "操作": "Action",
+        "实例": "Instances",
+        "类型": "Type",
+        "低帧率帧": "Low FPS Frame",
+        "Jank": "Jank",
+        "内存增长": "Memory Growth",
+        "未命名": "Unnamed",
+        "未采集": "Not collected",
+        "不适用": "Not applicable",
+        "合计": "Total",
+        "暂无证据": "No evidence",
+        "文件不存在": "File not found",
+        "状态": "Status",
+        "路径": "Path",
+        "提示": "Info",
+        "正常": "Normal",
+        "阈值": "Threshold",
+        "定位": "Locate",
+    }
+    i18n.set_language("en")
+    for source, target in expected.items():
+        assert i18n.translate_text(source) == target
+
+    table = HotspotTable()
+    headers = [
+        table.horizontalHeaderItem(column).text()
+        for column in range(table.columnCount())
+    ]
+    assert headers == [
+        "Time",
+        "Type",
+        "Instances",
+        "Primary Metric",
+        "Secondary Metric",
+        "Risk",
+        "Evidence",
+        "Action",
+    ]
+    table.set_hotspots(
+        [
+            {
+                "time": 1.0,
+                "type": "slow_frame",
+                "label": "低帧率帧",
+                "value": 18,
+                "unit": "fps",
+                "risk": "critical",
+                "source": "fps",
+            },
+            {"time": 2.0, "type": "memory_growth", "label": "内存增长"},
+            {"time": 3.0, "type": "jank", "label": "Jank"},
+            {"time": 4.0},
+        ]
+    )
+    assert "Low FPS Frame" in table.item(0, 1).text()
+    assert table.item(0, 5).text() == "Critical"
+    assert table.item(0, 7).text() == "Not applicable"
+    assert table.item(1, 1).text() == "Memory Growth"
+    assert table.item(2, 1).text() == "Jank"
+    assert table.item(3, 3).text() == "Not collected"
+    assert table.item(3, 6).text() == "Not applicable"
+    assert table.item(3, 7).text() == "Not applicable"
+
+    # A runtime switch back to Chinese re-renders headers and cells.
+    i18n.set_language("cn")
+    i18n.apply_language(table)
+    assert table.horizontalHeaderItem(0).text() == "时间"
+    assert "低帧率帧" in table.item(0, 1).text()
+    assert table.item(3, 3).text() == "未采集"
+
+    i18n.set_language("en")
+    evidence_panel = ReportEvidencePanel()
+    assert evidence_panel.empty_label.text() == "No evidence"
+    missing_path = _missing_evidence_path()
+    evidence_panel.set_evidence(
+        [
+            {"kind": "log", "path": missing_path, "available": True, "status": "available"},
+            {"kind": "capture", "label": "证据", "available": False},
+        ]
+    )
+    buttons = evidence_panel.buttons()
+    assert buttons[0].text() == missing_path
+    assert buttons[0].isEnabled() is False
+    assert "Type: log" in buttons[0].toolTip()
+    assert "Status: available" in buttons[0].toolTip()
+    assert "Path:" in buttons[0].toolTip()
+    assert "File not found" in buttons[0].toolTip()
+    assert buttons[1].text() == "Evidence"
+    assert buttons[1].isEnabled() is False
+    assert "Unavailable" in buttons[1].toolTip()
+
+    pie = PieChartWidget()
+    pie.set_data([{"value": 5}])
+    assert pie.data()[0]["label"] == "Unnamed"
+    pie.set_data(
+        [
+            {"label": "A", "value": 90},
+            {"label": "B", "value": 5},
+            {"label": "C", "value": 3},
+            {"label": "D", "value": 2},
+        ]
+    )
+    assert pie.data()[-1]["label"] == "Other"
+
+    # Confirm the painted empty/centre labels route through translate_text.
+    original_translate = i18n.translate_text
+    calls = []
+
+    def tracking_translate(text):
+        calls.append(text)
+        return original_translate(text)
+
+    monkeypatch.setattr(i18n, "translate_text", tracking_translate)
+    pie.resize(240, 200)
+    pie.set_data([])
+    pie.grab()
+    assert "未采集" in calls
+    calls.clear()
+    pie.set_data([{"label": "A", "value": 1}])
+    pie.grab()
+    assert "合计" in calls
+    monkeypatch.setattr(i18n, "translate_text", original_translate)
+
+    chart = LineChartWidget()
+    chart.resize(480, 320)
+    chart.set_series([("FPS", [(0.0, 30.0), (1.0, 20.0), (2.0, 25.0)])])
+    chart.set_annotations(
+        [
+            {
+                "x": 1.0,
+                "y": 20.0,
+                "label": "低帧率帧",
+                "risk": "info",
+                "threshold": 30,
+                "value": 20,
+                "unit": "fps",
+            },
+            {"x": 2.0, "y": 25.0, "label": "note", "risk": "good"},
+        ]
+    )
+    chart.show()
+    _pump(QApplication.instance())
+    try:
+        assert not chart.grab().isNull()
+        QTest.mouseMove(chart, chart._annotation_pixels[0][0].toPoint())
+        _pump(QApplication.instance())
+        assert "Low FPS Frame" in chart.toolTip()
+        assert "Threshold 30" in chart.toolTip()
+        assert "Info" in chart.toolTip()
+        QTest.mouseMove(chart, chart._annotation_pixels[1][0].toPoint())
+        _pump(QApplication.instance())
+        assert "Normal" in chart.toolTip()
+    finally:
+        chart.close()
+
+
+def _missing_evidence_path():
+    return os.path.join(os.path.dirname(__file__), "__missing_evidence__.json")

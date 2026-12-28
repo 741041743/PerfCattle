@@ -1,9 +1,14 @@
 """Evidence button panel for report detail views.
 
 The panel is purely presentational: it renders one button per evidence entry,
-disables entries whose file is missing or marked unavailable, and emits the
-original dict when an enabled button is clicked.  Opening the file is left to
-the page / ``file_actions`` layer.
+disables entries whose file is missing/mismatched or marked unavailable, and
+emits the original dict when an enabled button is clicked.  Opening the file is
+left to the page / ``file_actions`` layer.
+
+Relative evidence paths are resolved with ``os.path.abspath`` against the
+process current working directory; the resolved path is shown in the tooltip.
+File evidence expects an existing regular file, while directory-style kinds
+(``dir``/``directory``/``folder``) expect an existing directory.
 """
 from __future__ import annotations
 
@@ -16,6 +21,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from perfcattle.desktop import i18n
 
 
 def _text(value):
@@ -38,6 +45,13 @@ def _flag(value):
     return bool(value)
 
 
+def _expects_directory(kind):
+    lowered = kind.strip().lower()
+    if lowered in ("dir", "directory", "folder"):
+        return True
+    return lowered.endswith(("_dir", "_directory", "_folder"))
+
+
 class ReportEvidencePanel(QWidget):
     """Vertical list of evidence buttons with availability checks."""
 
@@ -52,25 +66,43 @@ class ReportEvidencePanel(QWidget):
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(6)
-        self.empty_label = QLabel("暂无证据", self)
+        self.empty_label = QLabel(i18n.translate_text("暂无证据"), self)
         self.empty_label.setObjectName("reportEvidenceEmpty")
-        self.empty_label.setVisible(False)
+        self.empty_label.setVisible(True)
         self._layout.addWidget(self.empty_label)
         self._button_layout = QVBoxLayout()
         self._button_layout.setContentsMargins(0, 0, 0, 0)
         self._button_layout.setSpacing(6)
         self._layout.addLayout(self._button_layout)
         self._layout.addStretch(1)
+        self._render()
 
     # --------------------------------------------------------------- public
 
     def set_evidence(self, evidence):
-        self._clear_buttons()
-        entries = [
+        self._evidence = [
             item for item in (evidence or []) if isinstance(item, dict)
         ]
-        self._evidence = list(entries)
-        for entry in entries:
+        self._render()
+
+    def retranslate(self):
+        """Re-render button labels/tooltips after a runtime language change."""
+        self._render()
+
+    def evidence(self):
+        return list(self._evidence)
+
+    def buttons(self):
+        return list(self._buttons)
+
+    def clear(self):
+        self.set_evidence([])
+
+    # -------------------------------------------------------------- helpers
+
+    def _render(self):
+        self._clear_buttons()
+        for entry in self._evidence:
             label, path, available, tooltip = self._describe(entry)
             button = QPushButton(label, self)
             button.setObjectName("reportEvidenceButton")
@@ -86,21 +118,15 @@ class ReportEvidencePanel(QWidget):
             )
             self._button_layout.addWidget(button)
             self._buttons.append(button)
-        self.empty_label.setVisible(not entries)
-
-    def evidence(self):
-        return list(self._evidence)
-
-    def buttons(self):
-        return list(self._buttons)
-
-    def clear(self):
-        self.set_evidence([])
-
-    # -------------------------------------------------------------- helpers
+        self.empty_label.setText(i18n.translate_text("暂无证据"))
+        self.empty_label.setVisible(not self._evidence)
 
     def _clear_buttons(self):
         for button in self._buttons:
+            try:
+                button.clicked.disconnect()
+            except (RuntimeError, TypeError):
+                pass
             self._button_layout.removeWidget(button)
             button.setParent(None)
             button.deleteLater()
@@ -115,6 +141,7 @@ class ReportEvidencePanel(QWidget):
             or _text(entry.get("kind"))
             or "证据"
         )
+        label = i18n.translate_text(label)
         path = _text(entry.get("path"))
         kind = _text(entry.get("kind"))
         status = _text(entry.get("status"))
@@ -134,20 +161,58 @@ class ReportEvidencePanel(QWidget):
             available = True
             unavailable_reason = ""
 
+        resolved_path = ""
+        is_file = False
+        is_dir = False
         if path:
-            expanded = os.path.expanduser(path)
-            if not os.path.exists(expanded):
+            resolved_path = os.path.abspath(os.path.expanduser(path))
+            is_file = os.path.isfile(resolved_path)
+            is_dir = os.path.isdir(resolved_path)
+            exists = os.path.exists(resolved_path)
+            expects_dir = _expects_directory(kind)
+            if not exists:
                 available = False
-                unavailable_reason = "文件不存在"
+                unavailable_reason = (
+                    "目录不存在" if expects_dir else "文件不存在"
+                )
+            elif expects_dir and not is_dir:
+                available = False
+                unavailable_reason = "不是目录"
+            elif not expects_dir and not is_file:
+                available = False
+                unavailable_reason = "不是文件"
 
         tooltip_parts = []
         if kind:
-            tooltip_parts.append("类型: {}".format(kind))
+            tooltip_parts.append(
+                "{}: {}".format(i18n.translate_text("类型"), kind)
+            )
         if status:
-            tooltip_parts.append("状态: {}".format(status))
+            tooltip_parts.append(
+                "{}: {}".format(i18n.translate_text("状态"), status)
+            )
         if path:
-            tooltip_parts.append("路径: {}".format(path))
+            if resolved_path and (is_file or is_dir):
+                path_kind = i18n.translate_text(
+                    "目录" if is_dir else "文件"
+                )
+                tooltip_parts.append(
+                    "{} ({}): {}".format(
+                        i18n.translate_text("路径"),
+                        path_kind,
+                        resolved_path,
+                    )
+                )
+            else:
+                tooltip_parts.append(
+                    "{}: {}".format(
+                        i18n.translate_text("路径"), resolved_path or path
+                    )
+                )
         if not available and unavailable_reason:
-            tooltip_parts.append(unavailable_reason)
+            reason = unavailable_reason
+            if reason in ("不可用", "文件不存在", "目录不存在", "不是文件", "不是目录"):
+                reason = i18n.translate_text(reason)
+            tooltip_parts.append(reason)
         tooltip = "\n".join(tooltip_parts) or label
         return label, path, available, tooltip

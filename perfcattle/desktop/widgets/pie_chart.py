@@ -64,7 +64,7 @@ def normalize_pie_items(items, top_n=3):
         label = raw.get("label")
         if label is None or not str(label).strip():
             label = raw.get("key") or raw.get("name") or ""
-        label = str(label).strip() or "未命名"
+        label = str(label).strip() or i18n.translate_text("未命名")
         color = raw.get("color")
         status = raw.get("status")
         cleaned.append(
@@ -93,9 +93,10 @@ def normalize_pie_items(items, top_n=3):
         other_value = sum(item["value"] for item in rest)
         statuses = {item["status"] for item in rest}
         other_status = statuses.pop() if len(statuses) == 1 else "other"
+        other_label = i18n.translate_text(OTHER_LABEL)
         result = kept + [
             {
-                "label": OTHER_LABEL,
+                "label": other_label,
                 "value": other_value,
                 "color": OTHER_COLOR,
                 "status": other_status,
@@ -120,7 +121,7 @@ def normalize_pie_items(items, top_n=3):
     for index, item in enumerate(result):
         color = item.get("color")
         if not color or not QColor(color).isValid():
-            if item["label"] == OTHER_LABEL:
+            if item["label"] in (OTHER_LABEL, i18n.translate_text(OTHER_LABEL)):
                 color = OTHER_COLOR
             else:
                 color = SERIES_COLORS[index % len(SERIES_COLORS)]
@@ -191,6 +192,10 @@ class PieChartWidget(QWidget):
 
     def clear(self):
         self.set_data([])
+
+    def retranslate(self):
+        """Re-render labels/empty text after a runtime language change."""
+        self._rebuild()
 
     # --------------------------------------------------------------- layout
 
@@ -425,4 +430,5 @@ class PieChartWidget(QWidget):
     def leaveEvent(self, event):  # noqa: N802 - Qt override
         self._hover_label = ""
         self.unsetCursor()
+        self.setToolTip("")
         super().leaveEvent(event)

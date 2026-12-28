@@ -140,7 +140,9 @@ class HotspotTable(QTableWidget):
         super().__init__(0, len(COLUMNS), parent)
         self.setObjectName("hotspotTable")
         self._hotspots = []
-        self.setHorizontalHeaderLabels(list(COLUMNS))
+        self.setHorizontalHeaderLabels(
+            [i18n.translate_text(column) for column in COLUMNS]
+        )
         self.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -164,11 +166,21 @@ class HotspotTable(QTableWidget):
             item for item in (hotspots or []) if isinstance(item, dict)
         ]
         self._hotspots = list(items)
+        self._populate()
+
+    def retranslate(self):
+        """Re-render headers and rows after a runtime language change."""
+        self.setHorizontalHeaderLabels(
+            [i18n.translate_text(column) for column in COLUMNS]
+        )
+        self._populate()
+
+    def _populate(self):
         self.setSortingEnabled(False)
         try:
             self.clearContents()
-            self.setRowCount(len(items))
-            for row, hotspot in enumerate(items):
+            self.setRowCount(len(self._hotspots))
+            for row, hotspot in enumerate(self._hotspots):
                 values, sort_keys = self._row_values(hotspot)
                 for column, value in enumerate(values):
                     cell = _SortableItem(value, sort_keys[column])
@@ -191,6 +203,9 @@ class HotspotTable(QTableWidget):
     # -------------------------------------------------------------- mapping
 
     def _row_values(self, hotspot):
+        not_collected = i18n.translate_text("未采集")
+        not_applicable = i18n.translate_text("不适用")
+
         time_value = hotspot.get("time")
         if time_value is None:
             time_value = hotspot.get("timestamp")
@@ -201,7 +216,13 @@ class HotspotTable(QTableWidget):
         time_text = _format_number(time_value) or _text(time_value)
         if time_text:
             time_text = "{} s".format(time_text)
-        time_sort = _sort_number(time_value)
+        else:
+            time_text = not_collected
+        time_sort = (
+            _sort_number(time_value)
+            if time_value is not None
+            else _sort_text(not_collected)
+        )
 
         raw_type = _text(hotspot.get("type") or hotspot.get("kind"))
         type_label = _text(hotspot.get("type_label"))
@@ -209,7 +230,11 @@ class HotspotTable(QTableWidget):
             type_label = _TYPE_LABELS.get(raw_type, raw_type)
         if not type_label:
             type_label = _text(hotspot.get("label"))
-        type_display = i18n.translate_text(type_label)
+        type_display = (
+            i18n.translate_text(type_label)
+            if type_label
+            else not_collected
+        )
 
         instance = ""
         for key in ("instance", "target", "name", "process", "device", "scene"):
@@ -222,44 +247,66 @@ class HotspotTable(QTableWidget):
                 instance = label
         if not instance:
             instance = _text(hotspot.get("source"))
+        instance = (
+            i18n.translate_text(instance) if instance else not_collected
+        )
 
-        primary_raw = hotspot.get("primary")
-        if primary_raw is None and "value" in hotspot:
-            primary_raw = _format_value(
+        primary_value = hotspot.get("primary")
+        primary_display = ""
+        primary_sort_source = None
+        if primary_value is not None and _text(primary_value):
+            primary_display = _text(primary_value)
+            primary_sort_source = primary_value
+        elif hotspot.get("value") is not None:
+            primary_display = _format_value(
                 hotspot.get("value"), hotspot.get("unit")
             )
-        primary = _text(primary_raw)
+            primary_sort_source = hotspot.get("value")
+        primary = (
+            i18n.translate_text(primary_display)
+            if primary_display
+            else not_collected
+        )
 
-        secondary = ""
+        secondary_display = ""
         for key in ("secondary", "secondary_metric", "detail"):
             if hotspot.get(key) not in (None, ""):
                 value = hotspot.get(key)
                 if isinstance(value, dict):
-                    secondary = ", ".join(
+                    secondary_display = ", ".join(
                         "{}: {}".format(k, v) for k, v in value.items()
                     )
                 else:
-                    secondary = _text(value)
+                    secondary_display = _text(value)
                 break
-        if not secondary and hotspot.get("threshold") is not None:
+        if not secondary_display and hotspot.get("threshold") is not None:
             threshold = _format_value(
                 hotspot.get("threshold"), hotspot.get("unit")
             )
             if threshold:
-                secondary = "{} {}".format(
+                secondary_display = "{} {}".format(
                     i18n.translate_text("阈值"), threshold
                 )
+        secondary = (
+            i18n.translate_text(secondary_display)
+            if secondary_display
+            else not_collected
+        )
 
-        risk_key = _text(hotspot.get("risk")).lower()
-        risk_text = _RISK_LABELS.get(
-            risk_key, _text(hotspot.get("risk"))
-        )
-        risk_text = i18n.translate_text(risk_text)
-        risk_sort = (
-            (0, _RISK_RANK[risk_key])
-            if risk_key in _RISK_RANK
-            else _sort_text(risk_text)
-        )
+        risk_raw = _text(hotspot.get("risk"))
+        risk_key = risk_raw.lower()
+        if not risk_raw:
+            risk_text = not_collected
+            risk_sort = _sort_text(not_collected)
+        else:
+            risk_text = i18n.translate_text(
+                _RISK_LABELS.get(risk_key, risk_raw)
+            )
+            risk_sort = (
+                (0, _RISK_RANK[risk_key])
+                if risk_key in _RISK_RANK
+                else _sort_text(risk_text)
+            )
 
         evidence = _format_evidence(hotspot.get("evidence"))
         if not evidence:
@@ -268,8 +315,14 @@ class HotspotTable(QTableWidget):
             evidence = _format_evidence(hotspot.get("path"))
         if not evidence:
             evidence = _format_evidence(hotspot.get("capture"))
+        evidence = (
+            i18n.translate_text(evidence) if evidence else not_applicable
+        )
 
-        action = _text(hotspot.get("action")) or i18n.translate_text("定位")
+        action_raw = _text(hotspot.get("action"))
+        action = (
+            i18n.translate_text(action_raw) if action_raw else not_applicable
+        )
 
         values = [
             time_text,
@@ -285,7 +338,11 @@ class HotspotTable(QTableWidget):
             time_sort,
             _sort_text(type_display),
             _sort_text(instance),
-            _sort_number(hotspot.get("value")),
+            _sort_number(
+                primary_sort_source
+                if primary_sort_source is not None
+                else primary
+            ),
             _sort_text(secondary),
             risk_sort,
             _sort_text(evidence),

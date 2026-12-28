@@ -169,15 +169,16 @@ def normalize_reference_lines(lines):
             .lower()
         )
         risk = str(item.get("risk") or item.get("severity") or "").strip().lower()
+        default_color = "#8a94a6"
+        lowered = label.strip().lower()
+        if lowered in RISK_COLORS:
+            default_color = RISK_COLORS[lowered]
+        elif risk in RISK_COLORS:
+            default_color = RISK_COLORS[risk]
         color = item.get("color")
-        if not color:
-            lowered = label.strip().lower()
-            if lowered in RISK_COLORS:
-                color = RISK_COLORS[lowered]
-            elif risk in RISK_COLORS:
-                color = RISK_COLORS[risk]
-            else:
-                color = "#8a94a6"
+        color_text = str(color) if color else ""
+        if not color_text or not QColor(color_text).isValid():
+            color_text = default_color
         vertical = orientation in ("vertical", "x", "x-axis") or (
             "x" in item and "value" not in item and "y" not in item
         )
@@ -191,7 +192,7 @@ def normalize_reference_lines(lines):
                     "x": x,
                     "value": x,
                     "label": label,
-                    "color": str(color),
+                    "color": color_text,
                     "risk": risk,
                 }
             )
@@ -207,7 +208,7 @@ def normalize_reference_lines(lines):
                     "y": y,
                     "value": y,
                     "label": label,
-                    "color": str(color),
+                    "color": color_text,
                     "risk": risk,
                 }
             )
@@ -258,7 +259,7 @@ def normalize_annotations(points):
     if not isinstance(points, (list, tuple)):
         return []
     result = []
-    for index, item in enumerate(points):
+    for item in points:
         if not isinstance(item, dict):
             continue
         x = _finite(item.get("x"))
@@ -269,10 +270,9 @@ def normalize_annotations(points):
         y = _finite(item.get("y"))
         if y is None:
             y = _finite(item.get("value"))
-        if y is None:
+        # A point without finite x/y cannot be placed on the time axis.
+        if x is None or y is None:
             continue
-        if x is None:
-            x = float(index)
         label = item.get("label")
         if label is None or not str(label).strip():
             label = item.get("type") or item.get("name") or ""
@@ -282,9 +282,11 @@ def normalize_annotations(points):
             .strip()
             .lower()
         )
+        default_color = RISK_COLORS.get(risk, "#d63384")
         color = item.get("color")
-        if not color:
-            color = RISK_COLORS.get(risk, "#d63384")
+        color_text = str(color) if color else ""
+        if not color_text or not QColor(color_text).isValid():
+            color_text = default_color
         tooltip = _annotation_tooltip(item, label, risk, x, y)
         result.append(
             {
@@ -292,7 +294,7 @@ def normalize_annotations(points):
                 "y": y,
                 "label": label,
                 "risk": risk,
-                "color": str(color),
+                "color": color_text,
                 "tooltip": tooltip,
                 "raw": item,
             }
@@ -355,6 +357,7 @@ class LineChartWidget(QWidget):
             merged.setdefault("x", point["x"])
             merged.setdefault("y", point["y"])
             merged.setdefault("label", point["label"])
+            merged["color"] = point["color"]
             result.append(merged)
         return result
 
@@ -385,6 +388,20 @@ class LineChartWidget(QWidget):
         self._geometry_dirty = True
         self.update()
 
+    def retranslate(self):
+        """Refresh annotation tooltips after a runtime language change."""
+        for point in self._annotations:
+            point["tooltip"] = _annotation_tooltip(
+                point["raw"],
+                point["label"],
+                point["risk"],
+                point["x"],
+                point["y"],
+            )
+        self._hover_annotation = -1
+        self._geometry_dirty = True
+        self.update()
+
     def clear(self):
         self.set_series([])
 
@@ -397,8 +414,6 @@ class LineChartWidget(QWidget):
             for x, y in points:
                 xs.append(x)
                 ys.append(y)
-        if not xs:
-            return None
         for line in self._reference_lines:
             if line["orientation"] == "horizontal":
                 ys.append(line["y"])
@@ -407,6 +422,12 @@ class LineChartWidget(QWidget):
         for point in self._annotations:
             xs.append(point["x"])
             ys.append(point["y"])
+        if not xs and not ys:
+            return None
+        if not xs:
+            xs = [0.0, 1.0]
+        if not ys:
+            ys = [0.0, 1.0]
         xmin, xmax = min(xs), max(xs)
         ymin, ymax = min(ys), max(ys)
         if xmin == xmax:
