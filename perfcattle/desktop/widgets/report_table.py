@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
+from perfcattle.desktop import i18n
 from perfcattle.desktop.model_utils import field as _field
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -16,6 +17,8 @@ from PySide6.QtWidgets import (
 COLUMNS = ("场景", "应用", "平台", "设备", "创建时间", "类型", "健康度", "摘要")
 SCENE_ROLE = Qt.UserRole + 1
 
+# Keep in sync with ApplicationService._REPORT_TYPE_LABELS; Task 5 owns the
+# richer report-list filtering/labels layer.
 _TYPE_LABELS = {
     "performance": "普通性能",
     "memory": "内存快照",
@@ -107,9 +110,13 @@ class ReportTable(QWidget):
                     str(_field(report, "platform", "")),
                     str(_field(report, "devices", "")),
                     str(_field(report, "ctime", "")),
-                    _TYPE_LABELS.get(report_type, report_type),
-                    _HEALTH_LABELS.get(health, health),
-                    str(_field(report, "summary", "") or ""),
+                    i18n.translate_text(
+                        _TYPE_LABELS.get(report_type, report_type)
+                    ),
+                    i18n.translate_text(_HEALTH_LABELS.get(health, health)),
+                    i18n.translate_text(
+                        str(_field(report, "summary", "") or "")
+                    ),
                 )
                 for column, value in enumerate(values):
                     item = QTableWidgetItem(value)
@@ -134,6 +141,11 @@ class ReportTable(QWidget):
         empty = self.table.rowCount() == 0
         self.table.setVisible(not empty)
         self.empty_label.setVisible(empty)
+
+    def retranslate(self):
+        """Re-render translated type/health/summary cells after language switch."""
+        if self._reports:
+            self.set_reports(self._reports)
 
     def clear(self):
         self.set_reports([])

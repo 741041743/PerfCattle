@@ -574,7 +574,23 @@ def test_report_table_type_health_summary_headers_are_translated():
     from perfcattle.desktop import i18n
 
     table = ReportTable()
+    table.set_reports([
+        ReportInfo(
+            scene="scene_a",
+            app="com.demo.game",
+            platform="Android",
+            devices="serial-1",
+            ctime="2026-01-01-10-00-00",
+            report_type="gpu_frame",
+            health="warning",
+            summary="GPU 抓帧 · 1 个捕获 · 未严格校验",
+        )
+    ])
     try:
+        assert table.table.item(0, 5).text() == "GPU 抓帧"
+        assert table.table.item(0, 6).text() == "警告"
+        assert table.table.item(0, 7).text() == "GPU 抓帧 · 1 个捕获 · 未严格校验"
+
         i18n.set_language("en")
         i18n.apply_language(table)
         headers = [
@@ -583,6 +599,11 @@ def test_report_table_type_health_summary_headers_are_translated():
         ]
         assert headers[:5] == ["Scene", "App", "Platform", "Device", "Created"]
         assert headers[5:] == ["Type", "Health", "Summary"]
+        assert table.table.item(0, 5).text() == "GPU Capture"
+        assert table.table.item(0, 6).text() == "Warning"
+        assert table.table.item(0, 7).text() == (
+            "GPU Capture · 1 capture(s) · Not strictly verified"
+        )
 
         i18n.set_language("cn")
         i18n.apply_language(table)
@@ -594,6 +615,35 @@ def test_report_table_type_health_summary_headers_are_translated():
             "场景", "应用", "平台", "设备", "创建时间",
             "类型", "健康度", "摘要",
         ]
+        assert table.table.item(0, 5).text() == "GPU 抓帧"
+        assert table.table.item(0, 6).text() == "警告"
+        assert table.table.item(0, 7).text() == "GPU 抓帧 · 1 个捕获 · 未严格校验"
+    finally:
+        i18n.set_language("cn")
+
+
+def test_report_summary_dynamic_phrases_translate_to_english():
+    from perfcattle.desktop import i18n
+
+    try:
+        i18n.set_language("en")
+        cases = {
+            "无可读报告数据": "No readable report data",
+            "普通性能 · 数据不完整": "Performance · Data incomplete",
+            "普通性能 · 覆盖率 100%": "Performance · Coverage 100%",
+            "综合抓帧 · 2 个捕获 · 已校验": (
+                "Unified Capture · 2 capture(s) · Verified"
+            ),
+            "GPU 抓帧 · 1 个捕获 · 校验失败": (
+                "GPU Capture · 1 capture(s) · Validation failed"
+            ),
+            "内存快照 · 1 个捕获 · 部分不完整": (
+                "Memory Snapshot · 1 capture(s) · Partially incomplete"
+            ),
+            "GPU 抓帧 · 未找到捕获": "GPU Capture · No capture found",
+        }
+        for source, expected in cases.items():
+            assert i18n.translate_text(source) == expected
     finally:
         i18n.set_language("cn")
 

@@ -2126,6 +2126,24 @@ def test_list_reports_does_not_load_full_logs(tmp_path, monkeypatch):
     assert reports[0].completeness["status"] == "complete"
 
 
+def test_list_reports_counts_invalid_capture_as_anomaly(tmp_path):
+    report_dir = tmp_path / "report"
+    scene_dir = _write_scene(report_dir, "scene_bad_cap")
+    # An empty capture directory is discovered as an invalid GPU capture.
+    (scene_dir / "gpu" / "bad_cap").mkdir(parents=True)
+    service, _, _, _ = make_service(tmp_path, store=_real_store(report_dir))
+
+    reports = service.list_reports()
+
+    assert len(reports) == 1
+    info = reports[0]
+    assert info.report_type == "performance"
+    assert info.health == "critical"
+    assert info.anomaly_count == 1
+    assert info.completeness["capture_validation"]["status"] == "invalid"
+    assert info.completeness["missing_count"] >= 1
+
+
 def test_load_report_populates_presentation_without_breaking_fields(tmp_path):
     report_dir = tmp_path / "report"
     _write_scene(report_dir, "scene_a")

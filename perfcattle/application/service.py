@@ -2092,6 +2092,8 @@ class PerfCattleService:
     def _report_dir(self):
         return str(self.store.report_dir)
 
+    # Keep in sync with ReportTable._TYPE_LABELS; Task 5 owns the shared
+    # report-list labels/filtering layer.
     _REPORT_TYPE_LABELS = {
         "performance": "普通性能",
         "memory": "内存快照",

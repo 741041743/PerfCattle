@@ -287,7 +287,8 @@ def test_build_presentation_performance_kpis_and_compositions():
 
     assert presentation.completeness["status"] == "complete"
     assert presentation.completeness["coverage"] == pytest.approx(1.0)
-    assert presentation.health in ("good", "warning", "critical")
+    # Sustained low FPS (1/4 below 30), high jank rate and 46°C thermal peak.
+    assert presentation.health == "critical"
     assert any(item["type"] == "jank" for item in presentation.hotspots)
     assert any(item["type"] == "slow_frame" for item in presentation.hotspots)
 
@@ -439,6 +440,42 @@ def test_string_false_capture_is_not_treated_as_valid():
     assert presentation.evidence[0]["complete"] is False
 
 
+@pytest.mark.parametrize("bad_flag", ["maybe", "0", ""])
+def test_garbage_explicit_flag_makes_capture_invalid(bad_flag):
+    assert classify_report({
+        "captures": [{"kind": "gpu", "name": "cap", "complete": bad_flag}],
+    }) == "incomplete"
+    assert classify_report({
+        "captures": [{"kind": "gpu", "name": "cap", "valid": bad_flag}],
+    }) == "incomplete"
+    presentation = build_presentation({
+        "result": {"app": "demo", "platform": "Windows", "model": "gpu"},
+        "captures": [{"kind": "gpu", "name": "cap", "complete": bad_flag}],
+    })
+    assert presentation.completeness["capture_validation"]["status"] == "invalid"
+    assert presentation.completeness["status"] == "incomplete"
+    assert presentation.health == "critical"
+
+
+def test_performance_only_invalid_capture_without_core_logs_is_incomplete():
+    report = {
+        "result": {
+            "app": "com.example",
+            "platform": "Android",
+            "model": "normal",
+        },
+        "logs": {},
+        "captures": [{"kind": "gpu", "name": "bad_cap", "complete": False}],
+    }
+    completeness = report_completeness(report)
+    assert completeness["status"] == "incomplete"
+    assert completeness["coverage"] == 0.0
+    assert completeness["missing_count"] >= 1
+    assert completeness["capture_validation"]["status"] == "invalid"
+    presentation = build_presentation(report)
+    assert presentation.health == "critical"
+
+
 def test_single_low_fps_outlier_does_not_make_report_critical():
     def _report(fps_values):
         return {
@@ -528,6 +565,79 @@ def test_health_threshold_boundaries():
     assert _state(slow_ratio=0.199) == "warning"
     assert _state(slow_ratio=0.2) == "critical"
     assert _state(status="partial") == "warning"
+
+
+def test_health_uses_unrounded_threshold_values():
+    def _healthy_report():
+        report = _performance_report()
+        report["logs"]["fps"]["fps"] = [
+            {"x": 0, "y": 60},
+            {"x": 1, "y": 60},
+        ]
+        report["logs"]["fps"]["jank"] = [{"x": 0, "y": 0}, {"x": 1, "y": 0}]
+        report["logs"]["thermal"]["thermal"]["CPU"] = [{"x": 0, "y": 38}]
+        report["logs"]["unity_stats"]["charts"] = {}
+        return report
+
+    # avg 29.999 displays as 30.0 but raw value is below 30 -> warning.
+    avg_report = _healthy_report()
+    avg_report["logs"]["fps"]["fps"] = [
+        {"x": index, "y": 30} for index in range(1000)
+    ] + [{"x": 1000, "y": 29}]
+    avg_presentation = build_presentation(avg_report)
+    avg_kpi = {
+        item["key"]: item for item in avg_presentation.kpis
+    }["fps_avg"]
+    assert avg_kpi["value"] == 30.0
+    assert avg_presentation.health == "warning"
+
+    # P1 23.999 displays as 24.0 but raw value is below 24 -> warning.
+    p1_report = _healthy_report()
+    p1_report["logs"]["fps"]["fps"] = [
+        {"x": index, "y": 60} for index in range(99)
+    ] + [{"x": 99, "y": 23.999}]
+    p1_presentation = build_presentation(p1_report)
+    p1_kpi = {item["key"]: item for item in p1_presentation.kpis}["fps_p1"]
+    assert p1_kpi["value"] == 24.0
+    assert p1_presentation.health == "warning"
+
+    # thermal 44.999 displays as 45.0 but raw value is below 45 -> good.
+    thermal_report = _healthy_report()
+    thermal_report["logs"]["thermal"]["thermal"]["CPU"] = [
+        {"x": 0, "y": 44.999}
+    ]
+    thermal_presentation = build_presentation(thermal_report)
+    thermal_kpi = {
+        item["key"]: item for item in thermal_presentation.kpis
+    }["thermal_peak"]
+    assert thermal_kpi["value"] == 45.0
+    assert thermal_presentation.health == "good"
+
+    # slow ratio 999/20000 = 0.04995 (<5%) displays rounded as 0.05 but is good.
+    ratio_report = _healthy_report()
+    ratio_report["logs"]["fps"]["fps"] = [
+        {"x": index, "y": 29} for index in range(999)
+    ] + [{"x": 999 + index, "y": 60} for index in range(19001)]
+    ratio_presentation = build_presentation(ratio_report)
+    ratio_kpi = {
+        item["key"]: item for item in ratio_presentation.kpis
+    }["fps_avg"]
+    assert ratio_kpi["detail"]["slow_ratio"] == 0.05
+    assert ratio_kpi["detail"]["slow_ratio_raw"] < 0.05
+    assert ratio_presentation.health == "good"
+
+
+def test_huge_integer_values_are_dropped_without_overflow():
+    report = _performance_report()
+    report["logs"]["fps"]["fps"] = [{"x": 0, "y": 10 ** 400}]
+    report["logs"]["fps"]["jank"] = []
+    presentation = build_presentation(report)
+    kpis = {item["key"]: item for item in presentation.kpis}
+    assert kpis["fps_avg"]["value"] is None
+    assert kpis["fps_avg"]["status"] == "not_collected"
+    assert kpis["fps_p1"]["value"] is None
+    assert kpis["fps_p1"]["status"] == "not_collected"
+    assert presentation.completeness["status"] == "partial"
 
 
 def test_non_finite_values_never_enter_presentation_json():

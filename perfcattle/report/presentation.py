@@ -109,17 +109,25 @@ def _sub_list(value):
     return list(value) if isinstance(value, (list, tuple)) else []
 
 
+def _finite(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _as_float(value):
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        number = float(value)
-    else:
-        try:
-            number = float(str(value).strip())
-        except (TypeError, ValueError):
-            return None
-    return number if math.isfinite(number) else None
+        return _finite(value)
+    try:
+        return _finite(float(str(value).strip()))
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _as_text(value):
@@ -223,7 +231,7 @@ def _p95(values):
 
 
 def _low1(values):
-    """Average of the slowest/lowest 1% values (FPS 1% low)."""
+    """Raw average of the slowest/lowest 1% values (FPS 1% low)."""
     if not values:
         return None
     count = max(1, int(math.ceil(len(values) * 0.01)))
@@ -231,17 +239,12 @@ def _low1(values):
     total = _safe_sum(ordered[:count])
     if total is None:
         return None
-    return _round(total / float(count))
+    return _finite(total / float(count))
 
 
 def _round(value, digits=2):
-    if value is None:
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(number):
+    number = _finite(value)
+    if number is None:
         return None
     try:
         rounded = round(number, digits)
@@ -319,7 +322,18 @@ def _captures(data):
     return [item for item in _sub_list(data.get("captures")) if isinstance(item, dict)]
 
 
+def _explicit_flag_invalid(capture, key):
+    """A present flag field that cannot be strictly normalised is invalid."""
+    if key not in capture:
+        return False
+    return _flag(capture.get(key)) is None
+
+
 def _capture_invalid(capture):
+    if _explicit_flag_invalid(capture, "valid") or _explicit_flag_invalid(
+        capture, "complete"
+    ):
+        return True
     if _flag(capture.get("valid")) is False:
         return True
     if _flag(capture.get("complete")) is False:
@@ -330,15 +344,9 @@ def _capture_invalid(capture):
 
 
 def _capture_is_usable(capture):
-    if _capture_invalid(capture):
-        return False
-    complete = _flag(capture.get("complete"))
-    valid = _flag(capture.get("valid"))
-    if complete is True or valid is True:
-        return True
-    # Entries produced by ``load_report`` (kind=frame/memory) and unified
-    # indexes do not carry a ``complete`` flag; their presence is enough.
-    return True
+    # Legacy entries without a flag field are usable; explicit invalid/garbage
+    # flags are rejected by _capture_invalid().
+    return not _capture_invalid(capture)
 
 
 def _has_performance_data(result, metadata):
@@ -630,7 +638,12 @@ def _performance_completeness(data):
         coverage = _round(
             (len(present_core) + valid_captures) / float(expected_count), 4
         )
-        status = "complete" if not missing else "partial"
+        if coverage == 0:
+            status = "incomplete"
+        elif not missing:
+            status = "complete"
+        else:
+            status = "partial"
     return {
         "status": status,
         "report_type": "performance",
@@ -751,11 +764,11 @@ def _series_stats(points):
         }
     return {
         "count": len(values),
-        "avg": _round(_mean(values)),
-        "min": _round(min(values)),
-        "max": _round(max(values)),
-        "p50": _round(_percentile(values, 0.50)),
-        "p95": _round(_percentile(values, 0.95)),
+        "avg": _mean(values),
+        "min": _finite(min(values)),
+        "max": _finite(max(values)),
+        "p50": _finite(_percentile(values, 0.50)),
+        "p95": _finite(_percentile(values, 0.95)),
         "p1": _low1(values),
     }
 
@@ -815,7 +828,7 @@ def _performance_metrics(series):
         else None
     )
     slow_ratio = (
-        _round(slow_count / float(len(fps_values)), 4)
+        _finite(slow_count / float(len(fps_values)))
         if slow_count is not None and fps_values
         else None
     )
@@ -864,7 +877,7 @@ def _performance_metrics(series):
             if thermal_peak is None or value > thermal_peak:
                 thermal_peak = value
                 thermal_source = sensor
-    thermal_peak = _round(thermal_peak) if thermal_peak is not None else None
+    thermal_peak = _finite(thermal_peak)
     return {
         "fps": fps_stats,
         "fps_slow_count": slow_count,
@@ -901,19 +914,36 @@ def _performance_kpis(metrics, completeness):
     fps = metrics["fps"]
     fps_detail = {}
     if fps["p50"] is not None:
-        fps_detail["p50"] = fps["p50"]
+        fps_detail["p50"] = _round(fps["p50"])
     if fps["p95"] is not None:
-        fps_detail["p95"] = fps["p95"]
+        fps_detail["p95"] = _round(fps["p95"])
+    if fps["avg"] is not None:
+        fps_detail["raw_value"] = fps["avg"]
     if metrics["fps_slow_count"] is not None:
         fps_detail["slow_samples"] = metrics["fps_slow_count"]
-        fps_detail["slow_ratio"] = metrics["fps_slow_ratio"]
+        fps_detail["slow_ratio"] = _round(metrics["fps_slow_ratio"], 4)
+        fps_detail["slow_ratio_raw"] = metrics["fps_slow_ratio"]
+    p1_detail = (
+        {"raw_value": fps["p1"]} if fps["p1"] is not None else None
+    )
+    thermal_detail = None
+    if metrics["thermal_source"]:
+        thermal_detail = {"source": metrics["thermal_source"]}
+    if metrics["thermal_peak"] is not None:
+        thermal_detail = dict(thermal_detail or {})
+        thermal_detail["raw_value"] = metrics["thermal_peak"]
     duration = completeness.get("duration")
     return [
         _kpi("duration", "采集时长", duration, "s"),
         _kpi("sample_count", "样本数", completeness.get("sample_count"), "个"),
         _kpi("coverage", "覆盖率", completeness.get("coverage"), "ratio"),
-        _kpi("fps_avg", "平均 FPS", fps["avg"], "fps", fps_detail or None),
-        _kpi("fps_p1", "FPS 1% Low", fps["p1"], "fps"),
+        _kpi(
+            "fps_avg", "平均 FPS", _round(fps["avg"]), "fps",
+            fps_detail or None,
+        ),
+        _kpi(
+            "fps_p1", "FPS 1% Low", _round(fps["p1"]), "fps", p1_detail
+        ),
         _kpi("jank_count", "Jank 次数", metrics["jank_count"], "次"),
         _kpi(
             "cpu_p95", "CPU P95", metrics["cpu_p95"], metrics["cpu_unit"],
@@ -927,9 +957,8 @@ def _performance_kpis(metrics, completeness):
         _kpi("memory_peak", "内存峰值", metrics["memory_peak"], "MB"),
         _kpi("memory_growth", "内存增长", metrics["memory_growth"], "MB"),
         _kpi(
-            "thermal_peak", "温度峰值", metrics["thermal_peak"], "°C",
-            {"source": metrics["thermal_source"]}
-            if metrics["thermal_source"] else None,
+            "thermal_peak", "温度峰值", _round(metrics["thermal_peak"]), "°C",
+            thermal_detail,
         ),
     ]
 
@@ -1300,7 +1329,9 @@ def _kpi_value_map(kpis):
 def _slow_fps_ratio(data, values, hotspots):
     entries = _kpi_entries(data.get("kpis"))
     fps_detail = _sub_dict(entries.get("fps_avg", {}).get("detail"))
-    ratio = _as_float(fps_detail.get("slow_ratio"))
+    ratio = _as_float(fps_detail.get("slow_ratio_raw"))
+    if ratio is None:
+        ratio = _as_float(fps_detail.get("slow_ratio"))
     if ratio is None:
         ratio = _as_float(data.get("slow_ratio"))
     if ratio is None and "slow_samples" in fps_detail:
@@ -1372,6 +1403,17 @@ def health_state(presentation_data) -> str:
             warning = True
 
     values = _kpi_value_map(kpis)
+    entries = _kpi_entries(kpis)
+
+    def _raw_value(key):
+        entry = entries.get(key) or {}
+        detail = _sub_dict(entry.get("detail"))
+        if "raw_value" in detail:
+            raw = _as_float(detail.get("raw_value"))
+            if raw is not None:
+                return raw
+        return values.get(key)
+
     for key in (
         "fps_avg",
         "fps_p1",
@@ -1386,13 +1428,13 @@ def health_state(presentation_data) -> str:
             direct = _as_float(data.get(key))
             if direct is not None:
                 values[key] = direct
-    fps_avg = values.get("fps_avg")
+    fps_avg = _raw_value("fps_avg")
     if fps_avg is not None:
         if fps_avg < FPS_CRITICAL:
             critical = True
         elif fps_avg < FPS_WARNING:
             warning = True
-    fps_p1 = values.get("fps_p1")
+    fps_p1 = _raw_value("fps_p1")
     if fps_p1 is not None:
         if fps_p1 < FPS_P1_CRITICAL:
             critical = True
@@ -1421,7 +1463,7 @@ def health_state(presentation_data) -> str:
             critical = True
         elif finite_rate > JANK_RATE_WARNING:
             warning = True
-    thermal_peak = values.get("thermal_peak")
+    thermal_peak = _raw_value("thermal_peak")
     if thermal_peak is not None:
         if thermal_peak >= THERMAL_CRITICAL:
             critical = True
