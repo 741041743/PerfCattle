@@ -2144,7 +2144,7 @@ class PerfCattleService:
                 logger.debug("list unified captures for summary failed: %s", exc)
         return captures
 
-    def _report_summary_text(self, report_type, health, completeness):
+    def _report_summary_text(self, report_type, completeness):
         label = self._REPORT_TYPE_LABELS.get(report_type, report_type or "报告")
         if report_type == "incomplete":
             return "无可读报告数据"
@@ -2212,7 +2212,7 @@ class PerfCattleService:
             "anomaly_count": anomaly_count,
             "completeness": completeness,
             "summary": self._report_summary_text(
-                report_type, health, completeness
+                report_type, completeness
             ),
         }
 

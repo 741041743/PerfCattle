@@ -570,6 +570,34 @@ def test_report_table_populates_selection_activation_and_preserves_selection():
     assert table.selected_scene() is None
 
 
+def test_report_table_type_health_summary_headers_are_translated():
+    from perfcattle.desktop import i18n
+
+    table = ReportTable()
+    try:
+        i18n.set_language("en")
+        i18n.apply_language(table)
+        headers = [
+            table.table.horizontalHeaderItem(col).text()
+            for col in range(table.columnCount())
+        ]
+        assert headers[:5] == ["Scene", "App", "Platform", "Device", "Created"]
+        assert headers[5:] == ["Type", "Health", "Summary"]
+
+        i18n.set_language("cn")
+        i18n.apply_language(table)
+        headers = [
+            table.table.horizontalHeaderItem(col).text()
+            for col in range(table.columnCount())
+        ]
+        assert headers == [
+            "场景", "应用", "平台", "设备", "创建时间",
+            "类型", "健康度", "摘要",
+        ]
+    finally:
+        i18n.set_language("cn")
+
+
 # -------------------------------------------------------------- reports page
 
 

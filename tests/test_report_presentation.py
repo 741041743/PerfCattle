@@ -361,6 +361,10 @@ def test_capture_report_completeness_and_health():
     })
     assert invalid.report_type == "gpu_frame"
     assert invalid.completeness["capture_validation"]["status"] == "invalid"
+    assert invalid.completeness["status"] == "incomplete"
+    assert invalid.completeness["coverage"] == 0.0
+    assert invalid.completeness["missing_count"] == 1
+    assert invalid.completeness["missing"] == ["cap"]
     assert invalid.health == "critical"
 
     unverified = build_presentation({
@@ -373,8 +377,213 @@ def test_capture_report_completeness_and_health():
     })
     assert unverified.report_type == "unified_frame"
     assert unverified.completeness["capture_validation"]["status"] == "unverified"
+    assert unverified.completeness["status"] == "complete"
+    assert unverified.completeness["coverage"] == 1.0
+    assert unverified.completeness["missing_count"] == 0
     assert unverified.health == "warning"
     assert unverified.recommendations
+
+
+def test_mixed_valid_and_invalid_captures_use_valid_coverage():
+    presentation = build_presentation({
+        "result": {"app": "demo", "platform": "Windows", "model": "gpu"},
+        "captures": [
+            {"kind": "gpu", "name": "good_cap", "complete": True},
+            {"kind": "gpu", "name": "bad_cap", "complete": False},
+        ],
+    })
+    assert presentation.report_type == "gpu_frame"
+    completeness = presentation.completeness
+    assert completeness["coverage"] == pytest.approx(0.5)
+    assert completeness["status"] == "partial"
+    assert completeness["missing_count"] == 1
+    assert completeness["missing"] == ["bad_cap"]
+    assert completeness["capture_validation"]["status"] == "partial"
+    assert completeness["capture_validation"]["invalid"] == 1
+    assert presentation.health == "warning"
+
+
+def test_performance_report_with_invalid_capture_counts_it():
+    report = _performance_report()
+    report["captures"] = [
+        {"kind": "gpu", "name": "bad_cap", "complete": False}
+    ]
+    presentation = build_presentation(report)
+    assert presentation.report_type == "performance"
+    validation = presentation.completeness["capture_validation"]
+    assert validation["status"] == "invalid"
+    assert validation["invalid"] == 1
+    assert presentation.completeness["missing_count"] >= 1
+    assert "bad_cap" in presentation.completeness["missing"]
+    assert presentation.completeness["status"] == "partial"
+    assert presentation.health == "critical"
+    assert any(
+        item.get("kind") == "gpu"
+        and item.get("name") == "bad_cap"
+        and item.get("status") == "incomplete"
+        for item in presentation.evidence
+    )
+
+
+def test_string_false_capture_is_not_treated_as_valid():
+    assert classify_report({
+        "captures": [{"kind": "gpu", "name": "cap", "complete": "False"}],
+    }) == "incomplete"
+    presentation = build_presentation({
+        "result": {"app": "demo", "platform": "Windows", "model": "gpu"},
+        "captures": [{"kind": "gpu", "name": "cap", "complete": "False"}],
+    })
+    validation = presentation.completeness["capture_validation"]
+    assert validation["status"] == "invalid"
+    assert presentation.health == "critical"
+    assert presentation.evidence[0]["complete"] is False
+
+
+def test_single_low_fps_outlier_does_not_make_report_critical():
+    def _report(fps_values):
+        return {
+            "result": {
+                "app": "com.example",
+                "platform": "Android",
+                "model": "normal",
+                "ctime": "2026-01-01-10-00-00",
+            },
+            "logs": {
+                "fps": {
+                    "status": 1,
+                    "fps": [
+                        {"x": index, "y": value}
+                        for index, value in enumerate(fps_values)
+                    ],
+                    "jank": [{"x": 0, "y": 0}],
+                },
+                "cpu": {
+                    "status": 1,
+                    "cpuAppData": [{"x": 0, "y": 10}],
+                },
+                "mem": {
+                    "status": 1,
+                    "memTotalData": [{"x": 0, "y": 100}],
+                },
+            },
+            "captures": [],
+        }
+
+    outlier = build_presentation(_report([60] * 1000 + [19]))
+    assert outlier.health == "good"
+    assert [
+        item for item in outlier.hotspots if item["type"] == "slow_frame"
+    ] and len([
+        item for item in outlier.hotspots if item["type"] == "slow_frame"
+    ]) == 1
+
+    sustained = build_presentation(_report([60] * 70 + [19] * 30))
+    assert sustained.health == "critical"
+
+
+def test_health_threshold_boundaries():
+    def _state(**values):
+        kpis = [
+            {"key": key, "value": value, "unit": "", "status": "ok"}
+            for key, value in values.items()
+            if key in {
+                "fps_avg", "fps_p1", "jank_count", "duration",
+                "thermal_peak", "coverage", "sample_count",
+            }
+        ]
+        data = {
+            "report_type": "performance",
+            "kpis": kpis,
+            "hotspots": [],
+            "completeness": {
+                "status": "complete",
+                "coverage": values.get("coverage", 1.0),
+                "capture_validation": {"status": "not_applicable"},
+            },
+        }
+        for key in ("slow_ratio", "sample_count", "fps_avg", "fps_p1",
+                    "jank_count", "thermal_peak", "coverage", "duration"):
+            if key in values:
+                data[key] = values[key]
+        if "status" in values:
+            data["completeness"]["status"] = values["status"]
+        return health_state(data)
+
+    assert _state(fps_avg=30) == "good"
+    assert _state(fps_avg=29.99) == "warning"
+    assert _state(fps_avg=20) == "warning"
+    assert _state(fps_avg=19.99) == "critical"
+    assert _state(fps_p1=24) == "good"
+    assert _state(fps_p1=23.99) == "warning"
+    assert _state(fps_p1=15) == "warning"
+    assert _state(fps_p1=14.99) == "critical"
+    assert _state(thermal_peak=44.99) == "good"
+    assert _state(thermal_peak=45) == "warning"
+    assert _state(thermal_peak=49.99) == "warning"
+    assert _state(thermal_peak=50) == "critical"
+    assert _state(coverage=0.5) == "good"
+    assert _state(coverage=0.49) == "warning"
+    assert _state(slow_ratio=0.049) == "good"
+    assert _state(slow_ratio=0.05) == "warning"
+    assert _state(slow_ratio=0.199) == "warning"
+    assert _state(slow_ratio=0.2) == "critical"
+    assert _state(status="partial") == "warning"
+
+
+def test_non_finite_values_never_enter_presentation_json():
+    from dataclasses import asdict
+    import json
+
+    report = _performance_report()
+    report["logs"]["fps"]["fps"].extend([
+        {"x": 4, "y": float("nan")},
+        {"x": 5, "y": float("inf")},
+    ])
+    report["logs"]["flow"]["upFlow"] = [
+        {"x": 0, "y": 1e308},
+        {"x": 1, "y": 1e308},
+    ]
+    report["logs"]["flow"]["downFlow"] = [{"x": 0, "y": float("nan")}]
+    report["logs"]["gpu"]["gpu"] = [{"x": 0, "y": float("inf")}]
+    report["logs"]["thermal"]["thermal"]["CPU"] = [
+        {"x": 0, "y": float("nan")},
+    ]
+
+    presentation = build_presentation(report)
+    payload = asdict(presentation)
+    json.dumps(payload, allow_nan=False)
+    assert presentation.compositions["network"]["status"] == "not_collected"
+    assert presentation.compositions["network"]["items"] == []
+    kpis = {item["key"]: item for item in presentation.kpis}
+    assert kpis["fps_avg"]["value"] == pytest.approx(51.5, abs=0.01)
+    assert kpis["sample_count"]["value"] == 4
+
+
+def test_lightweight_log_files_do_not_turn_every_root_file_into_evidence():
+    presentation = build_presentation({
+        "result": {
+            "app": "com.example",
+            "platform": "Android",
+            "model": "normal",
+        },
+        "log_files": [
+            "result.json",
+            "cpu_app.log",
+            "mem_total.log",
+            "fps.log",
+            "notes.txt",
+            "video.mp4",
+        ],
+        "captures": [],
+    })
+    log_names = {
+        item["name"]
+        for item in presentation.evidence
+        if item["kind"] == "log"
+    }
+    assert log_names == {"cpu_app.log", "mem_total.log", "fps.log"}
+    assert presentation.report_type == "performance"
+    assert presentation.completeness["status"] == "complete"
 
 
 def test_memory_and_unity_presentations_have_evidence_and_no_fake_zero():

@@ -37,6 +37,10 @@ FPS_WARNING = 30.0
 FPS_CRITICAL = 20.0
 FPS_P1_WARNING = 24.0
 FPS_P1_CRITICAL = 15.0
+# Low-FPS sample ratio across the FPS samples, so a single outlier in a long
+# capture does not dominate the report health.
+SLOW_FPS_RATIO_WARNING = 0.05
+SLOW_FPS_RATIO_CRITICAL = 0.20
 THERMAL_WARNING = 45.0
 THERMAL_CRITICAL = 50.0
 JANK_RATE_WARNING = 0.0  # any jank is a warning
@@ -126,6 +130,30 @@ def _as_text(value):
     return str(value).strip()
 
 
+def _flag(value):
+    """Strictly normalise a boolean-ish flag; unknown/garbage -> ``None``.
+
+    Only real booleans (and numeric 0/1) plus explicit ``"true"``/``"false"``
+    strings are recognised.  In particular a non-empty string such as
+    ``"maybe"`` or ``"enabled"`` is never truthy.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if value == 0:
+            return False
+        if value == 1:
+            return True
+        return None
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered == "true":
+            return True
+        if lowered == "false":
+            return False
+    return None
+
+
 def _point_pairs(value):
     """Normalise a log series to finite ``[(x, y), ...]`` float pairs."""
     if not isinstance(value, (list, tuple)):
@@ -156,7 +184,24 @@ def _values(points):
 def _mean(values):
     if not values:
         return None
-    return sum(values) / float(len(values))
+    try:
+        result = sum(values) / float(len(values))
+    except (OverflowError, ValueError, TypeError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _safe_sum(values):
+    if not values:
+        return None
+    try:
+        total = sum(values)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    if isinstance(total, bool) or not isinstance(total, (int, float)):
+        return None
+    number = float(total)
+    return number if math.isfinite(number) else None
 
 
 def _percentile(values, ratio):
@@ -164,17 +209,17 @@ def _percentile(values, ratio):
         return None
     ordered = sorted(values)
     if len(ordered) == 1:
-        return ordered[0]
+        return ordered[0] if math.isfinite(ordered[0]) else None
     position = (len(ordered) - 1) * ratio
     lower = int(position)
     upper = min(lower + 1, len(ordered) - 1)
     weight = position - lower
-    return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
+    result = ordered[lower] * (1.0 - weight) + ordered[upper] * weight
+    return result if math.isfinite(result) else None
 
 
 def _p95(values):
-    value = _percentile(values, 0.95)
-    return None if value is None else round(value, 2)
+    return _round(_percentile(values, 0.95))
 
 
 def _low1(values):
@@ -183,13 +228,26 @@ def _low1(values):
         return None
     count = max(1, int(math.ceil(len(values) * 0.01)))
     ordered = sorted(values)
-    return round(sum(ordered[:count]) / float(count), 2)
+    total = _safe_sum(ordered[:count])
+    if total is None:
+        return None
+    return _round(total / float(count))
 
 
 def _round(value, digits=2):
     if value is None:
         return None
-    return round(float(value), digits)
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number):
+        return None
+    try:
+        rounded = round(number, digits)
+    except (OverflowError, ValueError):
+        return None
+    return rounded if math.isfinite(rounded) else None
 
 
 def _iter_point_lists(value, depth=0):
@@ -240,7 +298,7 @@ def _capture_group(capture):
     if (
         capture.get("sync_status")
         or isinstance(capture.get("sync"), dict)
-        or capture.get("strict") is True
+        or _flag(capture.get("strict")) is True
     ):
         return "unified_frame"
     return ""
@@ -252,7 +310,7 @@ def _sync_status(capture):
         sync = capture.get("sync")
         if isinstance(sync, dict):
             status = _as_text(sync.get("status")).lower()
-    if not status and capture.get("strict") is True:
+    if not status and _flag(capture.get("strict")) is True:
         status = "strict"
     return status
 
@@ -261,10 +319,22 @@ def _captures(data):
     return [item for item in _sub_list(data.get("captures")) if isinstance(item, dict)]
 
 
+def _capture_invalid(capture):
+    if _flag(capture.get("valid")) is False:
+        return True
+    if _flag(capture.get("complete")) is False:
+        return True
+    if _sync_status(capture) in ("failed", "invalid", "error"):
+        return True
+    return False
+
+
 def _capture_is_usable(capture):
-    if capture.get("complete") is False or capture.get("valid") is False:
+    if _capture_invalid(capture):
         return False
-    if capture.get("complete") is True or capture.get("valid") is True:
+    complete = _flag(capture.get("complete"))
+    valid = _flag(capture.get("valid"))
+    if complete is True or valid is True:
         return True
     # Entries produced by ``load_report`` (kind=frame/memory) and unified
     # indexes do not carry a ``complete`` flag; their presence is enough.
@@ -291,7 +361,9 @@ def _has_performance_data(result, metadata):
         ):
             value = based.get(key)
             if key == "video":
-                if value not in (None, "", 0, False):
+                if _flag(value) is False:
+                    continue
+                if value not in (None, "", 0):
                     return True
                 continue
             if value is None or isinstance(value, bool):
@@ -407,6 +479,18 @@ def _channel_has_points(logs, channel):
     return False
 
 
+def _is_known_log_filename(name):
+    lowered = _as_text(name).lower()
+    if lowered.endswith(".log"):
+        return True
+    return lowered in (
+        "pre_net.json",
+        "end_net.json",
+        "init_thermal_temp.json",
+        "current_thermal_temp.json",
+    )
+
+
 def _log_files_channels(names):
     lowered = [_as_text(name).lower() for name in names]
     channels = {channel: False for channel in CORE_CHANNELS + OPTIONAL_CHANNELS}
@@ -437,23 +521,26 @@ def _sample_count(logs):
     return longest if longest > 0 else None
 
 
-def _duration(data, logs):
+def _duration(data, logs=None):
     time_range = _sub_dict(data.get("time_range"))
     start = _as_float(time_range.get("min"))
     end = _as_float(time_range.get("max"))
     if start is not None and end is not None and end > start:
         return _round(end - start, 3)
     xs = []
-    for points in _iter_point_lists(logs):
+    for points in _iter_point_lists(_sub_dict(logs)):
         xs.extend(x for x, _y in points)
     if xs:
-        span = max(xs) - min(xs)
-        if end is not None and start is not None and end > start:
-            return _round(end - start, 3)
-        return _round(max(span, 0.0), 3)
-    if start is not None and end is not None and end > start:
-        return _round(end - start, 3)
+        return _round(max(max(xs) - min(xs), 0.0), 3)
     return None
+
+
+def _invalid_capture_names(entries):
+    names = []
+    for entry in entries:
+        if _capture_invalid(entry):
+            names.append(_as_text(entry.get("name")) or "capture")
+    return names
 
 
 def _capture_validation(entries, report_type):
@@ -467,7 +554,7 @@ def _capture_validation(entries, report_type):
         "verified": 0,
         "sync_statuses": [],
     }
-    if report_type == "performance":
+    if report_type == "performance" and total == 0:
         validation["status"] = "not_applicable"
         return validation
     if total == 0:
@@ -480,10 +567,7 @@ def _capture_validation(entries, report_type):
         status = _sync_status(entry)
         if status:
             sync_statuses.append(status)
-        if status in ("failed", "invalid", "error"):
-            invalid += 1
-            continue
-        if entry.get("valid") is False or entry.get("complete") is False:
+        if _capture_invalid(entry):
             invalid += 1
             continue
         if report_type == "unified_frame":
@@ -525,33 +609,40 @@ def _performance_completeness(data):
         channels = {
             channel: False for channel in CORE_CHANNELS + OPTIONAL_CHANNELS
         }
+    all_captures = _captures(data)
+    validation = _capture_validation(all_captures, "performance")
+    invalid_captures = _invalid_capture_names(all_captures)
     present_core = [channel for channel in CORE_CHANNELS if channels[channel]]
-    missing = [channel for channel in CORE_CHANNELS if not channels[channel]]
+    missing_core = [channel for channel in CORE_CHANNELS if not channels[channel]]
     optional_missing = [
         channel for channel in OPTIONAL_CHANNELS if not channels[channel]
     ]
+    missing = missing_core + invalid_captures
     sample_count = _sample_count(logs) if has_points else None
     duration = _duration(data, logs) if has_points else None
-    any_present = any(channels.values())
+    any_present = any(channels.values()) or bool(all_captures)
+    valid_captures = int(validation.get("complete") or 0)
+    expected_count = len(CORE_CHANNELS) + len(all_captures)
     if not any_present:
         status = "incomplete"
         coverage = None
     else:
-        coverage = _round(len(present_core) / float(len(CORE_CHANNELS)), 4)
+        coverage = _round(
+            (len(present_core) + valid_captures) / float(expected_count), 4
+        )
         status = "complete" if not missing else "partial"
-    validation = _capture_validation(_captures(data), "performance")
     return {
         "status": status,
         "report_type": "performance",
         "duration": duration,
         "sample_count": sample_count,
-        "expected_count": len(CORE_CHANNELS),
+        "expected_count": expected_count,
         "missing_count": len(missing),
         "coverage": coverage,
         "missing": missing,
         "optional_missing": optional_missing,
         "channels": channels,
-        "capture_count": len(_captures(data)),
+        "capture_count": len(all_captures),
         "capture_validation": validation,
     }
 
@@ -569,20 +660,19 @@ def _capture_completeness(data, report_type):
         missing_count = 1
         expected_count = 1
     else:
-        for entry in entries:
-            if entry.get("valid") is False or entry.get("complete") is False:
-                name = _as_text(entry.get("name")) or "capture"
-                missing.append(name)
-                continue
-            if _sync_status(entry) in ("failed", "invalid", "error"):
-                missing.append(_as_text(entry.get("name")) or "capture")
+        missing = _invalid_capture_names(entries)
         valid = total - len(missing)
         coverage = _round(valid / float(total), 4)
-        status = "complete" if validation["status"] == "ok" else "partial"
+        if valid == 0:
+            status = "incomplete"
+        elif valid < total:
+            status = "partial"
+        else:
+            status = "complete"
         sample_count = total
         missing_count = len(missing)
         expected_count = total
-    duration = _duration(data, {})
+    duration = _duration(data)
     return {
         "status": status,
         "report_type": report_type,
@@ -634,7 +724,13 @@ def report_completeness(report) -> dict:
 def _sum_series(first, second):
     if first and second:
         second_map = {x: y for x, y in second}
-        common = [(x, y + second_map[x]) for x, y in first if x in second_map]
+        common = []
+        for x, y in first:
+            if x not in second_map:
+                continue
+            total = y + second_map[x]
+            if math.isfinite(total):
+                common.append((x, total))
         if common:
             return common
         return list(first)
@@ -710,8 +806,19 @@ def _safe_series_delta(points):
     return _round(ordered[-1][1] - ordered[0][1])
 
 
-def _performance_metrics(series, completeness):
+def _performance_metrics(series):
     fps_stats = _series_stats(series["fps"])
+    fps_values = _values(series["fps"])
+    slow_count = (
+        sum(1 for value in fps_values if value < FPS_WARNING)
+        if fps_values
+        else None
+    )
+    slow_ratio = (
+        _round(slow_count / float(len(fps_values)), 4)
+        if slow_count is not None and fps_values
+        else None
+    )
     cpu_usage = _sum_series(series["cpu_app"], series["cpu_sys"])
     if series["cpu_frame_ms"]:
         cpu_p95 = _p95(_values(series["cpu_frame_ms"]))
@@ -744,7 +851,9 @@ def _performance_metrics(series, completeness):
     )
     jank_count = None
     if series["jank"]:
-        jank_count = int(round(sum(_values(series["jank"]))))
+        jank_total = _safe_sum(_values(series["jank"]))
+        if jank_total is not None:
+            jank_count = int(round(jank_total))
     mem_total = series["mem_total"]
     memory_peak = _round(max(_values(mem_total))) if mem_total else None
     memory_growth = _safe_series_delta(mem_total)
@@ -758,6 +867,8 @@ def _performance_metrics(series, completeness):
     thermal_peak = _round(thermal_peak) if thermal_peak is not None else None
     return {
         "fps": fps_stats,
+        "fps_slow_count": slow_count,
+        "fps_slow_ratio": slow_ratio,
         "cpu_p95": cpu_p95,
         "cpu_unit": cpu_unit,
         "cpu_source": cpu_source,
@@ -793,6 +904,9 @@ def _performance_kpis(metrics, completeness):
         fps_detail["p50"] = fps["p50"]
     if fps["p95"] is not None:
         fps_detail["p95"] = fps["p95"]
+    if metrics["fps_slow_count"] is not None:
+        fps_detail["slow_samples"] = metrics["fps_slow_count"]
+        fps_detail["slow_ratio"] = metrics["fps_slow_ratio"]
     duration = completeness.get("duration")
     return [
         _kpi("duration", "采集时长", duration, "s"),
@@ -828,7 +942,16 @@ def _composition(status, items):
 
 
 def _composition_item(key, label, value, unit=""):
-    return {"key": key, "label": label, "value": _round(value), "unit": unit}
+    rounded = _round(value)
+    if rounded is None:
+        return None
+    return {"key": key, "label": label, "value": rounded, "unit": unit}
+
+
+def _add_composition_item(items, key, label, value, unit=""):
+    item = _composition_item(key, label, value, unit)
+    if item is not None:
+        items.append(item)
 
 
 def _empty_compositions():
@@ -845,62 +968,67 @@ def _performance_compositions(series):
     cpu_items = []
     cpu_app_avg = _mean(_values(series["cpu_app"]))
     cpu_sys_avg = _mean(_values(series["cpu_sys"]))
-    if cpu_app_avg is not None:
-        cpu_items.append(_composition_item("app", "CPU App", cpu_app_avg, "%"))
-    if cpu_sys_avg is not None:
-        cpu_items.append(
-            _composition_item("system", "CPU System", cpu_sys_avg, "%")
-        )
+    _add_composition_item(cpu_items, "app", "CPU App", cpu_app_avg, "%")
+    _add_composition_item(cpu_items, "system", "CPU System", cpu_sys_avg, "%")
     if cpu_items:
         compositions["cpu"] = _composition("ok", cpu_items)
 
     memory_items = []
     for key, points in series["mem_detail"].items():
         average = _mean(_values(points))
-        if average is not None:
-            memory_items.append(
-                _composition_item(
-                    key, _MEMORY_LABELS.get(key, key), average, "MB"
-                )
-            )
+        _add_composition_item(
+            memory_items, key, _MEMORY_LABELS.get(key, key), average, "MB"
+        )
     if not memory_items:
         total_avg = _mean(_values(series["mem_total"]))
         swap_avg = _mean(_values(series["mem_swap"]))
-        if total_avg is not None:
-            memory_items.append(
-                _composition_item("total", "内存总量", total_avg, "MB")
-            )
-        if swap_avg is not None:
-            memory_items.append(
-                _composition_item("swap", "Swap", swap_avg, "MB")
-            )
+        _add_composition_item(
+            memory_items, "total", "内存总量", total_avg, "MB"
+        )
+        _add_composition_item(memory_items, "swap", "Swap", swap_avg, "MB")
     if memory_items:
         compositions["memory"] = _composition("ok", memory_items)
 
     network_items = []
-    up_total = sum(_values(series["flow_up"])) if series["flow_up"] else None
-    down_total = sum(_values(series["flow_down"])) if series["flow_down"] else None
+    up_total = (
+        _safe_sum(_values(series["flow_up"]))
+        if series["flow_up"]
+        else None
+    )
+    down_total = (
+        _safe_sum(_values(series["flow_down"]))
+        if series["flow_down"]
+        else None
+    )
     if up_total is not None:
-        network_items.append(
-            _composition_item("up", "上行", up_total / 1024.0, "MB")
+        _add_composition_item(
+            network_items, "up", "上行", up_total / 1024.0, "MB"
         )
     if down_total is not None:
-        network_items.append(
-            _composition_item("down", "下行", down_total / 1024.0, "MB")
+        _add_composition_item(
+            network_items, "down", "下行", down_total / 1024.0, "MB"
         )
     if network_items:
         compositions["network"] = _composition("ok", network_items)
 
     io_items = []
-    read_total = sum(_values(series["io_read"])) if series["io_read"] else None
-    write_total = sum(_values(series["io_write"])) if series["io_write"] else None
+    read_total = (
+        _safe_sum(_values(series["io_read"]))
+        if series["io_read"]
+        else None
+    )
+    write_total = (
+        _safe_sum(_values(series["io_write"]))
+        if series["io_write"]
+        else None
+    )
     if read_total is not None:
-        io_items.append(
-            _composition_item("read", "读取", read_total / 1024.0, "MB")
+        _add_composition_item(
+            io_items, "read", "读取", read_total / 1024.0, "MB"
         )
     if write_total is not None:
-        io_items.append(
-            _composition_item("write", "写入", write_total / 1024.0, "MB")
+        _add_composition_item(
+            io_items, "write", "写入", write_total / 1024.0, "MB"
         )
     if io_items:
         compositions["io"] = _composition("ok", io_items)
@@ -1042,10 +1170,13 @@ def _build_evidence(data, report_type):
     for capture in _captures(data):
         kind = _as_text(capture.get("kind")) or _capture_group(capture) or "capture"
         status = "available"
-        if capture.get("valid") is False or capture.get("complete") is False:
-            status = "incomplete"
-        elif _sync_status(capture) in ("failed", "invalid", "error"):
-            status = "invalid"
+        if _capture_invalid(capture):
+            status = (
+                "incomplete"
+                if _capture_invalid(capture)
+                and _sync_status(capture) not in ("failed", "invalid", "error")
+                else "invalid"
+            )
         elif report_type == "unified_frame" and _sync_status(capture) not in (
             "strict",
             "exact",
@@ -1062,10 +1193,11 @@ def _build_evidence(data, report_type):
             if value not in (None, ""):
                 item[key] = value
         if "complete" in capture:
-            item["complete"] = bool(capture.get("complete"))
+            flag = _flag(capture.get("complete"))
+            item["complete"] = flag if flag is not None else False
         evidence.append(item)
     video = result.get("video")
-    if video not in (None, "", 0, False):
+    if _flag(video) is not False and video not in (None, "", 0):
         evidence.append(
             {"kind": "video", "name": str(video), "status": "available"}
         )
@@ -1080,6 +1212,8 @@ def _build_evidence(data, report_type):
         log_names, (list, tuple, set)
     ):
         for name in list(log_names):
+            if not _is_known_log_filename(name):
+                continue
             evidence.append(
                 {"kind": "log", "name": _as_text(name), "status": "available"}
             )
@@ -1089,7 +1223,7 @@ def _build_evidence(data, report_type):
 # ----------------------------------------------------------- recommendations
 
 
-def _recommendations(report_type, completeness, metrics=None, hotspots=None):
+def _recommendations(report_type, completeness, metrics=None):
     recommendations = []
     status = completeness.get("status")
     validation = _sub_dict(completeness.get("capture_validation"))
@@ -1102,7 +1236,11 @@ def _recommendations(report_type, completeness, metrics=None, hotspots=None):
         else:
             recommendations.append("未找到可用的捕获文件，请重新抓取")
     elif status == "partial":
-        missing = completeness.get("missing") or []
+        missing = [
+            name
+            for name in (completeness.get("missing") or [])
+            if name in CORE_CHANNELS
+        ]
         if report_type == "performance" and missing:
             recommendations.append("缺少核心指标: {}".format(", ".join(missing)))
     if validation_status == "invalid":
@@ -1129,34 +1267,75 @@ def _recommendations(report_type, completeness, metrics=None, hotspots=None):
 # --------------------------------------------------------------------- health
 
 
-def _kpi_value_map(kpis):
-    values = {}
+def _kpi_entries(kpis):
+    entries = {}
     if isinstance(kpis, dict):
         for key, item in kpis.items():
             if isinstance(item, dict):
-                if item.get("status") == "not_collected":
-                    continue
-                value = _as_float(item.get("value"))
+                entries[str(key)] = item
             else:
-                value = _as_float(item)
-            if value is not None:
-                values[str(key)] = value
-        return values
+                entries[str(key)] = {"value": item}
+        return entries
     if isinstance(kpis, (list, tuple)):
         for item in kpis:
             if not isinstance(item, dict):
                 continue
             key = item.get("key") or item.get("name") or item.get("id")
-            if not key or item.get("status") == "not_collected":
-                continue
-            value = _as_float(item.get("value"))
-            if value is not None:
-                values[str(key)] = value
+            if key:
+                entries[str(key)] = item
+    return entries
+
+
+def _kpi_value_map(kpis):
+    values = {}
+    for key, item in _kpi_entries(kpis).items():
+        if item.get("status") == "not_collected":
+            continue
+        value = _as_float(item.get("value"))
+        if value is not None:
+            values[key] = value
     return values
 
 
+def _slow_fps_ratio(data, values, hotspots):
+    entries = _kpi_entries(data.get("kpis"))
+    fps_detail = _sub_dict(entries.get("fps_avg", {}).get("detail"))
+    ratio = _as_float(fps_detail.get("slow_ratio"))
+    if ratio is None:
+        ratio = _as_float(data.get("slow_ratio"))
+    if ratio is None and "slow_samples" in fps_detail:
+        slow_samples = _as_float(fps_detail.get("slow_samples"))
+        sample_count = values.get("sample_count")
+        if (
+            slow_samples is not None
+            and sample_count is not None
+            and sample_count > 0
+        ):
+            ratio = slow_samples / sample_count
+    if ratio is None:
+        sample_count = values.get("sample_count")
+        slow_hotspots = sum(
+            1
+            for item in hotspots
+            if _as_text(item.get("type")) == "slow_frame"
+        )
+        if sample_count is not None and sample_count > 0 and slow_hotspots:
+            ratio = slow_hotspots / sample_count
+    return _as_float(ratio)
+
+
 def health_state(presentation_data) -> str:
-    """Derive ``good/warning/critical/incomplete`` from presentation data."""
+    """Derive ``good/warning/critical/incomplete`` from presentation data.
+
+    Rules (all based on available data only):
+    - no readable data / completeness incomplete -> ``incomplete``
+    - invalid capture validation -> ``critical``
+    - FPS: average <20 or 1% low <15 or low-FPS ratio >=20% -> critical;
+      average <30 or 1% low <24 or low-FPS ratio >=5% -> warning
+    - Jank: rate >=10/min or count >=10 -> critical; any jank -> warning
+    - Thermal: peak >=50°C -> critical; >=45°C -> warning
+    - coverage <0.5, partial completeness or unverified/partial capture -> warning
+    """
     data = _mapping(presentation_data)
     if not data:
         return "incomplete"
@@ -1171,21 +1350,26 @@ def health_state(presentation_data) -> str:
     if not completeness and not kpis and not hotspots:
         return "incomplete"
     status = _as_text(completeness.get("status"))
-    if status == "incomplete":
-        return "incomplete"
-
     validation = _sub_dict(completeness.get("capture_validation"))
     validation_status = _as_text(validation.get("status"))
     if validation_status == "invalid":
         return "critical"
+    if status == "incomplete":
+        return "incomplete"
 
     critical = False
     warning = validation_status in ("unverified", "partial") or status == "partial"
 
-    if any(_as_text(item.get("risk")) == "critical" for item in hotspots):
-        critical = True
-    if any(_as_text(item.get("risk")) == "warning" for item in hotspots):
-        warning = True
+    for item in hotspots:
+        # Slow FPS points are evaluated by average/P1/ratio below so a single
+        # outlier sample cannot flip the whole report to critical.
+        if _as_text(item.get("type")) == "slow_frame":
+            continue
+        risk = _as_text(item.get("risk"))
+        if risk == "critical":
+            critical = True
+        elif risk == "warning":
+            warning = True
 
     values = _kpi_value_map(kpis)
     for key in (
@@ -1195,6 +1379,8 @@ def health_state(presentation_data) -> str:
         "duration",
         "coverage",
         "thermal_peak",
+        "sample_count",
+        "slow_ratio",
     ):
         if key not in values:
             direct = _as_float(data.get(key))
@@ -1212,6 +1398,12 @@ def health_state(presentation_data) -> str:
             critical = True
         elif fps_p1 < FPS_P1_WARNING:
             warning = True
+    slow_ratio = _slow_fps_ratio(data, values, hotspots)
+    if slow_ratio is not None:
+        if slow_ratio >= SLOW_FPS_RATIO_CRITICAL:
+            critical = True
+        elif slow_ratio >= SLOW_FPS_RATIO_WARNING:
+            warning = True
     jank_count = values.get("jank_count")
     if jank_count is not None and jank_count > 0:
         duration = values.get("duration")
@@ -1222,9 +1414,12 @@ def health_state(presentation_data) -> str:
             if duration is not None and duration > 0
             else jank_count
         )
-        if rate >= JANK_RATE_CRITICAL or jank_count >= 10:
+        finite_rate = _as_float(rate)
+        if finite_rate is None:
+            warning = True
+        elif finite_rate >= JANK_RATE_CRITICAL or jank_count >= 10:
             critical = True
-        elif rate > JANK_RATE_WARNING:
+        elif finite_rate > JANK_RATE_WARNING:
             warning = True
     thermal_peak = values.get("thermal_peak")
     if thermal_peak is not None:
@@ -1280,26 +1475,20 @@ def build_presentation(report) -> ReportPresentation:
     completeness = report_completeness(data)
     if report_type == "performance":
         series = _performance_series(data)
-        metrics = _performance_metrics(series, completeness)
+        metrics = _performance_metrics(series)
         kpis = _performance_kpis(metrics, completeness)
         charts = _performance_charts(series)
         compositions = _performance_compositions(series)
         hotspots = _performance_hotspots(series)
         evidence = _build_evidence(data, report_type)
-        recommendations = _recommendations(
-            report_type, completeness, metrics, hotspots
-        )
+        recommendations = _recommendations(report_type, completeness, metrics)
     else:
-        metrics = None
-        series = {}
         kpis = _capture_kpis(report_type, completeness)
         charts = {}
         compositions = _empty_compositions()
         hotspots = []
         evidence = _build_evidence(data, report_type)
-        recommendations = _recommendations(
-            report_type, completeness, metrics, hotspots
-        )
+        recommendations = _recommendations(report_type, completeness)
 
     provisional = ReportPresentation(
         report_type=report_type,

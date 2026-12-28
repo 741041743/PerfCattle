@@ -2092,11 +2092,12 @@ def test_list_reports_exposes_lightweight_presentation_summary(tmp_path):
 
     perf = reports["scene_a"]
     assert perf.report_type == "performance"
-    assert perf.health in ("good", "warning", "critical", "incomplete")
+    assert perf.health == "good"
     assert perf.anomaly_count == 0
     assert isinstance(perf.completeness, dict)
-    assert perf.completeness["status"] in ("complete", "partial", "incomplete")
-    assert perf.summary
+    assert perf.completeness["status"] == "complete"
+    assert perf.completeness["coverage"] == 1.0
+    assert "100%" in perf.summary
     payload = perf.to_dict()
     assert payload["report_type"] == "performance"
     assert "completeness" in payload
@@ -2105,6 +2106,24 @@ def test_list_reports_exposes_lightweight_presentation_summary(tmp_path):
     gpu = reports["scene_gpu"]
     assert gpu.report_type == "gpu_frame"
     assert gpu.to_dict()["report_type"] == "gpu_frame"
+
+
+def test_list_reports_does_not_load_full_logs(tmp_path, monkeypatch):
+    report_dir = tmp_path / "report"
+    _write_scene(report_dir, "scene_a")
+    service, _, _, _ = make_service(tmp_path, store=_real_store(report_dir))
+
+    def _fail_log_load(*_args, **_kwargs):
+        raise AssertionError("list_reports must not load full logs")
+
+    monkeypatch.setattr(service_module, "build_log_data_handlers", _fail_log_load)
+
+    reports = service.list_reports()
+
+    assert [item.scene for item in reports] == ["scene_a"]
+    assert reports[0].report_type == "performance"
+    assert reports[0].completeness["sample_count"] is None
+    assert reports[0].completeness["status"] == "complete"
 
 
 def test_load_report_populates_presentation_without_breaking_fields(tmp_path):
