@@ -82,6 +82,7 @@ class SummaryStrip(QWidget):
         self.entries = []
         self._widgets = []
         self._report = None
+        self._presentation = None
 
     def clear(self):
         while self._layout.count():
@@ -203,12 +204,99 @@ class SummaryStrip(QWidget):
         layout.addLayout(text, 1)
         return tile
 
-    def set_report(self, report):
+    _KPI_GLYPHS = {
+        "fps": ("FPS", COLORS["pink"]),
+        "jank": ("JANK", COLORS["danger"]),
+        "cpu": ("CPU", COLORS["primary"]),
+        "gpu": ("GPU", COLORS["purple"]),
+        "render": ("RND", COLORS["teal"]),
+        "mem": ("MEM", COLORS["success"]),
+        "thermal": ("TMP", COLORS["orange"]),
+        "duration": ("TIME", COLORS["slate"]),
+        "sample": ("CNT", COLORS["azure"]),
+        "coverage": ("COV", COLORS["cyan"]),
+        "pss": ("PSS", COLORS["primary"]),
+        "unity": ("UNITY", COLORS["azure"]),
+        "capture": ("CAP", COLORS["indigo"]),
+    }
+
+    @classmethod
+    def _entries_from_presentation(cls, presentation):
+        if presentation is None:
+            return []
+        data = presentation
+        if not isinstance(data, dict):
+            try:
+                from dataclasses import asdict, is_dataclass
+
+                if is_dataclass(data) and not isinstance(data, type):
+                    data = asdict(data)
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            return []
+        kpis = data.get("kpis")
+        if not isinstance(kpis, (list, tuple)):
+            return []
+        entries = []
+        for item in kpis:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or "")
+            value = item.get("value")
+            unit = str(item.get("unit") or "")
+            if item.get("status") == "not_collected" or value is None:
+                value_text = i18n.translate_text("未采集")
+            elif key == "coverage":
+                try:
+                    value_text = "{}%".format(
+                        int(round(float(value) * 100))
+                    )
+                except (TypeError, ValueError):
+                    value_text = i18n.translate_text("未采集")
+            else:
+                number = format_number(value)
+                if unit == "ratio":
+                    try:
+                        value_text = "{}%".format(
+                            int(round(float(value) * 100))
+                        )
+                    except (TypeError, ValueError):
+                        value_text = number
+                elif unit:
+                    value_text = number + (" " + unit if unit not in ("%", "°C") else unit)
+                else:
+                    value_text = number
+            glyph, color = "KPI", COLORS["primary"]
+            for token, spec in cls._KPI_GLYPHS.items():
+                if key.startswith(token):
+                    glyph, color = spec
+                    break
+            label = str(item.get("label") or key)
+            detail = item.get("detail")
+            subtitle = ""
+            if isinstance(detail, dict):
+                parts = []
+                for detail_key in ("source", "p50", "p95"):
+                    if detail.get(detail_key) is not None:
+                        parts.append("{}={}".format(detail_key, detail[detail_key]))
+                subtitle = " · ".join(parts)
+            if not subtitle:
+                subtitle = str(unit or "")
+            entries.append((glyph, color, label, value_text, subtitle))
+            if len(entries) >= 6:
+                break
+        return entries
+
+    def set_report(self, report, presentation=None):
         self.clear()
         self._report = report
+        self._presentation = presentation
         logs = field(report, "logs", {}) if report is not None else {}
         logs = logs if isinstance(logs, dict) else {}
         raw_entries = self._entries_for(logs)
+        if not raw_entries and presentation is not None and report is not None:
+            raw_entries = self._entries_from_presentation(presentation)
         self.entries = [
             (
                 glyph,
@@ -235,4 +323,4 @@ class SummaryStrip(QWidget):
 
     def retranslate(self):
         if self._report is not None:
-            self.set_report(self._report)
+            self.set_report(self._report, self._presentation)

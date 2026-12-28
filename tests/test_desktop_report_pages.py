@@ -21,7 +21,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QObject, QThreadPool, Qt, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QSignalSpy
-from PySide6.QtWidgets import QApplication, QTableWidget
+from PySide6.QtWidgets import QApplication, QLabel, QTableWidget, QWidget
 
 from perfcattle.application import (
     EventBus,
@@ -991,6 +991,37 @@ def test_report_detail_page_handles_empty_and_partial_reports(tmp_path):
         assert page.capture_detail.kind is None
         assert page.capture_detail.status_label.text() == "请选择抓取文件"
         assert "未加载" not in page.status_label.text()
+        assert page.findChild(QWidget, "reportOverviewSection") is not None
+        assert page.findChild(QWidget, "incompleteSection") is not None
+        assert page.findChild(QWidget, "evidenceSection") is not None
+        assert page.findChild(QWidget, "performanceKpiSection") is None
+        assert "不完整" in page.findChild(QLabel, "reportCompletenessLabel").text()
+    finally:
+        page.close()
+
+
+def test_report_detail_page_performance_missing_presentation_and_summary(tmp_path):
+    service = FakeReportService(tmp_path)
+    page = ReportDetailPage(service)
+    try:
+        report = ReportData(
+            scene="scene_missing",
+            path=str(tmp_path / "scene_missing"),
+            metadata={"app": "com.a", "platform": "Android"},
+            result={"app": "com.a", "platform": "Android", "model": "normal"},
+            logs={},
+            captures=[],
+            time_range={},
+        )
+        page.set_report(report)
+        section = page.findChild(QWidget, "performanceKpiSection")
+        assert section is not None
+        assert page.findChild(QWidget, "hotspotSection") is not None
+        assert page.findChild(QWidget, "performanceTrendSection") is not None
+        labels = [label.text() for label in section.findChildren(QLabel)]
+        assert "未采集" in " ".join(labels)
+        assert page.findChild(QWidget, "unityKpiSection") is None
+        assert "不完整" in page.findChild(QLabel, "reportCompletenessLabel").text()
     finally:
         page.close()
 

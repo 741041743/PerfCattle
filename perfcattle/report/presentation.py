@@ -58,6 +58,7 @@ class ReportPresentation:
     hotspots: list[dict]
     evidence: list[dict]
     recommendations: list[str]
+    summary: str = ""
 
 
 # --------------------------------------------------------------- normalising
@@ -1510,6 +1511,59 @@ def _capture_kpis(report_type, completeness):
     return kpis
 
 
+_REPORT_TYPE_LABELS = {
+    "performance": "普通性能",
+    "memory": "内存快照",
+    "unity_frame": "Unity 抓帧",
+    "gpu_frame": "GPU 抓帧",
+    "unified_frame": "综合抓帧",
+    "incomplete": "不完整",
+}
+
+_HEALTH_LABELS = {
+    "good": "良好",
+    "warning": "警告",
+    "critical": "严重",
+    "incomplete": "不完整",
+}
+
+
+def report_summary_text(report_type, completeness, health="") -> str:
+    """Return a concise one-line conclusion for the report detail header."""
+    report_type = _as_text(report_type)
+    completeness = completeness if isinstance(completeness, dict) else {}
+    label = _REPORT_TYPE_LABELS.get(report_type, report_type or "报告")
+    if report_type == "incomplete":
+        return "{} · 无可读报告数据".format(label)
+    parts = [label]
+    if report_type == "performance":
+        if completeness.get("status") == "incomplete":
+            parts.append("数据不完整")
+        else:
+            coverage = _as_float(completeness.get("coverage"))
+            if coverage is not None:
+                parts.append("覆盖率 {}%".format(int(round(coverage * 100))))
+    else:
+        total = completeness.get("capture_count") or 0
+        if total:
+            parts.append("{} 个捕获".format(int(total)))
+        validation = _sub_dict(completeness.get("capture_validation"))
+        status_text = {
+            "ok": "已校验",
+            "unverified": "未严格校验",
+            "invalid": "校验失败",
+            "partial": "部分不完整",
+            "not_collected": "未找到捕获",
+            "not_applicable": "",
+        }.get(_as_text(validation.get("status")), "")
+        if status_text:
+            parts.append(status_text)
+    health_label = _HEALTH_LABELS.get(_as_text(health))
+    if health_label:
+        parts.append("健康度: {}".format(health_label))
+    return " · ".join(parts)
+
+
 def build_presentation(report) -> ReportPresentation:
     """Build the UI-facing presentation model for any kind of report."""
     data = _mapping(report)
@@ -1554,4 +1608,5 @@ def build_presentation(report) -> ReportPresentation:
         hotspots=hotspots,
         evidence=evidence,
         recommendations=recommendations,
+        summary=report_summary_text(report_type, completeness, health),
     )

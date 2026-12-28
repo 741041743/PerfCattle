@@ -1,18 +1,22 @@
-"""Archived report detail page: metadata, log summary, captures and export."""
+"""Archived report detail page: metadata, presentation, logs and captures."""
 from __future__ import annotations
 
 import os
 
 from logzero import logger
-from PySide6.QtCore import QThreadPool, Qt, Signal
+from PySide6.QtCore import QThreadPool, Qt, Signal, QUrl
+from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFileDialog,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QScrollArea,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -24,10 +28,20 @@ from perfcattle.application.models import ReportData
 from perfcattle.desktop import i18n, icons
 from perfcattle.desktop.model_utils import field as _field, format_size as _fmt_size
 from perfcattle.desktop.file_actions import open_in_file_manager
-from perfcattle.desktop.series_data import log_point_counts
+from perfcattle.desktop.series_data import (
+    capture_entries,
+    format_number,
+    gpu_capture_metrics,
+    log_point_counts,
+    memory_growth_hotspot,
+    memory_metrics,
+    unified_capture_metrics,
+    unity_capture_metrics,
+)
 from perfcattle.desktop.theme import (
     COLORS,
     Card,
+    section_header,
     set_status_pill,
     set_variant,
     status_state,
@@ -37,9 +51,18 @@ from perfcattle.desktop.widgets.capture_detail import (
     CaptureDetail,
     load_capture,
 )
+from perfcattle.desktop.widgets.charts import LineChartWidget
+from perfcattle.desktop.widgets.hotspot_table import HotspotTable
 from perfcattle.desktop.widgets.log_panel import LogPanel
+from perfcattle.desktop.widgets.pie_chart import PieChartWidget
+from perfcattle.desktop.widgets.report_evidence import ReportEvidencePanel
 from perfcattle.desktop.widgets.summary_strip import SummaryStrip
 from perfcattle.desktop.workers import ServiceWorker, format_exception
+from perfcattle.report.presentation import (
+    ReportPresentation,
+    build_presentation,
+    report_summary_text,
+)
 
 _CAPTURE_KIND_TITLES = {
     "frame": "帧调试器",
@@ -47,6 +70,41 @@ _CAPTURE_KIND_TITLES = {
     "gpu": "GPU 抓帧",
     "unified": "综合帧",
     "other": "其他",
+}
+
+_REPORT_TYPE_LABELS = {
+    "performance": "普通性能",
+    "memory": "内存快照",
+    "unity_frame": "Unity 抓帧",
+    "gpu_frame": "GPU 抓帧",
+    "unified_frame": "综合抓帧",
+    "incomplete": "不完整",
+}
+
+_HEALTH_LABELS = {
+    "good": "良好",
+    "warning": "警告",
+    "critical": "严重",
+    "incomplete": "不完整",
+}
+
+_LOG_KEY_FILES = {
+    "cpu": ("cpu_app.log", "cpu_sys.log"),
+    "cpu_core": ("cpu_core.log",),
+    "mem": ("mem_total.log", "mem_swap.log"),
+    "mem_detail": ("mem_detail.json", "mem_detail.log"),
+    "fps": ("fps.log", "jank.log"),
+    "jank": ("jank.log", "fps.log"),
+    "gpu": ("gpu.log",),
+    "gpu_stats": ("gpu_stats.json", "gpu_stats.log"),
+    "flow": ("upflow.log", "downflow.log"),
+    "network": ("upflow.log", "downflow.log"),
+    "file_io": ("file_read.log", "file_write.log"),
+    "thermal": ("thermal_cpu.log",),
+    "battery": ("battery_level.log", "battery_tem.log"),
+    "disk": ("disk_used.log", "disk_free.log"),
+    "unity_stats": ("unity_stats.json", "unity_stats.log"),
+    "unity_correlation": ("unity_correlation.json",),
 }
 
 
@@ -62,12 +120,34 @@ def _as_report(report):
             logs=dict(report.get("logs") or {}),
             captures=list(report.get("captures") or []),
             time_range=dict(report.get("time_range") or {}),
+            presentation=dict(report.get("presentation") or {}),
         )
     return report
 
 
+def _profile_mapping(value):
+    if isinstance(value, dict):
+        return value
+    try:
+        from dataclasses import asdict, is_dataclass
+
+        if is_dataclass(value) and not isinstance(value, type):
+            return asdict(value)
+    except Exception:
+        pass
+    to_dict = getattr(value, "to_dict", None)
+    if callable(to_dict):
+        try:
+            result = to_dict()
+        except Exception:
+            result = None
+        if isinstance(result, dict):
+            return result
+    return {}
+
+
 class ReportDetailPage(QWidget):
-    """Render one :class:`ReportData` with its captures and HTML export."""
+    """Render one :class:`ReportData` with typed presentation sections."""
 
     backRequested = Signal()
     reportExported = Signal(str)
@@ -81,6 +161,7 @@ class ReportDetailPage(QWidget):
         log_panel=None,
         capture_loader=None,
         folder_opener=None,
+        path_opener=None,
     ):
         super().__init__(parent)
         self.setObjectName("reportDetailPage")
@@ -90,6 +171,7 @@ class ReportDetailPage(QWidget):
         self._log_panel = log_panel
         self._capture_loader = capture_loader
         self._folder_opener = folder_opener
+        self._path_opener = path_opener
         self._closed = False
         self._export_seq = 0
         self._export_token = None
@@ -98,6 +180,28 @@ class ReportDetailPage(QWidget):
         self.report = None
         self.current_capture_name = None
         self.log_counts = []
+        self.current_time = None
+        self.current_point = None
+        self.current_hotspot = None
+        self.current_category = None
+        self._capture_documents = {}
+        self._capture_paths = {}
+        self._capture_kinds = {}
+        self._presentation = None
+        self._section_widgets = []
+        self._section_context = {}
+        self.kpi_tiles = {}
+        self.kpi_values = {}
+        self.chart_widgets = {}
+        self.composition_charts = {}
+        self.pie_charts = self.composition_charts
+        self.hotspot_tables = []
+        self.hotspot_table = None
+        self.evidence_panel = None
+        self.overview_labels = {}
+        self.time_position_label = None
+        self.current_time_label = None
+        self.kpi_section = None
 
         self._build_ui()
         self._connect_controls()
@@ -157,6 +261,22 @@ class ReportDetailPage(QWidget):
 
         self.summary_strip = SummaryStrip(self)
         root.addWidget(self.summary_strip)
+
+        self.presentation_scroll = QScrollArea(self)
+        self.presentation_scroll.setObjectName("reportPresentationScroll")
+        self.presentation_scroll.setWidgetResizable(True)
+        self.presentation_scroll.setFrameShape(QFrame.NoFrame)
+        self.presentation_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.presentation_scroll.setMaximumHeight(430)
+        self.presentation_scroll.setVisible(False)
+        self.presentation_content = QWidget()
+        self.presentation_content.setObjectName("reportPresentationContent")
+        self.presentation_layout = QVBoxLayout(self.presentation_content)
+        self.presentation_layout.setContentsMargins(0, 0, 0, 0)
+        self.presentation_layout.setSpacing(10)
+        self.presentation_layout.setAlignment(Qt.AlignTop)
+        self.presentation_scroll.setWidget(self.presentation_content)
+        root.addWidget(self.presentation_scroll)
 
         self.splitter = QSplitter(Qt.Horizontal, self)
         self.splitter.setObjectName("reportDetailSplitter")
@@ -231,6 +351,11 @@ class ReportDetailPage(QWidget):
                 item = self.log_table.item(row, 0)
                 if item is not None:
                     item.setText(i18n.translate_text(str(title)))
+        if self._presentation is not None and self.report is not None:
+            try:
+                self._build_presentation_sections(self._presentation)
+            except Exception:
+                logger.exception("retranslate report presentation failed")
 
     def _log(self, message):
         self.log_panel.append(i18n.translate_text(str(message)))
@@ -289,16 +414,24 @@ class ReportDetailPage(QWidget):
     # ---------------------------------------------------------------- public
 
     def set_report(self, report):
-        """Render ``report`` (metadata, log summary and capture list)."""
+        """Render ``report`` (metadata, presentation, logs and captures)."""
         report = _as_report(report)
         self.report = report
         self.current_capture_name = None
+        self._capture_documents = {}
+        self._capture_paths = {}
+        self._capture_kinds = {}
+        self.current_time = None
+        self.current_point = None
+        self.current_hotspot = None
+        self.current_category = None
         self._capture_seq += 1
         self._capture_token = None
         if report is None:
             self.title_label.setText("未加载报告")
             self.meta_label.setText("")
             self.summary_strip.set_report(None)
+            self._build_presentation_sections(None)
             self.analyze_button.setEnabled(False)
             self._populate_logs({})
             self._populate_captures([])
@@ -341,15 +474,1456 @@ class ReportDetailPage(QWidget):
             for label, value in fields
         ]
         parts.append("时间范围: {}".format(range_text))
-        self.meta_label.setText(
-            i18n.translate_text("  |  ".join(parts))
-        )
-        self.summary_strip.set_report(report)
+        self.meta_label.setText(i18n.translate_text("  |  ".join(parts)))
+
+        presentation = self._presentation_for(report)
+        self._presentation = presentation
+        self.summary_strip.set_report(report, presentation)
+        self._build_presentation_sections(presentation)
         self.analyze_button.setEnabled(bool(str(_field(report, "scene", "") or "").strip()))
 
         self._populate_logs(_field(report, "logs", {}) or {})
         self._populate_captures(_field(report, "captures", []) or [])
         self._set_status("已加载报告: {}".format(scene))
+
+    # -------------------------------------------------------- presentation
+
+    def _presentation_for(self, report):
+        if report is None:
+            return None
+        if isinstance(report, dict):
+            raw = report.get("presentation")
+        else:
+            raw = getattr(report, "presentation", None)
+        presentation = self._coerce_presentation(raw)
+        if presentation is not None:
+            return presentation
+        try:
+            data = report.to_dict() if hasattr(report, "to_dict") else report
+            return build_presentation(data)
+        except Exception:
+            logger.exception("build report presentation failed")
+            return ReportPresentation(
+                report_type="incomplete",
+                health="incomplete",
+                completeness={"status": "incomplete", "missing": [], "missing_count": 0},
+                kpis=[],
+                charts={},
+                compositions={},
+                hotspots=[],
+                evidence=[],
+                recommendations=["报告缺少可读数据，请确认采集是否完整完成"],
+                summary="不完整 · 无可读报告数据",
+            )
+
+    @staticmethod
+    def _coerce_presentation(value):
+        if isinstance(value, ReportPresentation):
+            return value
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            mapping = _profile_mapping(value)
+            if mapping:
+                value = mapping
+            else:
+                return None
+        if not value or "report_type" not in value:
+            return None
+        try:
+            report_type = str(value.get("report_type") or "incomplete")
+            health = str(value.get("health") or "incomplete")
+            completeness = (
+                dict(value.get("completeness"))
+                if isinstance(value.get("completeness"), dict)
+                else {}
+            )
+            summary = str(value.get("summary") or "")
+            if not summary:
+                summary = report_summary_text(report_type, completeness, health)
+            return ReportPresentation(
+                report_type=report_type,
+                health=health,
+                completeness=completeness,
+                kpis=[
+                    dict(item)
+                    for item in (value.get("kpis") or [])
+                    if isinstance(item, dict)
+                ],
+                charts={
+                    str(key): dict(item)
+                    for key, item in (value.get("charts") or {}).items()
+                    if isinstance(item, dict)
+                },
+                compositions={
+                    str(key): dict(item)
+                    for key, item in (value.get("compositions") or {}).items()
+                    if isinstance(item, dict)
+                },
+                hotspots=[
+                    dict(item)
+                    for item in (value.get("hotspots") or [])
+                    if isinstance(item, dict)
+                ],
+                evidence=[
+                    dict(item)
+                    for item in (value.get("evidence") or [])
+                    if isinstance(item, dict)
+                ],
+                recommendations=[
+                    str(item)
+                    for item in (value.get("recommendations") or [])
+                    if item not in (None, "")
+                ],
+                summary=summary,
+            )
+        except Exception:
+            logger.exception("coerce report presentation failed")
+            return None
+
+    def _clear_sections(self):
+        while self.presentation_layout.count():
+            item = self.presentation_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        self._section_widgets = []
+        self._section_context = {}
+        self.kpi_tiles = {}
+        self.kpi_values = {}
+        self.chart_widgets = {}
+        self.composition_charts = {}
+        self.pie_charts = self.composition_charts
+        self.hotspot_tables = []
+        self.hotspot_table = None
+        self.evidence_panel = None
+        self.overview_labels = {}
+        self.time_position_label = None
+        self.current_time_label = None
+        self.kpi_section = None
+
+    def _add_section(self, widget):
+        self.presentation_layout.addWidget(widget)
+        self._section_widgets.append(widget)
+        return widget
+
+    def _new_card(self, object_name, title=""):
+        card = Card(
+            self.presentation_content, margins=(14, 10, 14, 12), spacing=8
+        )
+        card.setObjectName(object_name)
+        if title:
+            card.layout().addWidget(
+                section_header(i18n.translate_text(title), parent=card)
+            )
+        return card
+
+    def _build_presentation_sections(self, presentation):
+        """Rebuild all typed presentation sections for ``presentation``."""
+        if presentation is None:
+            self._clear_sections()
+            self._presentation = None
+            self.presentation_scroll.setVisible(False)
+            return []
+        parsed = (
+            presentation
+            if isinstance(presentation, ReportPresentation)
+            else self._coerce_presentation(presentation)
+        )
+        if parsed is None and self.report is not None:
+            parsed = self._presentation_for(self.report)
+        if parsed is None or self.report is None:
+            self._clear_sections()
+            self.presentation_scroll.setVisible(False)
+            return []
+        self._presentation = parsed
+        self._clear_sections()
+        report_type = parsed.report_type or "incomplete"
+        self._build_overview_section(parsed)
+        if report_type == "performance":
+            self._build_performance_sections(parsed)
+        elif report_type == "memory":
+            self._build_memory_sections(parsed)
+        elif report_type == "unity_frame":
+            self._build_unity_sections(parsed)
+        elif report_type == "gpu_frame":
+            self._build_gpu_sections(parsed)
+        elif report_type == "unified_frame":
+            self._build_unified_sections(parsed)
+        else:
+            self._build_incomplete_sections(parsed)
+        self._build_evidence_section(
+            parsed, self._section_context.get("extra_evidence") or []
+        )
+        if self.current_time is not None:
+            self._update_time_position()
+        self.presentation_scroll.setVisible(True)
+        return list(self._section_widgets)
+
+    def _completeness_text(self, completeness):
+        completeness = completeness if isinstance(completeness, dict) else {}
+        status = str(completeness.get("status") or "")
+        labels = {
+            "complete": "完整",
+            "partial": "部分",
+            "incomplete": "不完整",
+            "not_collected": "未采集",
+        }
+        base = labels.get(status, "未采集")
+        parts = ["{}: {}".format(i18n.translate_text("完整度"), i18n.translate_text(base))]
+        coverage = completeness.get("coverage")
+        if coverage is not None:
+            try:
+                parts.append(
+                    "{}: {}%".format(
+                        i18n.translate_text("覆盖率"),
+                        int(round(float(coverage) * 100)),
+                    )
+                )
+            except (TypeError, ValueError):
+                pass
+        elif status in ("incomplete", "not_collected"):
+            parts.append(i18n.translate_text("未采集"))
+        missing_count = completeness.get("missing_count")
+        if missing_count:
+            parts.append("{}: {}".format(i18n.translate_text("缺失"), missing_count))
+        return " · ".join(parts)
+
+    def _build_overview_section(self, presentation):
+        card = self._new_card("reportOverviewSection")
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(8)
+        type_label = QLabel(card)
+        type_label.setObjectName("reportTypeLabel")
+        type_name = _REPORT_TYPE_LABELS.get(
+            presentation.report_type, presentation.report_type or "不完整"
+        )
+        type_label.setText(
+            i18n.translate_text("报告类型: {}".format(type_name))
+        )
+        health_label = QLabel(card)
+        health_label.setObjectName("reportHealthBadge")
+        health_name = _HEALTH_LABELS.get(
+            presentation.health, presentation.health or "未采集"
+        )
+        health_label.setText(
+            i18n.translate_text("健康度: {}".format(health_name))
+        )
+        health_colors = {
+            "good": COLORS["success"],
+            "warning": COLORS["warning"],
+            "critical": COLORS["danger"],
+            "incomplete": COLORS["subtle"],
+        }
+        health_label.setStyleSheet(
+            "color: {}; font-weight: bold;".format(
+                health_colors.get(presentation.health, COLORS["text_secondary"])
+            )
+        )
+        completeness_label = QLabel(card)
+        completeness_label.setObjectName("reportCompletenessLabel")
+        completeness_label.setText(self._completeness_text(presentation.completeness))
+        top.addWidget(type_label)
+        top.addWidget(health_label)
+        top.addWidget(completeness_label)
+        top.addStretch(1)
+        card.layout().addLayout(top)
+
+        conclusion_label = QLabel(card)
+        conclusion_label.setObjectName("reportConclusionLabel")
+        conclusion_label.setWordWrap(True)
+        conclusion_label.setText(
+            i18n.translate_text(
+                presentation.summary
+                or report_summary_text(
+                    presentation.report_type,
+                    presentation.completeness,
+                    presentation.health,
+                )
+            )
+        )
+        card.layout().addWidget(conclusion_label)
+
+        recommendations_label = QLabel(card)
+        recommendations_label.setObjectName("reportRecommendationsLabel")
+        recommendations_label.setWordWrap(True)
+        if presentation.recommendations:
+            recommendations_label.setText(
+                i18n.translate_text(
+                    "建议: " + "；".join(presentation.recommendations)
+                )
+            )
+        else:
+            recommendations_label.setText(i18n.translate_text("暂无建议"))
+        card.layout().addWidget(recommendations_label)
+
+        time_label = QLabel(card)
+        time_label.setObjectName("reportTimePositionLabel")
+        time_label.setText(i18n.translate_text("当前定位: --"))
+        card.layout().addWidget(time_label)
+        self.time_position_label = time_label
+        self.current_time_label = time_label
+        self.overview_labels = {
+            "type": type_label,
+            "health": health_label,
+            "completeness": completeness_label,
+            "conclusion": conclusion_label,
+            "recommendations": recommendations_label,
+            "time": time_label,
+        }
+        self._add_section(card)
+
+    # ------------------------------------------------------------------ KPI
+
+    @staticmethod
+    def _finite_value(value):
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        if number != number or number in (float("inf"), float("-inf")):
+            return None
+        return number
+
+    def _format_value_text(self, value, unit="", decimals=4):
+        if value is None or value == "":
+            return i18n.translate_text("未采集")
+        if isinstance(value, bool):
+            text = i18n.translate_text("是" if value else "否")
+        else:
+            number = self._finite_value(value)
+            if number is not None:
+                if abs(number - round(number)) < 1e-9:
+                    text = str(int(round(number)))
+                else:
+                    text = format_number(number, decimals)
+            else:
+                text = str(value).strip()
+        if not text:
+            return i18n.translate_text("未采集")
+        if text in ("未采集", "Not collected"):
+            return i18n.translate_text(text)
+        unit = str(unit or "").strip()
+        if not unit:
+            return text
+        if unit in ("%", "°C", "x"):
+            return "{}{}".format(text, unit)
+        return "{} {}".format(text, unit)
+
+    def _format_kpi_detail(self, detail):
+        if not isinstance(detail, dict) or not detail:
+            return ""
+        parts = []
+        for key, label in (
+            ("p50", "P50"),
+            ("p95", "P95"),
+            ("slow_samples", "慢帧样本"),
+            ("slow_ratio", "慢帧比例"),
+            ("source", "来源"),
+            ("read_mb", "读"),
+            ("write_mb", "写"),
+            ("event_index", "事件"),
+        ):
+            value = detail.get(key)
+            if key in ("raw_value", "slow_ratio_raw") or value is None:
+                continue
+            if key == "slow_ratio":
+                number = self._finite_value(value)
+                if number is not None:
+                    value = "{}%".format(round(number * 100.0, 1))
+            parts.append("{}: {}".format(i18n.translate_text(label), value))
+        return i18n.translate_text(" · ".join(parts))
+
+    def _make_kpi_tile(self, kpi, index=0):
+        key = str(kpi.get("key") or "metric_{}".format(index))
+        tile = QFrame(self.presentation_content)
+        tile.setObjectName("kpiTile")
+        tile.setProperty("kpiKey", key)
+        layout = QVBoxLayout(tile)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(2)
+
+        title_label = QLabel(tile)
+        title_label.setObjectName("kpiLabel_{}".format(key))
+        title_label.setProperty("role", "sectionSubtitle")
+        raw_label = str(kpi.get("label") or key)
+        display_label = i18n.translate_text(raw_label)
+        if (
+            i18n.current_language() == "cn"
+            and display_label != raw_label
+            and raw_label.isascii()
+        ):
+            display_label = "{} ({})".format(display_label, raw_label)
+        title_label.setText(display_label)
+        value_label = QLabel(tile)
+        value_label.setObjectName("kpiValue_{}".format(key))
+        status = str(kpi.get("status") or "")
+        if status == "not_collected":
+            value_text = i18n.translate_text("未采集")
+        else:
+            value_text = self._format_value_text(
+                kpi.get("value"), kpi.get("unit", "")
+            )
+        value_label.setText(value_text)
+        value_label.setStyleSheet(
+            "color: {}; font-size: 16px; font-weight: bold;".format(
+                COLORS["subtle"]
+                if status == "not_collected" or kpi.get("value") is None
+                else COLORS["text"]
+            )
+        )
+        layout.addWidget(title_label)
+        layout.addWidget(value_label)
+        detail = self._format_kpi_detail(kpi.get("detail"))
+        if detail:
+            detail_label = QLabel(detail, tile)
+            detail_label.setObjectName("kpiDetail_{}".format(key))
+            detail_label.setStyleSheet(
+                "color: {}; font-size: 10px;".format(COLORS["subtle"])
+            )
+            layout.addWidget(detail_label)
+        self.kpi_tiles[key] = tile
+        self.kpi_values[key] = value_label
+        return tile
+
+    def _make_typed_kpi_section(
+        self,
+        primary_name,
+        title,
+        kpis,
+        *,
+        include_capture_alias=False,
+    ):
+        card = self._new_card(primary_name, title)
+        if include_capture_alias:
+            alias = QWidget(card)
+            alias.setObjectName("captureKpiSection")
+            alias_layout = QVBoxLayout(alias)
+            alias_layout.setContentsMargins(0, 0, 0, 0)
+            alias_layout.setSpacing(6)
+            grid = QGridLayout()
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setHorizontalSpacing(8)
+            grid.setVerticalSpacing(8)
+            alias_layout.addLayout(grid)
+            card.layout().addWidget(alias)
+        else:
+            grid = QGridLayout()
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setHorizontalSpacing(8)
+            grid.setVerticalSpacing(8)
+            card.layout().addLayout(grid)
+        for index, kpi in enumerate(kpis):
+            tile = self._make_kpi_tile(kpi, index)
+            grid.addWidget(tile, index // 4, index % 4)
+        self._add_section(card)
+        self.kpi_section = card
+        return card
+
+    # -------------------------------------------------------------- charts
+
+    def _make_chart(
+        self,
+        parent,
+        key,
+        title,
+        series,
+        references=None,
+        annotations=None,
+    ):
+        frame = QFrame(parent)
+        frame.setObjectName("chartCard_{}".format(key))
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        chart = LineChartWidget(frame)
+        chart.setObjectName("{}TrendChart".format(key))
+        chart.setProperty("chartKey", key)
+        chart.set_title(title)
+        chart.set_series(series or [])
+        if references:
+            chart.set_reference_lines(references)
+        if annotations:
+            chart.set_annotations(annotations)
+        chart.pointActivated.connect(self._on_chart_point_activated)
+        layout.addWidget(chart, 1)
+        if not chart.has_data():
+            empty = QLabel(i18n.translate_text("未采集"), frame)
+            empty.setObjectName("chartEmptyStatus")
+            empty.setAlignment(Qt.AlignCenter)
+            layout.addWidget(empty)
+        self.chart_widgets[key] = chart
+        return frame
+
+    @staticmethod
+    def _chart_series(payload):
+        if not isinstance(payload, dict):
+            return []
+        return list(payload.get("series") or [])
+
+    @staticmethod
+    def _chart_references(payload):
+        if not isinstance(payload, dict):
+            return []
+        return list(payload.get("references") or [])
+
+    def _build_trend_section(self, charts, hotspots):
+        section = self._new_card("performanceTrendSection", "趋势图")
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(10)
+        section.layout().addLayout(grid)
+
+        fps_payload = charts.get("fps") if isinstance(charts, dict) else {}
+        frame_payload = charts.get("frame_time") if isinstance(charts, dict) else {}
+        memory_payload = charts.get("memory") if isinstance(charts, dict) else {}
+        thermal_payload = charts.get("thermal") if isinstance(charts, dict) else {}
+
+        frame_series = self._chart_series(frame_payload)
+        if not frame_series and isinstance(charts, dict):
+            frame_series = self._chart_series(charts.get("cpu")) + self._chart_series(
+                charts.get("gpu")
+            )
+        frame_refs = self._chart_references(frame_payload) or self._chart_references(
+            charts.get("cpu") if isinstance(charts, dict) else {}
+        )
+        fps_annotations = [
+            item
+            for item in hotspots
+            if item.get("type") in ("slow_frame", "jank")
+        ]
+        thermal_annotations = [
+            item for item in hotspots if item.get("type") == "thermal"
+        ]
+        memory_annotations = [
+            item for item in hotspots if item.get("type") == "memory_growth"
+        ]
+        frame_annotations = [
+            item for item in hotspots if item.get("type") == "slow_frame"
+        ]
+        specs = [
+            (
+                "fps",
+                "FPS 趋势",
+                self._chart_series(fps_payload),
+                self._chart_references(fps_payload),
+                fps_annotations,
+            ),
+            (
+                "frame_time",
+                "CPU / GPU / Render 帧耗时",
+                frame_series,
+                frame_refs,
+                frame_annotations,
+            ),
+            (
+                "memory",
+                "内存趋势",
+                self._chart_series(memory_payload),
+                self._chart_references(memory_payload),
+                memory_annotations,
+            ),
+            (
+                "thermal",
+                "温度趋势",
+                self._chart_series(thermal_payload),
+                self._chart_references(thermal_payload),
+                thermal_annotations,
+            ),
+        ]
+        for index, (key, title, series, references, annotations) in enumerate(specs):
+            frame = self._make_chart(
+                section,
+                key,
+                title,
+                series,
+                references=references,
+                annotations=annotations,
+            )
+            grid.addWidget(frame, index // 2, index % 2)
+        frame_chart = self.chart_widgets.get("frame_time")
+        if frame_chart is not None:
+            self.chart_widgets.setdefault("cpu", frame_chart)
+            self.chart_widgets.setdefault("gpu", frame_chart)
+            self.chart_widgets.setdefault("render", frame_chart)
+        self._add_section(section)
+
+    def _build_composition_section(self, specs):
+        section = self._new_card("compositionSection", "构成")
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(10)
+        section.layout().addLayout(grid)
+        for index, (key, title, items) in enumerate(specs):
+            frame = QFrame(section)
+            frame.setObjectName("pieCard_{}".format(key))
+            layout = QVBoxLayout(frame)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(4)
+            pie = PieChartWidget(frame)
+            pie.setObjectName("{}PieChart".format(key))
+            pie.setProperty("chartKey", key)
+            pie.set_title(title)
+            pie.set_data(items or [])
+            pie.categorySelected.connect(
+                lambda label, chart_key=key: self._on_pie_category_activated(
+                    label, chart_key
+                )
+            )
+            layout.addWidget(pie, 1)
+            if not pie.data():
+                empty = QLabel(i18n.translate_text("未采集"), frame)
+                empty.setObjectName("pieEmptyStatus")
+                empty.setAlignment(Qt.AlignCenter)
+                layout.addWidget(empty)
+            self.composition_charts[key] = pie
+            grid.addWidget(frame, index // 2, index % 2)
+        self.pie_charts = self.composition_charts
+        self._add_section(section)
+
+    @staticmethod
+    def _composition_items(composition):
+        if not isinstance(composition, dict):
+            return []
+        items = composition.get("items")
+        if not isinstance(items, (list, tuple)):
+            return []
+        result = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            value = item.get("value")
+            label = item.get("label") or item.get("key") or item.get("name")
+            if value is None or not label:
+                continue
+            result.append(
+                {
+                    "label": str(label),
+                    "value": value,
+                    "status": composition.get("status") or "ok",
+                }
+            )
+        return result
+
+    # ------------------------------------------------------------- hotspots
+
+    def _build_hotspot_section(self, hotspots, *, empty_text="未采集"):
+        card = self._new_card("hotspotSection", "热点实例")
+        table = HotspotTable(card)
+        table.set_hotspots(hotspots or [])
+        table.hotspotActivated.connect(self._on_hotspot_activated)
+        card.layout().addWidget(table, 1)
+        if not hotspots:
+            empty = QLabel(i18n.translate_text(empty_text), card)
+            empty.setObjectName("hotspotEmptyLabel")
+            empty.setAlignment(Qt.AlignCenter)
+            card.layout().addWidget(empty)
+        self.hotspot_table = table
+        self.hotspot_tables.append(table)
+        self._add_section(card)
+        return card
+
+    # ------------------------------------------------------------- evidence
+
+    def _scene_dir(self):
+        report = self.report
+        if report is None:
+            return ""
+        scene = str(_field(report, "scene", "") or "")
+        path = str(_field(report, "path", "") or "")
+        if path:
+            absolute = os.path.abspath(path)
+            if scene and os.path.basename(absolute) == scene:
+                return absolute
+            if scene:
+                candidate = os.path.join(absolute, scene)
+                if os.path.isdir(candidate):
+                    return candidate
+            if os.path.isdir(absolute):
+                return absolute
+        report_dir = self._report_dir()
+        if report_dir and scene:
+            candidate = os.path.join(report_dir, scene)
+            if os.path.isdir(candidate):
+                return candidate
+        return path
+
+    def _guess_evidence_path(self, entry):
+        scene_dir = self._scene_dir()
+        kind = str(entry.get("kind") or "").strip().lower()
+        name = str(
+            entry.get("name") or entry.get("label") or entry.get("title") or ""
+        ).strip()
+        if not name:
+            return ""
+
+        def exists(relative):
+            if not relative:
+                return False
+            if not scene_dir:
+                return False
+            return os.path.exists(os.path.join(scene_dir, relative))
+
+        def first_existing(candidates):
+            for candidate in candidates:
+                if exists(candidate):
+                    return candidate
+            return ""
+
+        # Prefer explicit capture entries from the current report.
+        captures = _field(self.report, "captures", []) or []
+        for capture in captures:
+            if not isinstance(capture, dict):
+                continue
+            cap_name = str(capture.get("name") or "").strip()
+            if not cap_name or cap_name != name:
+                continue
+            rel = str(capture.get("path") or "").strip()
+            if rel:
+                return rel
+            candidates = []
+            if kind in ("unified", "unified_frame") or cap_name.startswith(
+                "unified_frame_"
+            ):
+                candidates.extend(
+                    [os.path.join("unified", cap_name), cap_name]
+                )
+            elif kind in ("gpu", "gpu_frame"):
+                cap_dir = os.path.join("gpu", cap_name)
+                candidates.extend(
+                    [
+                        os.path.join(cap_dir, "capture.json"),
+                        cap_dir,
+                    ]
+                )
+            elif kind in ("memory", "memory_snapshot"):
+                candidates.extend(
+                    [os.path.join("unity", cap_name), cap_name]
+                )
+            else:
+                candidates.extend(
+                    [os.path.join("unity", cap_name), cap_name]
+                )
+            found = first_existing(candidates)
+            if found:
+                return found
+            return candidates[0] if candidates else ""
+
+        if kind in ("log", "logs"):
+            mapped = _LOG_KEY_FILES.get(name.lower())
+            if mapped:
+                found = first_existing(mapped)
+                if found:
+                    return found
+                if name.lower() in ("thermal",) and scene_dir:
+                    try:
+                        for filename in sorted(os.listdir(scene_dir)):
+                            if filename.lower().startswith("thermal") and filename.lower().endswith(".log"):
+                                return filename
+                    except OSError:
+                        pass
+                return ""
+            if "." in name:
+                if exists(name):
+                    return name
+            lower_dir = os.path.join(scene_dir, name) if scene_dir else ""
+            if lower_dir and os.path.isdir(lower_dir):
+                return name
+            candidates = [name + ".log", name + ".json"]
+            found = first_existing(candidates)
+            if found:
+                return found
+            return ""
+        if "." in name or "/" in name or "\\" in name:
+            if exists(name):
+                return name
+            return ""
+        return ""
+
+    def _collect_evidence(self, presentation, extra_evidence=None):
+        raw = list(getattr(presentation, "evidence", []) or [])
+        for item in extra_evidence or []:
+            if isinstance(item, dict):
+                raw.append(item)
+        result = []
+        seen = set()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            entry = dict(item)
+            path = str(entry.get("path") or "").strip()
+            if not path:
+                guessed = self._guess_evidence_path(entry)
+                if guessed:
+                    entry["path"] = guessed
+            if not entry.get("label"):
+                label = (
+                    entry.get("name")
+                    or entry.get("title")
+                    or entry.get("kind")
+                    or ""
+                )
+                if label:
+                    entry["label"] = str(label)
+            key = (
+                str(entry.get("kind") or ""),
+                str(entry.get("name") or ""),
+                str(entry.get("path") or ""),
+                str(entry.get("label") or ""),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(entry)
+        return result
+
+    def _build_evidence_section(self, presentation, extra_evidence=None):
+        card = self._new_card("evidenceSection", "证据与原始数据")
+        evidence = self._collect_evidence(presentation, extra_evidence)
+        panel = ReportEvidencePanel(card, base_dir=self._scene_dir())
+        panel.set_evidence(evidence, base_dir=self._scene_dir())
+        panel.evidenceActivated.connect(self._on_evidence_activated)
+        card.layout().addWidget(panel)
+        self.evidence_panel = panel
+        self._section_context["evidence"] = evidence
+        self._add_section(card)
+
+    def _resolve_entry_path(self, entry):
+        path = str(entry.get("path") or "").strip()
+        if not path:
+            path = self._guess_evidence_path(entry)
+        if not path:
+            return ""
+        expanded = os.path.expanduser(path)
+        if os.path.isabs(expanded):
+            return os.path.abspath(expanded)
+        scene_dir = self._scene_dir()
+        if scene_dir:
+            return os.path.abspath(os.path.join(scene_dir, expanded))
+        return os.path.abspath(expanded)
+
+    def _open_evidence_file(self, path):
+        opener = self._path_opener
+        if opener is not None:
+            try:
+                result = opener(path)
+                return True if result is None else bool(result)
+            except Exception:
+                logger.exception("evidence opener failed")
+                return False
+        try:
+            opened = bool(QDesktopServices.openUrl(QUrl.fromLocalFile(path)))
+        except Exception:
+            logger.exception("open evidence failed")
+            opened = False
+        if not opened and self._folder_opener is not None:
+            return open_in_file_manager(path, opener=self._folder_opener)
+        return opened
+
+    def _on_evidence_activated(self, entry):
+        if not isinstance(entry, dict):
+            return
+        path = self._resolve_entry_path(entry)
+        label = str(
+            entry.get("label") or entry.get("name") or entry.get("title") or ""
+        ).strip()
+        if not path:
+            self._set_status("找不到证据文件")
+            self._log("[错误] 找不到证据文件: {}".format(label or entry.get("kind")))
+            return
+        if not os.path.exists(path):
+            self._set_status("证据文件不存在")
+            self._log("[错误] 证据文件不存在: {}".format(path))
+            return
+        if os.path.isdir(path):
+            opened = open_in_file_manager(path, opener=self._folder_opener)
+        else:
+            opened = self._open_evidence_file(path)
+        if opened:
+            self._set_status("已打开证据: {}".format(os.path.basename(path)))
+            self._log("打开证据: {}".format(path))
+        else:
+            self._set_status("无法打开证据")
+            self._log("[错误] 无法打开证据: {}".format(path))
+
+    # -------------------------------------------------------- typed layouts
+
+    def _build_performance_sections(self, presentation):
+        kpis = list(presentation.kpis or [])
+        self._make_typed_kpi_section(
+            "performanceKpiSection", "关键指标", kpis
+        )
+        charts = presentation.charts if isinstance(presentation.charts, dict) else {}
+        hotspots = list(presentation.hotspots or [])
+        growth = memory_growth_hotspot(presentation)
+        if growth is not None:
+            hotspots.append(growth)
+        self._build_trend_section(charts, hotspots)
+        compositions = (
+            presentation.compositions
+            if isinstance(presentation.compositions, dict)
+            else {}
+        )
+        specs = []
+        for key, title in (
+            ("cpu", "CPU 构成"),
+            ("memory", "内存构成"),
+            ("network", "网络构成"),
+            ("io", "IO 构成"),
+        ):
+            specs.append(
+                (key, title, self._composition_items(compositions.get(key)))
+            )
+        self._build_composition_section(specs)
+        completeness = (
+            presentation.completeness
+            if isinstance(presentation.completeness, dict)
+            else {}
+        )
+        empty_text = (
+            "未采集"
+            if completeness.get("status") == "incomplete"
+            else "未发现热点"
+        )
+        self._build_hotspot_section(hotspots, empty_text=empty_text)
+
+    def _build_memory_sections(self, presentation):
+        data = memory_metrics(self.report, self._capture_documents)
+        kpis = list(data.get("kpis") or [])
+        present_keys = {str(item.get("key")) for item in kpis}
+        for item in presentation.kpis or []:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or "")
+            if key and key not in present_keys:
+                kpis.append(dict(item))
+                present_keys.add(key)
+        self._make_typed_kpi_section(
+            "memoryKpiSection",
+            "内存指标",
+            kpis,
+            include_capture_alias=True,
+        )
+
+        diff = data.get("diff") if isinstance(data.get("diff"), dict) else {}
+        diff_card = self._new_card("snapshotDiffSection", "快照对比")
+        diff_grid = QGridLayout()
+        diff_grid.setContentsMargins(0, 0, 0, 0)
+        diff_grid.setHorizontalSpacing(10)
+        diff_grid.setVerticalSpacing(6)
+        diff_card.layout().addLayout(diff_grid)
+        rows = diff.get("rows") or []
+        if not rows:
+            rows = [
+                {
+                    "key": "pss_total",
+                    "label": "Total PSS",
+                    "before": None,
+                    "after": None,
+                    "delta": None,
+                    "unit": "KB",
+                }
+            ]
+        for index, row in enumerate(rows):
+            label = QLabel(i18n.translate_text(str(row.get("label") or "")), diff_card)
+            label.setProperty("role", "sectionSubtitle")
+            delta = row.get("delta")
+            if delta is None:
+                value_text = i18n.translate_text("未采集")
+            else:
+                before = self._format_value_text(row.get("before"), row.get("unit"))
+                after = self._format_value_text(row.get("after"), row.get("unit"))
+                sign = "+" if delta > 0 else ""
+                delta_text = self._format_value_text(delta, row.get("unit"))
+                if delta > 0:
+                    delta_text = "{} {}".format(
+                        i18n.translate_text("增长"), delta_text
+                    )
+                elif delta < 0:
+                    delta_text = "{} {}".format(
+                        i18n.translate_text("下降"), delta_text
+                    )
+                value_text = "{} → {} ({}{})".format(
+                    before, after, sign if delta != 0 else "", delta_text
+                )
+            value_label = QLabel(value_text, diff_card)
+            value_label.setObjectName(
+                "snapshotDiff_{}".format(row.get("key") or index)
+            )
+            diff_grid.addWidget(label, index, 0)
+            diff_grid.addWidget(value_label, index, 1)
+        if diff.get("status") != "ok":
+            empty = QLabel(i18n.translate_text("未采集"), diff_card)
+            empty.setObjectName("snapshotDiffEmpty")
+            diff_card.layout().addWidget(empty)
+        self._add_section(diff_card)
+
+        trend_card = self._new_card("snapshotTrendSection", "快照趋势")
+        trend_series = data.get("trend_series") or []
+        chart = LineChartWidget(trend_card)
+        chart.setObjectName("snapshotTrendChart")
+        chart.set_title("快照趋势")
+        chart.set_series(trend_series)
+        chart.pointActivated.connect(self._on_chart_point_activated)
+        trend_card.layout().addWidget(chart, 1)
+        if not chart.has_data():
+            empty = QLabel(i18n.translate_text("未采集"), trend_card)
+            empty.setObjectName("chartEmptyStatus")
+            trend_card.layout().addWidget(empty)
+        self.chart_widgets["snapshot_trend"] = chart
+        self._add_section(trend_card)
+
+        self._build_composition_section(
+            [("memory", "内存分层", data.get("composition") or [])]
+        )
+        self._build_hotspot_section(
+            data.get("hotspots") or [],
+            empty_text=(
+                "未采集"
+                if (data.get("diff") or {}).get("status") != "ok"
+                else "未发现热点"
+            ),
+        )
+
+    def _build_unity_sections(self, presentation):
+        data = unity_capture_metrics(
+            self.report, self._capture_documents, self._scene_dir()
+        )
+        kpis = list(data.get("kpis") or [])
+        present_keys = {str(item.get("key")) for item in kpis}
+        for item in presentation.kpis or []:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or "")
+            if key and key not in present_keys:
+                kpis.append(dict(item))
+                present_keys.add(key)
+        self._make_typed_kpi_section(
+            "unityKpiSection",
+            "Unity 抓帧指标",
+            kpis,
+            include_capture_alias=True,
+        )
+        self._build_composition_section(
+            [("events", "事件类型构成", data.get("composition") or [])]
+        )
+
+        slow_card = self._new_card("unitySlowestSection", "最慢事件")
+        slow_events = data.get("slow_events") or []
+        table = QTableWidget(0, 6, slow_card)
+        table.setObjectName("unitySlowestTable")
+        table.setHorizontalHeaderLabels(
+            [
+                i18n.translate_text("序号"),
+                i18n.translate_text("类型"),
+                i18n.translate_text("名称"),
+                "Draws",
+                i18n.translate_text("顶点"),
+                i18n.translate_text("耗时"),
+            ]
+        )
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setAlternatingRowColors(True)
+        table.setRowCount(len(slow_events))
+        for row, event in enumerate(slow_events):
+            values = [
+                str(event.get("index") if event.get("index") is not None else "--"),
+                str(event.get("type_name") or event.get("kind") or "--"),
+                str(event.get("name") or "--"),
+                str(event.get("draws") if event.get("draws") is not None else "--"),
+                str(
+                    event.get("vertices")
+                    if event.get("vertices") is not None
+                    else "--"
+                ),
+                self._format_value_text(event.get("duration_ms"), "ms")
+                if event.get("duration_ms") is not None
+                else i18n.translate_text("未采集"),
+            ]
+            for column, value in enumerate(values):
+                table.setItem(row, column, QTableWidgetItem(value))
+        table.horizontalHeader().setStretchLastSection(True)
+        slow_card.layout().addWidget(table, 1)
+        if not slow_events:
+            empty = QLabel(i18n.translate_text("未采集"), slow_card)
+            empty.setObjectName("unitySlowestEmpty")
+            slow_card.layout().addWidget(empty)
+        self._add_section(slow_card)
+
+        shot_card = self._new_card("screenshotSection", "截图")
+        shot_label = QLabel(shot_card)
+        shot_label.setObjectName("screenshotLabel")
+        shot_label.setAlignment(Qt.AlignCenter)
+        shot_label.setWordWrap(True)
+        screenshot = data.get("screenshot")
+        pixmap = QPixmap()
+        if isinstance(screenshot, dict) and screenshot.get("file"):
+            scene_dir = self._scene_dir()
+            candidates = [
+                os.path.join(scene_dir, "unity", screenshot["file"]),
+                os.path.join(scene_dir, screenshot["file"]),
+            ]
+            for candidate in candidates:
+                if candidate and os.path.isfile(candidate):
+                    pixmap = QPixmap(candidate)
+                    if not pixmap.isNull():
+                        break
+        if not pixmap.isNull():
+            shot_label.setPixmap(
+                pixmap.scaledToWidth(
+                    min(720, max(120, pixmap.width())), Qt.SmoothTransformation
+                )
+            )
+            meta_parts = []
+            if screenshot.get("width") and screenshot.get("height"):
+                meta_parts.append(
+                    "{} × {}".format(screenshot["width"], screenshot["height"])
+                )
+            if screenshot.get("event_index") is not None:
+                meta_parts.append(
+                    "{} #{}".format(
+                        i18n.translate_text("事件"),
+                        screenshot["event_index"],
+                    )
+                )
+            if meta_parts:
+                shot_label.setToolTip(" · ".join(meta_parts))
+        else:
+            shot_label.setText(i18n.translate_text("未采集"))
+        shot_card.layout().addWidget(shot_label)
+        self._add_section(shot_card)
+
+    def _build_gpu_sections(self, presentation):
+        data = gpu_capture_metrics(
+            self.report,
+            self._capture_documents,
+            self._scene_dir(),
+            self._capture_paths,
+        )
+        kpis = list(data.get("kpis") or [])
+        present_keys = {str(item.get("key")) for item in kpis}
+        for item in presentation.kpis or []:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or "")
+            if key and key not in present_keys:
+                kpis.append(dict(item))
+                present_keys.add(key)
+        self._make_typed_kpi_section(
+            "gpuKpiSection",
+            "GPU 抓帧指标",
+            kpis,
+            include_capture_alias=True,
+        )
+        self._build_composition_section(
+            [("stages", "阶段构成", data.get("composition") or [])]
+        )
+        self._build_hotspot_section(
+            data.get("hotspots") or [],
+            empty_text=(
+                "未采集"
+                if not data.get("hotspots")
+                else "未发现热点"
+            ),
+        )
+
+    def _build_unified_sections(self, presentation):
+        data = unified_capture_metrics(
+            self.report, self._capture_documents, self._scene_dir()
+        )
+        kpis = list(data.get("kpis") or [])
+        present_keys = {str(item.get("key")) for item in kpis}
+        for item in presentation.kpis or []:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or "")
+            if key and key not in present_keys:
+                kpis.append(dict(item))
+                present_keys.add(key)
+        self._make_typed_kpi_section(
+            "unifiedKpiSection",
+            "综合帧指标",
+            kpis,
+            include_capture_alias=True,
+        )
+
+        sync = data.get("sync") if isinstance(data.get("sync"), dict) else {}
+        sync_card = self._new_card("unifiedSyncSection", "同帧校验")
+        status_text = str(sync.get("status_text") or "")
+        if not sync.get("status"):
+            status_text = i18n.translate_text("未采集")
+        status_label = QLabel(sync_card)
+        status_label.setObjectName("unifiedSyncStatusLabel")
+        status_label.setText(
+            "{}: {}".format(i18n.translate_text("校验状态"), status_text)
+        )
+        mode = str(sync.get("mode") or "")
+        mode_label = QLabel(sync_card)
+        mode_label.setObjectName("unifiedSyncModeLabel")
+        mode_label.setText(
+            "{}: {}".format(i18n.translate_text("模式"), mode or i18n.translate_text("未采集"))
+        )
+        frame_hash = sync.get("frame_hash")
+        gpu_frame_index = sync.get("gpu_frame_index")
+        ids_label = QLabel(sync_card)
+        ids_label.setObjectName("unifiedFrameIdsLabel")
+        ids_label.setText(
+            "Unity Frame ID: {} · GPU Frame ID: {}".format(
+                frame_hash
+                if frame_hash is not None
+                else i18n.translate_text("未采集"),
+                gpu_frame_index
+                if gpu_frame_index is not None
+                else i18n.translate_text("未采集"),
+            )
+        )
+        reason = str(sync.get("reason") or "")
+        reason_label = QLabel(sync_card)
+        reason_label.setObjectName("unifiedSyncReasonLabel")
+        reason_label.setWordWrap(True)
+        reason_label.setText(
+            "{}: {}".format(
+                i18n.translate_text("校验说明"),
+                reason or i18n.translate_text("无"),
+            )
+        )
+        helper = sync.get("helper") if isinstance(sync.get("helper"), dict) else {}
+        helper_label = QLabel(sync_card)
+        helper_label.setObjectName("unifiedSyncHelperLabel")
+        helper_label.setText(
+            "Helper: {} · {} · step={}".format(
+                i18n.translate_text("可用")
+                if helper.get("available")
+                else i18n.translate_text("未采集"),
+                i18n.translate_text("已暂停")
+                if helper.get("paused")
+                else i18n.translate_text("不适用"),
+                helper.get("step_count")
+                if helper.get("step_count") is not None
+                else i18n.translate_text("未采集"),
+            )
+        )
+        for widget in (
+            status_label,
+            mode_label,
+            ids_label,
+            reason_label,
+            helper_label,
+        ):
+            sync_card.layout().addWidget(widget)
+        self._add_section(sync_card)
+
+        corr = data.get("correlation") if isinstance(data.get("correlation"), dict) else {}
+        corr_card = self._new_card("unrelatedEventsSection", "无法关联事件")
+        corr_label = QLabel(corr_card)
+        corr_label.setObjectName("unrelatedEventsLabel")
+        corr_label.setWordWrap(True)
+        corr_status = str(corr.get("status") or "not_collected")
+        corr_reason = str(corr.get("reason") or "")
+        if corr_status == "not_collected":
+            text = i18n.translate_text("未采集")
+        elif corr_reason:
+            text = "{}: {}".format(
+                i18n.translate_text("无法关联事件"), corr_reason
+            )
+        else:
+            text = "{}: {}".format(
+                i18n.translate_text("无法关联事件"), corr_status
+            )
+        corr_label.setText(text)
+        corr_card.layout().addWidget(corr_label)
+        self._add_section(corr_card)
+        self._section_context["extra_evidence"] = list(
+            data.get("evidence") or []
+        )
+
+    def _build_incomplete_sections(self, presentation):
+        card = self._new_card("incompleteSection", "缺失原因")
+        completeness = (
+            presentation.completeness
+            if isinstance(presentation.completeness, dict)
+            else {}
+        )
+        parts = []
+        missing = completeness.get("missing") or []
+        if isinstance(missing, (list, tuple)) and missing:
+            parts.append(
+                "{}: {}".format(
+                    i18n.translate_text("缺失"),
+                    ", ".join(str(item) for item in missing),
+                )
+            )
+        recommendations = list(presentation.recommendations or [])
+        if recommendations:
+            parts.append("；".join(str(item) for item in recommendations))
+        if not parts:
+            parts.append("报告缺少可读数据，请确认采集是否完整完成")
+        label = QLabel("不完整 · " + " · ".join(parts), card)
+        label.setObjectName("incompleteReasonLabel")
+        label.setWordWrap(True)
+        card.layout().addWidget(label)
+        missing_label = QLabel(card)
+        missing_label.setObjectName("incompleteMissingLabel")
+        coverage = completeness.get("coverage")
+        missing_label.setText(
+            "{}: {}".format(
+                i18n.translate_text("覆盖率"),
+                "{}%".format(int(round(float(coverage) * 100)))
+                if coverage is not None
+                else i18n.translate_text("未采集"),
+            )
+        )
+        card.layout().addWidget(missing_label)
+        self._add_section(card)
+
+    # --------------------------------------------------------------- linkage
+
+    def _update_time_position(self):
+        label = getattr(self, "time_position_label", None) or getattr(
+            self, "current_time_label", None
+        )
+        if label is None:
+            return
+        if self.current_time is None:
+            label.setText(i18n.translate_text("当前定位: --"))
+            return
+        label.setText(
+            "{}: {} {}".format(
+                i18n.translate_text("当前定位"),
+                format_number(self.current_time, 2),
+                i18n.translate_text("秒"),
+            )
+        )
+
+    def _point_time(self, point):
+        if not isinstance(point, dict):
+            return None
+        for key in ("time", "x", "timestamp", "t"):
+            value = self._finite_value(point.get(key))
+            if value is not None:
+                return value
+        return None
+
+    def _on_chart_point_activated(self, point):
+        if not isinstance(point, dict):
+            point = {}
+        self.current_point = dict(point)
+        time_value = self._point_time(point)
+        if time_value is not None:
+            self.current_time = time_value
+        label = str(
+            point.get("label")
+            or point.get("type_label")
+            or point.get("type")
+            or point.get("series")
+            or point.get("name")
+            or "图表"
+        )
+        parts = [i18n.translate_text("已定位")]
+        if time_value is not None:
+            parts.append(
+                "{} {} {}".format(
+                    "t=",
+                    format_number(time_value, 2),
+                    i18n.translate_text("秒"),
+                )
+            )
+        parts.append(i18n.translate_text(label))
+        value = self._finite_value(
+            point.get("value", point.get("y"))
+        )
+        if value is not None:
+            parts.append(
+                self._format_value_text(value, point.get("unit", ""), 4)
+            )
+        self._update_time_position()
+        message = " · ".join(parts)
+        self._set_status(message)
+        self._log("定位图表: {}".format(message))
+
+    def _on_hotspot_activated(self, hotspot):
+        if not isinstance(hotspot, dict):
+            return
+        self.current_hotspot = dict(hotspot)
+        time_value = self._point_time(hotspot)
+        if time_value is not None:
+            self.current_time = time_value
+        label = str(
+            hotspot.get("type_label")
+            or hotspot.get("label")
+            or hotspot.get("type")
+            or "热点"
+        )
+        parts = [i18n.translate_text("已定位")]
+        if time_value is not None:
+            parts.append(
+                "t={} {}".format(
+                    format_number(time_value, 2), i18n.translate_text("秒")
+                )
+            )
+        parts.append(i18n.translate_text(label))
+        value = self._finite_value(hotspot.get("value"))
+        if value is not None:
+            parts.append(
+                self._format_value_text(value, hotspot.get("unit", ""), 4)
+            )
+        self._update_time_position()
+        message = " · ".join(parts)
+        self._set_status(message)
+        self._log("定位热点: {}".format(message))
+        capture_name = str(
+            hotspot.get("capture")
+            or hotspot.get("capture_name")
+            or hotspot.get("name")
+            or ""
+        ).strip()
+        if capture_name:
+            self._select_capture(capture_name)
+
+    def _select_capture(self, name):
+        for row in range(self.capture_list.count()):
+            item = self.capture_list.item(row)
+            if item is None:
+                continue
+            data = item.data(Qt.UserRole)
+            if data is not None and str(data) == name:
+                if self.capture_list.currentRow() != row:
+                    self.capture_list.setCurrentRow(row)
+                return True
+        return False
+
+    def _on_pie_category_activated(self, category, chart_key=""):
+        self.current_category = str(category)
+        message = "{}: {}".format(
+            i18n.translate_text("已选择分类"), i18n.translate_text(str(category))
+        )
+        self._set_status(message)
+        self._log("图表分类: {} ({})".format(category, chart_key))
+        table = self.hotspot_table
+        if table is not None:
+            for row in range(table.rowCount()):
+                hotspot = table.hotspot_at(row)
+                if not isinstance(hotspot, dict):
+                    continue
+                names = {
+                    str(hotspot.get("instance") or ""),
+                    str(hotspot.get("label") or ""),
+                    str(hotspot.get("type") or ""),
+                    str(hotspot.get("source") or ""),
+                }
+                if category in names:
+                    table.selectRow(row)
+                    break
+
+    # ------------------------------------------------------- logs/captures
 
     def _populate_logs(self, logs):
         counts = log_point_counts(logs if isinstance(logs, dict) else {})
@@ -450,13 +2024,21 @@ class ReportDetailPage(QWidget):
             self.capture_detail.show_error(str(payload))
             self._log("[错误] {}".format(payload))
             return
-        kind, data, _path = payload
+        kind, data, path = payload
+        self._capture_documents[name] = data
+        self._capture_paths[name] = path
+        self._capture_kinds[name] = kind
         try:
             self.capture_detail.set_document(
                 data, kind=kind, report=self.report, name=name
             )
         except Exception:
             logger.exception("failed to render capture detail")
+        if self._presentation is not None:
+            try:
+                self._build_presentation_sections(self._presentation)
+            except Exception:
+                logger.exception("failed to refresh presentation sections")
 
     def _report_dir(self):
         service = self._service
