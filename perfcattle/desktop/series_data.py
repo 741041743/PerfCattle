@@ -446,6 +446,12 @@ def format_measurement(value, unit="", decimals=4):
         return None
     unit = str(unit or "").strip()
     number = _finite_number(value)
+    if number is None:
+        if isinstance(value, (int, float)):
+            return None
+        text_value = str(value).strip().lower()
+        if text_value in ("nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+            return None
     if unit == "ratio" and number is not None:
         percent = number * 100.0
         if abs(percent - round(percent)) < 1e-9:
@@ -1057,13 +1063,13 @@ def gpu_capture_metrics(report, documents=None, scene_dir="", capture_paths=None
     counters = _mapping_of(doc.get("frame_gpu_counters"))
     if not counters:
         counters = _mapping_of(summary.get("frame_gpu_counters"))
-    if not counters and isinstance(capture_paths, dict):
+    if not counters and isinstance(capture_paths, dict) and scene_dir:
         path = capture_paths.get(name)
-        if path:
+        if path and _within_root(str(path), str(scene_dir)):
             directory = os.path.dirname(os.path.abspath(str(path)))
-            counters = _mapping_of(
-                _safe_read_json(os.path.join(directory, "gpu_counters.json"))
-            )
+            counter_path = os.path.join(directory, "gpu_counters.json")
+            if _within_root(counter_path, str(scene_dir)):
+                counters = _mapping_of(_safe_read_json(counter_path))
     if not counters and scene_dir and name:
         counter_path = os.path.join(
             str(scene_dir), "gpu", name, "gpu_counters.json"
@@ -1360,6 +1366,12 @@ def unified_capture_metrics(report, documents=None, scene_dir=""):
             rel = refs.get(key)
             if not isinstance(rel, str) or not rel:
                 continue
+            if scene_dir:
+                candidate = rel if os.path.isabs(rel) else os.path.join(
+                    str(scene_dir), rel
+                )
+                if not _within_root(candidate, str(scene_dir)):
+                    continue
             evidence.append(
                 {
                     "kind": "capture",

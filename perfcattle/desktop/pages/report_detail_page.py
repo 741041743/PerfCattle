@@ -1011,7 +1011,7 @@ class ReportDetailPage(QWidget):
         chart = LineChartWidget(frame)
         chart.setObjectName("{}TrendChart".format(key))
         chart.setProperty("chartKey", key)
-        chart.set_title(title)
+        chart.set_title(i18n.translate_text(title))
         chart.set_series(series or [])
         if references:
             chart.set_reference_lines(references)
@@ -1141,7 +1141,7 @@ class ReportDetailPage(QWidget):
             pie = PieChartWidget(frame)
             pie.setObjectName("{}PieChart".format(key))
             pie.setProperty("chartKey", key)
-            pie.set_title(title)
+            pie.set_title(i18n.translate_text(title))
             pie.set_data(items or [])
             pie.categorySelected.connect(
                 lambda label, chart_key=key: self._on_pie_category_activated(
@@ -1592,7 +1592,7 @@ class ReportDetailPage(QWidget):
         trend_series = data.get("trend_series") or []
         chart = LineChartWidget(trend_card)
         chart.setObjectName("snapshotTrendChart")
-        chart.set_title("快照趋势")
+        chart.set_title(i18n.translate_text("快照趋势"))
         chart.set_series(trend_series)
         chart.pointActivated.connect(self._on_chart_point_activated)
         trend_card.layout().addWidget(chart, 1)
@@ -1993,10 +1993,6 @@ class ReportDetailPage(QWidget):
             parts.append(
                 self._format_value_text(value, point.get("unit", ""), 4)
             )
-        self._update_time_position()
-        message = " · ".join(parts)
-        self._set_status(message)
-        self._log("定位图表: {}".format(message))
         capture_name = str(
             point.get("capture")
             or point.get("capture_name")
@@ -2011,7 +2007,17 @@ class ReportDetailPage(QWidget):
                 event_index = int(event_index)
             except (TypeError, ValueError):
                 event_index = None
-        self._seek_capture(event_index=event_index, time=time_value)
+        seek_result = self._seek_capture(
+            event_index=event_index,
+            time=time_value,
+            side=point.get("side"),
+        )
+        if seek_result is False:
+            parts[0] = i18n.translate_text("未匹配抓取事件")
+        self._update_time_position()
+        message = " · ".join(parts)
+        self._set_status(message)
+        self._log("定位图表: {}".format(message))
 
     def _on_hotspot_activated(self, hotspot):
         if not isinstance(hotspot, dict):
@@ -2039,10 +2045,6 @@ class ReportDetailPage(QWidget):
             parts.append(
                 self._format_value_text(value, hotspot.get("unit", ""), 4)
             )
-        self._update_time_position()
-        message = " · ".join(parts)
-        self._set_status(message)
-        self._log("定位热点: {}".format(message))
         capture_name = str(
             hotspot.get("capture")
             or hotspot.get("capture_name")
@@ -2057,25 +2059,53 @@ class ReportDetailPage(QWidget):
                 event_index = int(event_index)
             except (TypeError, ValueError):
                 event_index = None
-        self._seek_capture(event_index=event_index, time=time_value)
+        seek_result = self._seek_capture(
+            event_index=event_index,
+            time=time_value,
+            side=hotspot.get("side"),
+        )
+        if seek_result is False:
+            parts[0] = i18n.translate_text("未匹配抓取事件")
+        self._update_time_position()
+        message = " · ".join(parts)
+        self._set_status(message)
+        self._log("定位热点: {}".format(message))
 
-    def _seek_capture(self, event_index=None, time=None):
+    def _seek_capture(self, event_index=None, time=None, side=None):
+        """Locate a capture event/time; return True/False when attempted.
+
+        ``None`` means no capture event was available or the seek was queued
+        until the selected capture finishes loading.
+        """
         if event_index is None and time is None:
-            return False
+            return None
         detail = self.capture_detail
         seek = getattr(detail, "seek_event", None)
         if not callable(seek):
             seek = getattr(detail, "select_event", None)
         if not callable(seek):
-            return False
+            return None
         if getattr(detail, "kind", None) is None:
+            if self.capture_list.count() == 0:
+                return None
             self._pending_capture_seek = {
                 "event_index": event_index,
                 "time": time,
+                "side": side,
+                "capture_name": self.current_capture_name,
             }
-            return False
+            return None
+        kwargs = {"event_index": event_index, "time": time}
+        if side:
+            kwargs["side"] = side
         try:
-            return bool(seek(event_index=event_index, time=time))
+            return bool(seek(**kwargs))
+        except TypeError:
+            try:
+                return bool(seek(event_index=event_index, time=time))
+            except Exception:
+                logger.exception("capture seek failed")
+                return False
         except Exception:
             logger.exception("capture seek failed")
             return False
@@ -2085,14 +2115,38 @@ class ReportDetailPage(QWidget):
         if not pending:
             return False
         self._pending_capture_seek = None
+        target = pending.get("capture_name")
+        if (
+            target is not None
+            and self.current_capture_name is not None
+            and target != self.current_capture_name
+        ):
+            return False
         detail = self.capture_detail
         seek = getattr(detail, "seek_event", None)
         if not callable(seek):
             seek = getattr(detail, "select_event", None)
         if not callable(seek) or getattr(detail, "kind", None) is None:
             return False
+        kwargs = {
+            "event_index": pending.get("event_index"),
+            "time": pending.get("time"),
+        }
+        if pending.get("side"):
+            kwargs["side"] = pending.get("side")
         try:
-            return bool(seek(**pending))
+            return bool(seek(**kwargs))
+        except TypeError:
+            try:
+                return bool(
+                    seek(
+                        event_index=pending.get("event_index"),
+                        time=pending.get("time"),
+                    )
+                )
+            except Exception:
+                logger.exception("pending capture seek failed")
+                return False
         except Exception:
             logger.exception("pending capture seek failed")
             return False
@@ -2244,6 +2298,9 @@ class ReportDetailPage(QWidget):
             return
         name = str(name)
         self.current_capture_name = name
+        pending = self._pending_capture_seek
+        if pending and pending.get("capture_name") not in (None, name):
+            self._pending_capture_seek = None
         if self._closed or self._service_closed():
             self._capture_token = None
             self.capture_detail.show_error("服务已关闭")
@@ -2280,6 +2337,9 @@ class ReportDetailPage(QWidget):
             return
         name = token[1]
         if not ok:
+            pending = self._pending_capture_seek
+            if pending and pending.get("capture_name") in (None, name):
+                self._pending_capture_seek = None
             self.capture_detail.show_error(str(payload))
             self._log("[错误] {}".format(payload))
             return

@@ -937,6 +937,9 @@ def test_format_value_units_snapshot_diff_and_incomplete_coverage(tmp_path, page
     assert page._format_value_text(0.8, "ratio") == "80%"
     assert page._format_value_text(8192, "B") == "8.00 KB"
     assert page._format_value_text(4, "个") == "4 个"
+    assert page._format_value_text(float("nan"), "ms") == "未采集"
+    assert page._format_value_text(float("inf"), "ratio") == "未采集"
+    assert page._format_value_text(float("-inf"), "B") == "未采集"
     try:
         i18n.set_language("en")
         assert page._format_value_text(4, "个") == "4 items"
@@ -1018,6 +1021,9 @@ def test_english_mode_unified_incomplete_and_recommendations(tmp_path):
             page.set_report(
                 performance_report(tmp_path, _performance_logs(low_fps=True))
             )
+            chart_titles = [chart.title() for chart in page.findChildren(LineChartWidget)]
+            assert "CPU / GPU Usage (%)" in chart_titles
+            assert not any("使用率" in title for title in chart_titles)
             overview = _labels_text(page.findChild(QWidget, "reportOverviewSection"))
             assert "Recommendations:" in overview
             assert "Jank detected; use slow-frame hotspots to locate stalls" in overview
@@ -1080,9 +1086,15 @@ def test_capture_detail_seek_event_and_page_activation_linkage(tmp_path, qtbot):
         assert "1" in detail.position_label.text()
         assert detail.position_label.isHidden() is False
 
-        assert detail.seek_event(time=1.0) is True
+        # Event timestamps are device-domain; report-relative default time
+        # matching must not silently match them.
+        assert detail.seek_event(time=1.0) is False
+        assert "未匹配事件" in detail.position_label.text()
+        assert detail.seek_event(time=1.0, clock_domain="device") is True
         assert detail.current_event_index == 0
         assert detail.tables["events"].currentRow() == 0
+        assert detail.seek_event(time=1.1, clock_domain="device") is False
+        assert detail.seek_event(time=1.0, match_time=False) is False
         assert detail.select_event(event_index=999) is False
         assert detail.current_event_index == 999
         assert "未匹配事件" in detail.position_label.text()
@@ -1112,6 +1124,10 @@ def test_capture_detail_seek_event_and_page_activation_linkage(tmp_path, qtbot):
         page._on_chart_point_activated({"series": "FPS", "x": 0.5, "y": 60.0})
         assert page.current_time == pytest.approx(0.5)
         assert page.capture_detail.current_time == pytest.approx(0.5)
+        # Frame events have no report-relative timestamps; do not claim the
+        # capture event was located.
+        assert "未匹配抓取事件" in page.status_label.text()
+        assert "已定位" not in page.status_label.text()
     finally:
         page.close()
 
@@ -1160,4 +1176,247 @@ def test_frame_time_fallback_title_and_series_data_minor_fixes(tmp_path, page):
     }
     assert kpis_bytes["vram"]["value"] == pytest.approx(2.0)
     assert kpis_bytes["vram"]["unit"] == "MB"
+
+# ------------------------------------------------ task 4 review fix round 2
+
+
+def _gpu_seek_document():
+    return {
+        "format": "perfcattle-gpu-capture",
+        "format_version": 1,
+        "api": "d3d11",
+        "adapter": {"vendor_id": 1, "device_id": 2, "description": "GPU"},
+        "frame": {"index": 1, "begin_ns": 1000, "end_ns": 26000},
+        "resources": [
+            {"id": 1, "kind": "texture2d", "name": "albedo", "width": 4, "height": 4, "format": "R8G8B8A8_UNORM", "length": 0}
+        ],
+        "events": [
+            {
+                "index": 0,
+                "kind": "clear",
+                "name": "Clear",
+                "timestamp_ns": 2_000_000_000,
+                "details": {},
+            },
+            {
+                "index": 1,
+                "kind": "draw",
+                "name": "DrawIndexed",
+                "timestamp_ns": 3_000_000_000,
+                "details": {"index_count": 36, "vertex_count": 24, "instance_count": 1},
+            },
+        ],
+        "warnings": [],
+        "complete": True,
+    }
+
+
+def test_gpu_seek_clock_domain_tolerance_and_inner_event_tab():
+    detail = CaptureDetail()
+    try:
+        detail.set_document(_gpu_seek_document(), kind="gpu")
+        assert detail.kind == "gpu"
+        # Default report-clock time cannot match device timestamp_ns.
+        assert detail.seek_event(time=3.0) is False
+        assert detail.gpu_detail.events_table.currentRow() == -1
+        assert "未匹配事件" in detail.position_label.text()
+
+        # Explicit device-domain match within tight tolerance selects the row.
+        assert detail.seek_event(time=3.02, clock_domain="device", match_time=True) is True
+        assert detail.current_event_index == 1
+        assert detail.gpu_detail.events_table.currentRow() == 1
+        # Device aliases such as "gpu" map to the device clock domain.
+        assert detail.seek_event(time=3.0, clock_domain="gpu") is True
+        assert detail.gpu_detail.events_table.currentRow() == 1
+
+        # Too far from any device timestamp remains unmatched.
+        assert detail.seek_event(time=3.5, clock_domain="device") is False
+        assert "未匹配事件" in detail.position_label.text()
+
+        # Event-row selection must switch the inner GPU detail tab to Events.
+        detail.gpu_detail.tabs.setCurrentIndex(1)
+        assert detail.seek_event(event_index=1) is True
+        assert detail.gpu_detail.tabs.currentIndex() == 0
+        assert detail.gpu_detail.events_table.currentRow() == 1
+    finally:
+        detail.close()
+
+
+def test_unified_seek_side_targeting_and_approximate_note(tmp_path):
+    from tests.test_unified_capture_desktop import _unified_scene
+
+    report, name = _unified_scene(tmp_path)
+    detail = CaptureDetail()
+    try:
+        detail.set_capture(report, name)
+        assert detail.kind == "unified"
+        assert detail.unified_unity_detail is not None
+        assert detail.unified_gpu_detail is not None
+
+        assert detail.seek_event(event_index=1, side="gpu") is True
+        assert detail.unified_gpu_detail.current_event_index == 1
+        assert detail.unified_unity_detail.current_event_index is None
+        assert detail.tabs.currentWidget() is detail.unified_gpu_detail
+        assert "GPU 侧" in detail.position_label.text()
+
+        assert detail.seek_event(event_index=1, side="unity") is True
+        assert detail.unified_unity_detail.current_event_index == 1
+        assert detail.tabs.currentWidget() is detail.unified_unity_detail
+        assert "Unity 侧" in detail.position_label.text()
+
+        # Without explicit side both sides match by index -> approximate note,
+        # not a false verified per-event correlation.
+        assert detail.seek_event(event_index=1) is True
+        assert detail.unified_unity_detail.current_event_index == 1
+        assert detail.unified_gpu_detail.current_event_index == 1
+        assert "按序号近似定位" in detail.position_label.text()
+
+        # Cleared/inactive side is skipped; a single-side hit is labeled Unity.
+        detail.unified_gpu_detail.clear()
+        assert detail.seek_event(event_index=3) is True
+        assert detail.unified_unity_detail.current_event_index == 3
+        assert detail.tabs.currentWidget() is detail.unified_unity_detail
+        assert "Unity 侧" in detail.position_label.text()
+        assert "按序号近似定位" not in detail.position_label.text()
+    finally:
+        detail.close()
+
+
+def test_pending_capture_seek_cleared_on_capture_failure(tmp_path, qtbot):
+    report = unity_report(tmp_path)
+    report.captures = [{"kind": "frame", "name": "missing.json", "size": 1}]
+    service = FakeReportService(tmp_path)
+    page = ReportDetailPage(service)
+    try:
+        page.set_report(report)
+        page._on_hotspot_activated(
+            {"event_index": 1, "label": "event", "type": "event"}
+        )
+        assert page._pending_capture_seek is not None
+        assert page._pending_capture_seek.get("capture_name") == "missing.json"
+        assert qtbot.wait_until(lambda: bool(page.capture_detail.error))
+        assert page._pending_capture_seek is None
+    finally:
+        page.close()
+
+
+def test_capture_preview_unified_refs_and_gpu_counters_scene_sandbox(tmp_path):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage
+    from perfcattle.desktop.series_data import (
+        gpu_capture_metrics,
+        unified_capture_metrics,
+    )
+
+    scene_dir = tmp_path / "scene"
+    (scene_dir / "unity").mkdir(parents=True)
+    outside_image = tmp_path / "outside.png"
+    image = QImage(4, 4, QImage.Format_ARGB32)
+    image.fill(Qt.red)
+    assert image.save(str(outside_image))
+    report = ReportData(
+        scene="scene",
+        path=str(scene_dir),
+        metadata={},
+        result={},
+        logs={},
+        captures=[],
+        time_range={},
+    )
+
+    frame_doc = {
+        "format": "perfcattle-frame-debugger",
+        "format_version": 1,
+        "events": [
+            {
+                "index": 0,
+                "name": "Clear",
+                "type_name": "ClearAll",
+                "detail": {},
+            }
+        ],
+        "preview": {"file": "../outside.png", "width": 4, "height": 4},
+    }
+    detail = CaptureDetail()
+    try:
+        detail.set_document(
+            frame_doc,
+            kind="frame",
+            report=report,
+            name="frame.frame-debugger.json",
+        )
+        assert detail.preview_label.isHidden() is True
+
+        bad_unified = {
+            "format": "perfcattle-unified-frame",
+            "sync": {"status": "exact", "mode": "strict_single_step"},
+            "unity": {"json": "../outside_unity.json"},
+            "gpu": {"capture_json": "../outside_gpu.json"},
+        }
+        detail.set_document(
+            bad_unified,
+            kind="unified",
+            report=report,
+            name="unified_frame_tok.json",
+        )
+        assert detail.error
+        assert detail.tables == {}
+    finally:
+        detail.close()
+
+    # GPU counters derived from capture_paths must remain inside scene_dir.
+    cap_dir = scene_dir / "gpu" / "cap"
+    cap_dir.mkdir(parents=True)
+    capture_json = cap_dir / "capture.json"
+    capture_json.write_text(json.dumps(_gpu_seek_document()), encoding="utf-8")
+    (cap_dir / "gpu_counters.json").write_text(
+        json.dumps({"gpu_overdraw": 2.5}), encoding="utf-8"
+    )
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_capture = outside_dir / "capture.json"
+    outside_capture.write_text("{}", encoding="utf-8")
+    (outside_dir / "gpu_counters.json").write_text(
+        json.dumps({"gpu_overdraw": 9.9}), encoding="utf-8"
+    )
+    gpu_report = {
+        "captures": [{"kind": "gpu", "name": "cap"}],
+        "logs": {},
+    }
+    gpu_doc = _gpu_seek_document()
+    inside_kpis = {
+        item["key"]: item
+        for item in gpu_capture_metrics(
+            gpu_report,
+            {"cap": gpu_doc},
+            scene_dir=str(scene_dir),
+            capture_paths={"cap": str(capture_json)},
+        )["kpis"]
+    }
+    assert inside_kpis["overdraw"]["value"] == pytest.approx(2.5)
+    outside_report = {"captures": [{"kind": "gpu", "name": "cap2"}], "logs": {}}
+    outside_kpis = {
+        item["key"]: item
+        for item in gpu_capture_metrics(
+            outside_report,
+            {"cap2": gpu_doc},
+            scene_dir=str(scene_dir),
+            capture_paths={"cap2": str(outside_capture)},
+        )["kpis"]
+    }
+    assert outside_kpis["overdraw"]["value"] is None
+
+    # Unified side evidence refs escaping the scene are dropped.
+    unified_doc = {
+        "format": "perfcattle-unified-frame",
+        "sync": {"status": "exact", "mode": "strict_single_step"},
+        "unity": {"json": "../outside_unity.json"},
+        "gpu": {"capture_json": "../outside_gpu.json"},
+    }
+    unified_data = unified_capture_metrics(
+        {"captures": [{"kind": "unified", "name": "unified.json"}], "logs": {}},
+        {"unified.json": unified_doc},
+        scene_dir=str(scene_dir),
+    )
+    assert unified_data["evidence"] == []
 

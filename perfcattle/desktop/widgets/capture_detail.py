@@ -37,6 +37,7 @@ from perfcattle.unity.frame_analysis import analyze_frame_debugger
 from perfcattle.unity.unified_capture import UNIFIED_FRAME_FORMAT
 
 _MISSING = "--"
+SEEK_TIME_TOLERANCE_SECONDS = 0.05
 
 
 
@@ -244,6 +245,17 @@ def load_capture(report, name, loader=None):
     return kind, data, path
 
 
+def _within_directory(path, directory):
+    if not path or not directory:
+        return False
+    try:
+        dir_real = os.path.realpath(str(directory))
+        target_real = os.path.realpath(str(path))
+        return os.path.commonpath([dir_real, target_real]) == dir_real
+    except (OSError, ValueError):
+        return False
+
+
 class CaptureDetail(QWidget):
     """Render one capture's summary, tables, preview and event list.
 
@@ -372,23 +384,54 @@ class CaptureDetail(QWidget):
         self._show_error(message)
 
     @staticmethod
-    def _event_time_seconds(event):
+    def _event_time_info(event):
+        """Return ``(seconds, clock_domain)`` for an event timestamp."""
         if not isinstance(event, dict):
-            return None
+            return None, ""
+        explicit = str(
+            event.get("clock_domain") or event.get("time_domain") or ""
+        ).strip().lower()
+        if explicit in ("report", "relative", "scene", "timeline"):
+            domain = "report"
+        elif explicit:
+            domain = "device"
+        else:
+            domain = "device"
+        for key in ("report_time", "relative_time"):
+            value = event.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                try:
+                    return float(value), "report"
+                except (TypeError, ValueError, OverflowError):
+                    pass
         timestamp_ns = event.get("timestamp_ns")
         if isinstance(timestamp_ns, (int, float)) and not isinstance(timestamp_ns, bool):
             try:
-                return float(timestamp_ns) / 1e9
+                return float(timestamp_ns) / 1e9, domain
             except (TypeError, ValueError, OverflowError):
                 pass
         for key in ("time_seconds", "time", "timestamp"):
             value = event.get(key)
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 try:
-                    return float(value)
+                    return float(value), domain
                 except (TypeError, ValueError, OverflowError):
                     continue
-        return None
+        return None, ""
+
+    @staticmethod
+    def _event_time_seconds(event):
+        value, _domain = CaptureDetail._event_time_info(event)
+        return value
+
+    @staticmethod
+    def _normalize_clock_domain(value):
+        text = str(value or "report").strip().lower()
+        if text in ("report", "relative", "scene", "timeline"):
+            return "report"
+        if text in ("device", "gpu", "unity", "clock"):
+            return "device"
+        return text
 
     @staticmethod
     def _as_event_index(value):
@@ -404,9 +447,12 @@ class CaptureDetail(QWidget):
         if value is None or isinstance(value, bool):
             return None
         try:
-            return float(value)
+            result = float(value)
         except (TypeError, ValueError, OverflowError):
             return None
+        if result != result or result in (float("inf"), float("-inf")):
+            return None
+        return result
 
     def _event_table(self):
         if self.kind == "gpu":
@@ -415,7 +461,7 @@ class CaptureDetail(QWidget):
             return self.tables.get("events")
         return None
 
-    def _find_event_row(self, event_index=None, time=None):
+    def _find_event_row(self, event_index=None, time=None, *, clock_domain="report", match_time=True):
         if event_index is not None:
             for meta in self._event_meta:
                 if meta.get("index") == event_index:
@@ -428,11 +474,12 @@ class CaptureDetail(QWidget):
                         continue
                     if self._as_event_index(item.text()) == event_index:
                         return row
-        if time is not None:
+        if time is not None and match_time:
             best_row = None
-            best_time = None
             best_diff = None
             for meta in self._event_meta:
+                if meta.get("clock_domain") != clock_domain:
+                    continue
                 row_time = meta.get("time")
                 if row_time is None:
                     continue
@@ -440,11 +487,11 @@ class CaptureDetail(QWidget):
                 if best_diff is None or diff < best_diff:
                     best_diff = diff
                     best_row = meta.get("row")
-                    best_time = row_time
-            if best_row is not None and best_diff is not None and best_diff <= 0.5:
-                return best_row
-            if best_row is not None and best_diff is not None:
-                # Prefer the nearest timed row when no exact time exists.
+            if (
+                best_row is not None
+                and best_diff is not None
+                and best_diff <= SEEK_TIME_TOLERANCE_SECONDS
+            ):
                 return best_row
         return None
 
@@ -457,13 +504,29 @@ class CaptureDetail(QWidget):
         item = table.item(row, 0)
         if item is not None:
             table.scrollToItem(item, QAbstractItemView.PositionAtCenter)
+        if self.kind == "gpu":
+            inner_tabs = getattr(self.gpu_detail, "tabs", None)
+            if inner_tabs is not None:
+                inner_index = inner_tabs.indexOf(table)
+                if inner_index >= 0:
+                    inner_tabs.setCurrentIndex(inner_index)
         index = self.tabs.indexOf(table)
         if index >= 0:
             self.tabs.setCurrentIndex(index)
         return True
 
-    def _update_position_label(self, event_index=None, time=None, matched=True):
+    def _update_position_label(
+        self,
+        event_index=None,
+        time=None,
+        matched=True,
+        *,
+        side=None,
+        note=None,
+    ):
         parts = []
+        if side:
+            parts.append(i18n.translate_text(side))
         if event_index is not None:
             parts.append(
                 "{}: #{}".format(i18n.translate_text("事件"), event_index)
@@ -478,39 +541,123 @@ class CaptureDetail(QWidget):
             )
         if not matched:
             parts.append(i18n.translate_text("未匹配事件"))
+        if note:
+            parts.append(i18n.translate_text(note))
         text = " · ".join(parts)
         self.position_label.setText(text)
         self.position_label.setHidden(not bool(text))
 
-    def seek_event(self, event_index=None, time=None, *, time_seconds=None):
+    def _seek_unified(
+        self,
+        index,
+        timestamp,
+        *,
+        side=None,
+        clock_domain="report",
+        match_time=True,
+    ):
+        side_key = str(side or "").strip().lower()
+        if side_key in ("unified", "unified_frame"):
+            side_key = ""
+        details = {
+            "unity": self.unified_unity_detail,
+            "gpu": self.unified_gpu_detail,
+        }
+        if side_key:
+            targets = [(side_key, details.get(side_key))]
+        else:
+            targets = [
+                ("unity", self.unified_unity_detail),
+                ("gpu", self.unified_gpu_detail),
+            ]
+        matched = []
+        for name, detail in targets:
+            if detail is None or getattr(detail, "kind", None) is None:
+                continue
+            ok = detail.seek_event(
+                event_index=index,
+                time=timestamp,
+                clock_domain=clock_domain,
+                match_time=match_time,
+            )
+            if ok:
+                matched.append((name, detail))
+        chosen = None
+        note = None
+        side_label = None
+        if side_key:
+            side_label = "Unity 侧" if side_key == "unity" else "GPU 侧"
+            if matched:
+                chosen = matched[0]
+            target_detail = details.get(side_key)
+            if target_detail is not None:
+                tab_index = self.tabs.indexOf(target_detail)
+                if tab_index >= 0:
+                    self.tabs.setCurrentIndex(tab_index)
+        elif len(matched) == 1:
+            chosen = matched[0]
+            side_label = "Unity 侧" if chosen[0] == "unity" else "GPU 侧"
+        elif len(matched) > 1:
+            chosen = matched[0]
+            side_label = "Unity + GPU"
+            note = "按序号近似定位"
+            tab_index = self.tabs.indexOf(chosen[1])
+            if tab_index >= 0:
+                self.tabs.setCurrentIndex(tab_index)
+        if chosen is not None:
+            detail = chosen[1]
+            if detail.current_event_index is not None:
+                index = detail.current_event_index
+            if detail.current_time is not None:
+                timestamp = detail.current_time
+        self.current_event_index = index
+        self.current_time = timestamp
+        self._update_position_label(
+            index,
+            timestamp,
+            matched=bool(matched),
+            side=side_label,
+            note=note,
+        )
+        return bool(matched)
+
+    def seek_event(
+        self,
+        event_index=None,
+        time=None,
+        *,
+        time_seconds=None,
+        side=None,
+        clock_domain="report",
+        match_time=True,
+    ):
         """Select the event row matching ``event_index`` or ``time``.
 
-        Updates ``current_event_index``/``current_time`` and the visible
-        position label even when no table row can be matched.
+        Time matching only compares events from the requested ``clock_domain``
+        (default ``report``); device timestamps such as GPU ``timestamp_ns`` are
+        never silently treated as report-relative seconds. Updates
+        ``current_event_index``/``current_time`` and the visible position label
+        even when no table row can be matched.
         """
         if time is None and time_seconds is not None:
             time = time_seconds
         index = self._as_event_index(event_index)
         timestamp = self._as_time(time)
+        clock_domain = self._normalize_clock_domain(clock_domain)
         if self.kind == "unified":
-            found = False
-            for detail in (
-                self.unified_unity_detail,
-                self.unified_gpu_detail,
-            ):
-                if detail is not None and detail.seek_event(
-                    event_index=index, time=timestamp
-                ):
-                    found = True
-                    if detail.current_event_index is not None:
-                        index = detail.current_event_index
-                    if detail.current_time is not None:
-                        timestamp = detail.current_time
-            self.current_event_index = index
-            self.current_time = timestamp
-            self._update_position_label(index, timestamp, matched=found)
-            return found
-        row = self._find_event_row(index, timestamp)
+            return self._seek_unified(
+                index,
+                timestamp,
+                side=side,
+                clock_domain=clock_domain,
+                match_time=match_time,
+            )
+        row = self._find_event_row(
+            index,
+            timestamp,
+            clock_domain=clock_domain,
+            match_time=match_time,
+        )
         if row is not None:
             table = self._event_table()
             if table is not None and row < len(self._event_meta):
@@ -529,14 +676,14 @@ class CaptureDetail(QWidget):
         self._update_position_label(index, timestamp, matched=False)
         return False
 
-    def select_event(self, event_index=None, time=None):
-        return self.seek_event(event_index=event_index, time=time)
+    def select_event(self, event_index=None, time=None, **kwargs):
+        return self.seek_event(event_index=event_index, time=time, **kwargs)
 
-    def seek_to(self, event_index=None, time=None):
-        return self.seek_event(event_index=event_index, time=time)
+    def seek_to(self, event_index=None, time=None, **kwargs):
+        return self.seek_event(event_index=event_index, time=time, **kwargs)
 
-    def seek(self, time=None, event_index=None):
-        return self.seek_event(event_index=event_index, time=time)
+    def seek(self, time=None, event_index=None, **kwargs):
+        return self.seek_event(event_index=event_index, time=time, **kwargs)
 
     @staticmethod
     def _report_value(report, name, default=""):
@@ -857,11 +1004,13 @@ class CaptureDetail(QWidget):
         for position, event in enumerate(events):
             if not isinstance(event, dict):
                 continue
+            event_time, event_domain = self._event_time_info(event)
             event_meta.append(
                 {
                     "row": len(event_rows),
                     "index": self._as_event_index(event.get("index", position)),
-                    "time": self._event_time_seconds(event),
+                    "time": event_time,
+                    "clock_domain": event_domain,
                 }
             )
             detail = event.get("detail")
@@ -944,6 +1093,10 @@ class CaptureDetail(QWidget):
             path = None
         if path is None or not os.path.isfile(path):
             return
+        if self._root and self._scene:
+            scene_dir = os.path.join(self._root, self._scene)
+            if not _within_directory(str(path), scene_dir):
+                return
         pixmap = QPixmap(str(path))
         if pixmap.isNull():
             return
@@ -992,12 +1145,18 @@ class CaptureDetail(QWidget):
         if not scene_dir or not os.path.isdir(scene_dir):
             self._show_error("无法定位综合帧所在报告目录")
             return
-        unity_path = os.path.join(
-            scene_dir, str(unity_ref.get("json") or "")
-        )
-        gpu_path = os.path.join(
-            scene_dir, str(gpu_ref.get("capture_json") or "")
-        )
+        unity_rel = str(unity_ref.get("json") or "")
+        gpu_rel = str(gpu_ref.get("capture_json") or "")
+        unity_path = os.path.join(scene_dir, unity_rel)
+        gpu_path = os.path.join(scene_dir, gpu_rel)
+        if (
+            not unity_rel
+            or not gpu_rel
+            or not _within_directory(unity_path, scene_dir)
+            or not _within_directory(gpu_path, scene_dir)
+        ):
+            self._show_error("综合帧原始数据路径无效")
+            return
         try:
             with open(unity_path, "r", encoding="utf-8-sig") as fp:
                 unity_doc = json.load(fp)
@@ -1149,11 +1308,13 @@ class CaptureDetail(QWidget):
         for position, event in enumerate(events):
             if not isinstance(event, dict):
                 continue
+            event_time, event_domain = self._event_time_info(event)
             event_meta.append(
                 {
                     "row": len(event_meta),
                     "index": self._as_event_index(event.get("index", position)),
-                    "time": self._event_time_seconds(event),
+                    "time": event_time,
+                    "clock_domain": event_domain,
                 }
             )
         self._event_meta = event_meta
