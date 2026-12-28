@@ -13,8 +13,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-COLUMNS = ("场景", "应用", "平台", "设备", "创建时间")
+COLUMNS = ("场景", "应用", "平台", "设备", "创建时间", "类型", "健康度", "摘要")
 SCENE_ROLE = Qt.UserRole + 1
+
+_TYPE_LABELS = {
+    "performance": "普通性能",
+    "memory": "内存快照",
+    "unity_frame": "Unity 抓帧",
+    "gpu_frame": "GPU 抓帧",
+    "unified_frame": "综合抓帧",
+    "incomplete": "不完整",
+}
+_HEALTH_LABELS = {
+    "good": "良好",
+    "warning": "警告",
+    "critical": "严重",
+    "incomplete": "不完整",
+}
 
 
 class ReportTable(QWidget):
@@ -47,11 +62,13 @@ class ReportTable(QWidget):
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        for column in range(len(COLUMNS)):
+            mode = (
+                QHeaderView.Stretch
+                if column == 1
+                else QHeaderView.ResizeToContents
+            )
+            header.setSectionResizeMode(column, mode)
         layout.addWidget(self.table, 1)
 
         self.empty_label = QLabel(
@@ -82,12 +99,17 @@ class ReportTable(QWidget):
             preview_index = None
             for row, report in enumerate(reports):
                 scene = str(_field(report, "scene", ""))
+                report_type = str(_field(report, "report_type", "") or "")
+                health = str(_field(report, "health", "") or "")
                 values = (
                     scene,
                     str(_field(report, "app", "")),
                     str(_field(report, "platform", "")),
                     str(_field(report, "devices", "")),
                     str(_field(report, "ctime", "")),
+                    _TYPE_LABELS.get(report_type, report_type),
+                    _HEALTH_LABELS.get(health, health),
+                    str(_field(report, "summary", "") or ""),
                 )
                 for column, value in enumerate(values):
                     item = QTableWidgetItem(value)

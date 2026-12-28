@@ -2072,6 +2072,81 @@ def test_load_report_handles_corrupt_result_json(tmp_path):
     assert data.logs["cpu"]["cpuAppData"]
 
 
+def test_list_reports_exposes_lightweight_presentation_summary(tmp_path):
+    report_dir = tmp_path / "report"
+    _write_scene(report_dir, "scene_a")
+    gpu_dir = report_dir / "scene_gpu"
+    gpu_dir.mkdir()
+    (gpu_dir / "result.json").write_text(
+        json.dumps({
+            "app": "demo",
+            "platform": "Windows",
+            "model": "gpu",
+            "ctime": "2026-03-01-00-00-00",
+        }),
+        encoding="utf-8",
+    )
+    service, _, _, _ = make_service(tmp_path, store=_real_store(report_dir))
+
+    reports = {item.scene: item for item in service.list_reports()}
+
+    perf = reports["scene_a"]
+    assert perf.report_type == "performance"
+    assert perf.health in ("good", "warning", "critical", "incomplete")
+    assert perf.anomaly_count == 0
+    assert isinstance(perf.completeness, dict)
+    assert perf.completeness["status"] in ("complete", "partial", "incomplete")
+    assert perf.summary
+    payload = perf.to_dict()
+    assert payload["report_type"] == "performance"
+    assert "completeness" in payload
+    assert "summary" in payload
+
+    gpu = reports["scene_gpu"]
+    assert gpu.report_type == "gpu_frame"
+    assert gpu.to_dict()["report_type"] == "gpu_frame"
+
+
+def test_load_report_populates_presentation_without_breaking_fields(tmp_path):
+    report_dir = tmp_path / "report"
+    _write_scene(report_dir, "scene_a")
+    service, _, _, _ = make_service(tmp_path, store=_real_store(report_dir))
+
+    data = service.load_report("scene_a")
+
+    assert isinstance(data, ReportData)
+    assert data.logs["cpu"]["cpuAppData"]
+    presentation = data.presentation
+    assert isinstance(presentation, dict)
+    assert presentation["report_type"] == "performance"
+    assert presentation["health"] in ("good", "warning", "critical", "incomplete")
+    assert presentation["completeness"]["status"]
+    assert {item["key"] for item in presentation["kpis"]} >= {
+        "duration", "sample_count", "coverage", "fps_avg", "fps_p1",
+        "jank_count", "cpu_p95", "gpu_p95", "render_p95",
+        "memory_peak", "memory_growth", "thermal_peak",
+    }
+    assert data.to_dict()["presentation"] == presentation
+
+
+def test_load_report_presentation_failure_does_not_break_report(tmp_path, monkeypatch):
+    report_dir = tmp_path / "report"
+    _write_scene(report_dir, "scene_a")
+    service, _, _, _ = make_service(tmp_path, store=_real_store(report_dir))
+
+    def _boom(_report):
+        raise RuntimeError("presentation failed")
+
+    monkeypatch.setattr(service_module, "build_presentation", _boom)
+
+    data = service.load_report("scene_a")
+
+    assert data.scene == "scene_a"
+    assert data.result["app"] == "com.example"
+    assert data.logs["cpu"]["cpuAppData"]
+    assert data.presentation == {}
+
+
 def test_export_report_uses_existing_exporter_and_copies_to_destination(tmp_path):
     report_dir = tmp_path / "report"
     _write_scene(report_dir, "scene_a")

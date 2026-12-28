@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import uuid
+from dataclasses import asdict
 
 from logzero import logger
 
@@ -84,6 +85,11 @@ from perfcattle.report.captures import (
     list_captures,
 )
 from perfcattle.report.manager import ReportStore
+from perfcattle.report.presentation import (
+    build_presentation,
+    classify_report,
+    report_completeness,
+)
 from perfcattle.report.unified_frames import (
     archive_unified_frame,
     list_unified_captures as list_unified_capture_rows,
@@ -2086,6 +2092,130 @@ class PerfCattleService:
     def _report_dir(self):
         return str(self.store.report_dir)
 
+    _REPORT_TYPE_LABELS = {
+        "performance": "普通性能",
+        "memory": "内存快照",
+        "unity_frame": "Unity 抓帧",
+        "gpu_frame": "GPU 抓帧",
+        "unified_frame": "综合抓帧",
+        "incomplete": "不完整",
+    }
+
+    def _light_captures_for_summary(self, report_dir, scene, scene_path):
+        """List capture entries without loading report logs or snapshots."""
+        captures = []
+        try:
+            folder = capture_folder(report_dir, scene)
+        except Exception:
+            folder = None
+        if folder is not None:
+            try:
+                children = sorted(folder.iterdir())
+            except OSError:
+                children = []
+            for path in children:
+                try:
+                    if not path.is_file() or path.is_symlink():
+                        continue
+                    stat = path.stat()
+                except OSError:
+                    continue
+                lowered = path.name.lower()
+                if lowered.endswith(SUFFIXES["frame"]):
+                    if path.name.startswith("unified_frame_"):
+                        continue
+                    kind = "frame"
+                elif lowered.endswith(SUFFIXES["memory"]):
+                    kind = "memory"
+                else:
+                    continue
+                captures.append(
+                    {"name": path.name, "size": stat.st_size, "kind": kind}
+                )
+        if os.path.isdir(os.path.join(scene_path, "gpu")):
+            try:
+                captures.extend(list_gpu_report_captures(scene_path))
+            except Exception as exc:
+                logger.debug("list GPU captures for summary failed: %s", exc)
+        if os.path.isdir(os.path.join(scene_path, "unified")):
+            try:
+                captures.extend(list_unified_report_captures(scene_path))
+            except Exception as exc:
+                logger.debug("list unified captures for summary failed: %s", exc)
+        return captures
+
+    def _report_summary_text(self, report_type, health, completeness):
+        label = self._REPORT_TYPE_LABELS.get(report_type, report_type or "报告")
+        if report_type == "incomplete":
+            return "无可读报告数据"
+        if report_type == "performance":
+            if completeness.get("status") == "incomplete":
+                return "{} · 数据不完整".format(label)
+            coverage = completeness.get("coverage")
+            if isinstance(coverage, (int, float)):
+                return "{} · 覆盖率 {}%".format(
+                    label, int(round(float(coverage) * 100))
+                )
+            return label
+        total = completeness.get("capture_count") or 0
+        validation = completeness.get("capture_validation") or {}
+        status_text = {
+            "ok": "已校验",
+            "unverified": "未严格校验",
+            "invalid": "校验失败",
+            "partial": "部分不完整",
+            "not_collected": "未找到捕获",
+            "not_applicable": "",
+        }.get(validation.get("status"), "")
+        parts = [label]
+        if total:
+            parts.append("{} 个捕获".format(total))
+        if status_text:
+            parts.append(status_text)
+        return " · ".join(parts)
+
+    def _light_report_summary(self, scene, scene_path, result):
+        metadata = report_metadata_from_result(result)
+        captures = self._light_captures_for_summary(
+            self._report_dir(), scene, scene_path
+        )
+        log_files = []
+        try:
+            with os.scandir(scene_path) as entries:
+                log_files = [entry.name for entry in entries if entry.is_file()]
+        except OSError:
+            log_files = []
+        light = {
+            "metadata": metadata,
+            "result": result if isinstance(result, dict) else {},
+            "captures": captures,
+            "log_files": log_files,
+        }
+        try:
+            presentation = build_presentation(light)
+            report_type = presentation.report_type
+            health = presentation.health
+            completeness = dict(presentation.completeness)
+            validation = completeness.get("capture_validation") or {}
+            anomaly_count = len(presentation.hotspots) + int(
+                validation.get("invalid") or 0
+            )
+        except Exception as exc:
+            logger.debug("light report summary failed for %s: %s", scene, exc)
+            report_type = classify_report(light)
+            health = "incomplete"
+            completeness = report_completeness(light)
+            anomaly_count = 0
+        return {
+            "report_type": report_type,
+            "health": health,
+            "anomaly_count": anomaly_count,
+            "completeness": completeness,
+            "summary": self._report_summary_text(
+                report_type, health, completeness
+            ),
+        }
+
     def _report_info_from_scene(self, scene, fallback=None):
         fallback = fallback or {}
         scene = _as_str(scene)
@@ -2104,6 +2234,12 @@ class PerfCattleService:
 
         report_dir = self._report_dir()
         path = os.path.abspath(os.path.join(report_dir, scene)) if scene else ""
+        summary = {}
+        if scene and path and os.path.isdir(path):
+            try:
+                summary = self._light_report_summary(scene, path, result)
+            except Exception as exc:
+                logger.debug("report summary failed for %s: %s", scene, exc)
         return ReportInfo(
             scene=scene,
             app=_as_str(pick("app", "")),
@@ -2118,6 +2254,7 @@ class PerfCattleService:
             network_process=_as_str(pick("network_process", "")),
             network_process_start=_as_str(pick("network_process_start", "")),
             path=path,
+            **summary,
         )
 
     def list_reports(self):
@@ -2147,6 +2284,11 @@ class PerfCattleService:
                 mtime = os.path.getmtime(path)
             except OSError:
                 mtime = 0.0
+            try:
+                summary = self._light_report_summary(name, path, data)
+            except Exception as exc:
+                logger.debug("report summary failed for %s: %s", name, exc)
+                summary = {}
             info = ReportInfo(
                 scene=name,
                 app=_as_str(data.get("app")),
@@ -2161,6 +2303,7 @@ class PerfCattleService:
                 network_process=_as_str(data.get("network_process")),
                 network_process_start=_as_str(data.get("network_process_start")),
                 path=os.path.abspath(path),
+                **summary,
             )
             entries.append(((info.ctime, mtime, name), info))
         entries.sort(key=lambda item: item[0], reverse=True)
@@ -2243,7 +2386,7 @@ class PerfCattleService:
         except Exception:
             time_range = {"min": 0.0, "max": 0.0}
 
-        return ReportData(
+        return_data = ReportData(
             scene=scene,
             path=scene_dir,
             metadata=metadata,
@@ -2252,6 +2395,16 @@ class PerfCattleService:
             captures=captures,
             time_range=time_range,
         )
+        try:
+            return_data.presentation = asdict(
+                build_presentation(return_data.to_dict())
+            )
+        except Exception as exc:
+            logger.warning(
+                "build report presentation failed for %s: %s", scene, exc
+            )
+            return_data.presentation = {}
+        return return_data
 
     def package_report(self, platform, scene, max_frames=None, top_markers=None,
                        slow_frames=None):

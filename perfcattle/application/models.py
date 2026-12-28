@@ -160,6 +160,11 @@ class ReportInfo:
     network_process: str = ""
     network_process_start: str = ""
     path: str = ""
+    report_type: str = ""
+    health: str = ""
+    anomaly_count: int = 0
+    completeness: dict = field(default_factory=dict)
+    summary: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -176,6 +181,7 @@ class ReportData:
     logs: dict[str, dict] = field(default_factory=dict)
     captures: list[dict] = field(default_factory=list)
     time_range: dict = field(default_factory=dict)
+    presentation: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)

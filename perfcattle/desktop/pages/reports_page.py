@@ -166,7 +166,10 @@ class ReportsPage(QWidget):
         for report in self.reports:
             values = [
                 report.get(key, "") if isinstance(report, dict) else getattr(report, key, "")
-                for key in ("scene", "app", "platform", "devices", "ctime")
+                for key in (
+                    "scene", "app", "platform", "devices", "ctime",
+                    "report_type", "health", "summary",
+                )
             ]
             haystack = " ".join(str(value or "") for value in values).casefold()
             if keyword in haystack:
