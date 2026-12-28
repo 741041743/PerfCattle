@@ -742,6 +742,8 @@ def test_built_layout_contains_portable_app_and_native_engine():
         "perfcattle/core/config.json",
         "assets/adb/windows/adb.exe",
         "assets/unity/PerfCattleCapture.cs",
+        "assets/android/gpu/perfcattle-gpulayer.apk",
+        "assets/android/gpu/perfcattle-gleslayer.apk",
     ):
         assert (internal / relative).is_file(), relative
     plugins = list(internal.rglob("qwindows.dll"))

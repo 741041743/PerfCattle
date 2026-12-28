@@ -168,6 +168,7 @@ NUL
 
 # Native C++ GPU engine build outputs
 native/build/
+native/build-tests/
 native/out/
 .vs/
 *.user

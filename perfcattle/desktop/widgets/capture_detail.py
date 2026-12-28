@@ -29,7 +29,12 @@ from perfcattle.gpu.schema import (
 )
 from perfcattle.gpu.store import resolve_capture_file
 from perfcattle.report.captures import capture_path, capture_data, frame_summary
+from perfcattle.report.unified_frames import (
+    load_unified_frame,
+    resolve_unified_file,
+)
 from perfcattle.unity.frame_analysis import analyze_frame_debugger
+from perfcattle.unity.unified_capture import UNIFIED_FRAME_FORMAT
 
 _MISSING = "--"
 
@@ -152,6 +157,8 @@ def _resolve_root(report):
 
 
 def _infer_kind(data):
+    if data.get("format") == UNIFIED_FRAME_FORMAT:
+        return "unified"
     if data.get("format") == CAPTURE_FORMAT:
         return "gpu"
     if data.get("format") == "perfcattle-frame-debugger" or isinstance(
@@ -183,15 +190,28 @@ def load_capture(report, name, loader=None):
     root, scene = _resolve_root(report)
     unity_path = capture_path(root, scene, name) if root and scene else None
     gpu_path = None
+    unified_path = None
     if unity_path is None and root and scene:
         try:
             gpu_path = resolve_capture_file(os.path.join(root, scene), name)
         except Exception:
             gpu_path = None
+        if gpu_path is None:
+            try:
+                unified_path = resolve_unified_file(
+                    os.path.join(root, scene), name
+                )
+            except Exception:
+                unified_path = None
     path = unity_path if unity_path is not None else gpu_path
     if path is None:
+        path = unified_path
+    if path is None:
         raise CaptureAccessError("无法访问抓取文件: {}".format(name))
-    if loader is not None:
+    if unified_path is not None:
+        data = load_unified_frame(os.path.join(root, scene), name)
+        kind = "unified"
+    elif loader is not None:
         loaded = loader(report, name)
         if isinstance(loaded, tuple) and len(loaded) == 2:
             kind, data = loaded
@@ -248,6 +268,8 @@ class CaptureDetail(QWidget):
         self.summary = {}
         self.tables = {}
         self.event_count = 0
+        self.unified_unity_detail = None
+        self.unified_gpu_detail = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -300,6 +322,8 @@ class CaptureDetail(QWidget):
         self.error = ""
         self.summary = {}
         self.event_count = 0
+        self.unified_unity_detail = None
+        self.unified_gpu_detail = None
         self._report = None
         self._name = None
         self._root = None
@@ -370,7 +394,7 @@ class CaptureDetail(QWidget):
     def _infer_kind(data):
         return _infer_kind(data)
 
-    def set_document(self, data, kind=None, report=None, name=None):
+    def set_document(self, data, kind=None, report=None, name=None, path=None):
         """Render an already loaded capture document (no path needed)."""
         self.clear()
         try:
@@ -383,7 +407,7 @@ class CaptureDetail(QWidget):
                 return
             if not kind:
                 kind = _infer_kind(data)
-            self._set_loaded(kind, data, path=None)
+            self._set_loaded(kind, data, path=path)
         except Exception as exc:
             self._show_error(
                 "无法渲染抓取: {}: {}".format(type(exc).__name__, exc)
@@ -413,6 +437,8 @@ class CaptureDetail(QWidget):
             self.tabs.removeTab(0)
             widget.deleteLater()
         self.tables = {}
+        self.unified_unity_detail = None
+        self.unified_gpu_detail = None
         if hasattr(self, "gpu_detail"):
             self.gpu_detail.clear()
             self.gpu_detail.status_label.setVisible(True)
@@ -441,13 +467,28 @@ class CaptureDetail(QWidget):
             self._render_memory(data)
         elif kind == "gpu":
             self._render_gpu(data, path)
+        elif kind == "unified":
+            self._render_unified(data, path)
         else:
             self._show_error("未知抓取类型: {}".format(kind))
             return
-        labels = {"frame": "帧调试器", "memory": "内存快照", "gpu": "GPU 抓帧"}
+        labels = {
+            "frame": "帧调试器",
+            "memory": "内存快照",
+            "gpu": "GPU 抓帧",
+            "unified": "综合帧",
+        }
+        label = labels.get(kind, kind)
+        if kind == "unified":
+            sync = data.get("sync") if isinstance(data.get("sync"), dict) else {}
+            label = (
+                "严格综合帧"
+                if sync.get("status") == "exact"
+                else "普通综合帧"
+            )
         self.status_label.setText(
             "{} · {}".format(
-                i18n.translate_text(labels.get(kind, kind)),
+                i18n.translate_text(label),
                 self._name or i18n.translate_text("当前文档"),
             )
         )
@@ -725,6 +766,165 @@ class CaptureDetail(QWidget):
         self.preview_meta_label.setHidden(not bool(meta))
 
     # -------------------------------------------------------------------- gpu
+
+    # --------------------------------------------------------------- unified
+
+    def _render_unified(self, data, path=None):
+        sync = data.get("sync") if isinstance(data.get("sync"), dict) else {}
+        status = str(sync.get("status") or "")
+        if status not in ("exact", "unverified"):
+            self._show_error("综合帧同步校验未通过")
+            return
+        if status != "exact":
+            self.notes_label.setText(
+                str(
+                    sync.get("reason")
+                    or "普通综合抓帧：未检测到可用的 PerfCattle Helper，未执行严格同帧校验"
+                )
+            )
+            self.notes_label.setHidden(False)
+        unity_ref = (
+            data.get("unity") if isinstance(data.get("unity"), dict) else {}
+        )
+        gpu_ref = data.get("gpu") if isinstance(data.get("gpu"), dict) else {}
+        scene_dir = ""
+        if self._root and self._scene:
+            scene_dir = os.path.join(self._root, self._scene)
+        elif path:
+            scene_dir = os.path.dirname(
+                os.path.dirname(os.path.abspath(str(path)))
+            )
+        if not scene_dir or not os.path.isdir(scene_dir):
+            self._show_error("无法定位综合帧所在报告目录")
+            return
+        unity_path = os.path.join(
+            scene_dir, str(unity_ref.get("json") or "")
+        )
+        gpu_path = os.path.join(
+            scene_dir, str(gpu_ref.get("capture_json") or "")
+        )
+        try:
+            with open(unity_path, "r", encoding="utf-8-sig") as fp:
+                unity_doc = json.load(fp)
+            with open(gpu_path, "r", encoding="utf-8-sig") as fp:
+                gpu_doc = json.load(fp)
+        except (OSError, ValueError) as exc:
+            self._show_error("无法加载综合帧原始数据: {}".format(exc))
+            return
+        if not isinstance(unity_doc, dict) or not isinstance(gpu_doc, dict):
+            self._show_error("综合帧原始数据格式无效")
+            return
+
+        report_arg = self._report
+        if report_arg is None:
+            report_arg = {
+                "scene": os.path.basename(scene_dir),
+                "path": os.path.dirname(scene_dir),
+            }
+        helper = (
+            sync.get("helper")
+            if isinstance(sync.get("helper"), dict)
+            else {}
+        )
+        unity_sync = (
+            sync.get("unity")
+            if isinstance(sync.get("unity"), dict)
+            else {}
+        )
+        gpu_sync = (
+            sync.get("gpu") if isinstance(sync.get("gpu"), dict) else {}
+        )
+        self.summary = {
+            "capture_token": data.get("capture_token"),
+            "mode": sync.get("mode"),
+            "status": sync.get("status"),
+            "frame_hash": unity_sync.get("frame_hash"),
+            "gpu_frame_index": gpu_sync.get("frame_index"),
+            "api": data.get("api"),
+        }
+        self.summary_label.setHidden(False)
+        self.summary_label.setText(
+            " | ".join(
+                [
+                    "同帧校验: {} / {}".format(
+                        _fmt_value(sync.get("status")),
+                        _fmt_value(sync.get("mode")),
+                    ),
+                    "Unity frame_hash: {}".format(
+                        _fmt_value(unity_sync.get("frame_hash"))
+                    ),
+                    "GPU frame: #{}".format(
+                        _fmt_value(gpu_sync.get("frame_index"))
+                    ),
+                    "API: {}".format(_fmt_value(data.get("api"))),
+                    "事件: {}".format(
+                        _fmt_value(unity_sync.get("event_count"))
+                    ),
+                ]
+            )
+        )
+        rows = [
+            ["模式", sync.get("mode")],
+            ["校验状态", sync.get("status")],
+        ]
+        if sync.get("reason"):
+            rows.append(["校验说明", sync.get("reason")])
+        rows.extend([
+            ["Capture Token", data.get("capture_token")],
+            ["平台", data.get("platform")],
+            ["API", data.get("api")],
+            ["包名", data.get("package")],
+            ["设备", data.get("device")],
+            ["采集时间", data.get("created_at")],
+            ["Helper 可用", helper.get("available")],
+            ["Helper 已暂停", helper.get("paused")],
+            ["单步次数", helper.get("step_count")],
+            ["单步已确认", helper.get("step_confirmed")],
+            ["Unity frame_hash", unity_sync.get("frame_hash")],
+            ["Unity 事件数", unity_sync.get("event_count")],
+            ["Unity 详情数", unity_sync.get("detail_count")],
+            ["Unity 详情完整", unity_sync.get("details_complete")],
+            ["GPU frame.index", gpu_sync.get("frame_index")],
+            ["GPU 帧数", gpu_sync.get("frame_count")],
+            ["GPU 完整", gpu_sync.get("complete")],
+            ["GPU 帧结束事件", gpu_sync.get("end_event")],
+            ["GPU 事件数", gpu_sync.get("event_count")],
+        ])
+        table = _make_table(self.tabs)
+        table.setObjectName("captureTable_unified_sync")
+        _fill_table(table, ["校验项", "值"], rows)
+        self.tables = {"unified_sync": table}
+        self.tabs.addTab(table, i18n.translate_text("同帧校验"))
+
+        unity_detail = CaptureDetail(self.tabs)
+        unity_detail.setObjectName("unifiedUnityDetail")
+        unity_detail.set_document(
+            unity_doc,
+            kind="frame",
+            report=report_arg,
+            name=str(unity_ref.get("json") or ""),
+            path=unity_path,
+        )
+        self.tabs.addTab(
+            unity_detail, i18n.translate_text("Unity 渲染语义")
+        )
+
+        gpu_detail = CaptureDetail(self.tabs)
+        gpu_detail.setObjectName("unifiedGpuDetail")
+        gpu_detail.set_document(
+            gpu_doc,
+            kind="gpu",
+            report=report_arg,
+            name=str(gpu_ref.get("capture_json") or ""),
+            path=gpu_path,
+        )
+        self.tabs.addTab(
+            gpu_detail, i18n.translate_text("GPU API 时间线")
+        )
+        self.unified_unity_detail = unity_detail
+        self.unified_gpu_detail = gpu_detail
+        self.tabs.setHidden(False)
+        self.event_count = table.rowCount()
 
     def _render_gpu(self, data, path=None):
         self.tabs.setHidden(True)

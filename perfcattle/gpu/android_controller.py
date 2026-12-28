@@ -65,6 +65,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from perfcattle.core.subprocess_utils import run_hidden
 import time
 from dataclasses import asdict, dataclass, field
@@ -95,6 +96,11 @@ GPU_ANDROID_LAYER_PACKAGE = "com.perfcattle.gpulayer"
 GPU_ANDROID_GLES_LAYER_NAME = "libGLESLayer_perfcattle_capture.so"
 GPU_ANDROID_GLES_LAYER_PACKAGE = "com.perfcattle.gleslayer"
 GPU_ANDROID_DEFAULT_ACTIVITY = "android.app.NativeActivity"
+ANDROID_LAYER_APK_FILENAMES = {
+    "vulkan": "perfcattle-gpulayer.apk",
+    "gles": "perfcattle-gleslayer.apk",
+}
+_ENV_ANDROID_GPU_DIR = "PERFCATTLE_ANDROID_GPU_DIR"
 
 # Vulkan debug layer settings/properties (kept as the default API).
 ANDROID_GPU_DEBUG_SETTINGS = (
@@ -125,6 +131,7 @@ ANDROID_GLES_PROPS = (
     "debug.perfcattle.wait_trigger",
     "debug.perfcattle.trigger",
     "debug.perfcattle.cancel",
+    "debug.perfcattle.gpu_timing",
 )
 ANDROID_API_SETTINGS = {
     "vulkan": ANDROID_GPU_DEBUG_SETTINGS,
@@ -237,6 +244,90 @@ def _validate_api(api) -> str:
     return text
 
 
+def _android_layer_candidate_dirs():
+    """Return directories that may contain the packaged Android layer APKs."""
+    dirs = []
+    env_dir = os.environ.get(_ENV_ANDROID_GPU_DIR)
+    if env_dir:
+        dirs.append(Path(os.path.expanduser(env_dir)))
+    package_dir = Path(__file__).resolve().parent
+    repo_root = package_dir.parents[1]
+    meipass = getattr(sys, "_MEIPASS", None)
+    frozen = getattr(sys, "frozen", False)
+    if meipass:
+        base = Path(meipass)
+        dirs.extend(
+            [
+                base / "assets" / "android" / "gpu",
+                base / "perfcattle" / "assets" / "android" / "gpu",
+                base / "native" / "gpu_engine" / "android",
+            ]
+        )
+    if frozen:
+        exe_dir = Path(sys.executable).resolve().parent
+        dirs.extend(
+            [
+                exe_dir / "_internal" / "assets" / "android" / "gpu",
+                exe_dir / "_internal" / "perfcattle" / "assets" / "android" / "gpu",
+                exe_dir / "_internal" / "native" / "gpu_engine" / "android",
+                exe_dir / "assets" / "android" / "gpu",
+            ]
+        )
+    dirs.extend(
+        [
+            repo_root / "native" / "build" / "android",
+            repo_root / "dist" / "android",
+            package_dir.parent / "assets" / "android" / "gpu",
+            Path.cwd() / "native" / "build" / "android",
+            Path.cwd() / "dist" / "android",
+        ]
+    )
+    unique = []
+    seen = set()
+    for directory in dirs:
+        try:
+            key = os.path.normcase(os.path.abspath(str(directory)))
+        except OSError:
+            key = str(directory)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(directory)
+    return unique
+
+
+def android_layer_apk_path(api="vulkan", explicit=None):
+    """Locate the Android capture layer APK for ``api`` (vulkan/gles).
+
+    ``explicit`` wins when supplied. Otherwise packaged assets, the repository
+    native build output and ``PERFCATTLE_ANDROID_GPU_DIR`` are searched.
+    Raises :class:`FileNotFoundError` with the searched locations when missing.
+    """
+    api_value = _validate_api(api)
+    if explicit is not None and str(explicit).strip():
+        path = Path(os.path.expanduser(str(explicit)))
+        if not path.is_file():
+            raise FileNotFoundError(
+                "Android GPU layer APK not found: {}".format(path)
+            )
+        return str(path)
+    filename = ANDROID_LAYER_APK_FILENAMES[api_value]
+    searched = []
+    for directory in _android_layer_candidate_dirs():
+        candidate = directory / filename
+        searched.append(str(candidate))
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    raise FileNotFoundError(
+        "Android GPU layer APK '{}' not found; searched: {}".format(
+            filename, ", ".join(searched)
+        )
+    )
+
+
 def _api_settings(api: str) -> tuple:
     return ANDROID_API_SETTINGS[_validate_api(api)]
 
@@ -310,7 +401,8 @@ def _capture_settings(api: str, package: str) -> dict:
     }
 
 
-def _capture_properties(api: str, remote_dir: str, frames: int, wait_trigger=False) -> list:
+def _capture_properties(api: str, remote_dir: str, frames: int,
+                        wait_trigger=False, gpu_timing=False) -> list:
     """Properties set before launch.
 
     wait_trigger is always written ("1" for wait mode, "0" for the legacy
@@ -322,6 +414,7 @@ def _capture_properties(api: str, remote_dir: str, frames: int, wait_trigger=Fal
             ("debug.gles.layers", GPU_ANDROID_GLES_LAYER_NAME),
             ("debug.perfcattle.capture_dir", remote_dir),
             ("debug.perfcattle.frames", frames),
+            ("debug.perfcattle.gpu_timing", "1" if gpu_timing else ""),
         ]
     else:
         properties = [
@@ -598,29 +691,185 @@ class AndroidGpuController:
             "device_id": device_id,
         }
 
+    # ------------------------------------------------------------ API detect
+
+    def detect_api(self, serial=None, package=None) -> str:
+        """Detect whether a running debuggable app is currently using GLES or Vulkan.
+
+        Reads the target process's memory maps via ``run-as`` (the target must be
+        debuggable). Vendor GLES libraries are checked first so an app that maps
+        both EGL and Vulkan (for example framework UI) is still classified by its
+        actual graphics path. Returns ``"gles"``, ``"vulkan"`` or ``""`` when the
+        app is not running or its maps cannot be read.
+        """
+        package_text = self._validate_package(package)
+        selected = self._select_serial(serial)
+        pid_result = self._run(
+            self._adb_args(selected, "shell", f"pidof {package_text}"),
+            timeout=min(self.command_timeout, 10.0),
+            stage="detect",
+            allow_failure=True,
+        )
+        pids = _decode(getattr(pid_result, "stdout", b"")).split()
+        pid = next((item for item in pids if item.isdigit()), "")
+        if not pid:
+            return ""
+        maps_result = self._run(
+            self._adb_args(
+                selected,
+                "shell",
+                f"run-as {package_text} cat /proc/{pid}/maps",
+            ),
+            timeout=min(self.command_timeout, 10.0),
+            stage="detect",
+            allow_failure=True,
+        )
+        if int(getattr(maps_result, "returncode", 1)) != 0:
+            return ""
+        maps_text = _decode(getattr(maps_result, "stdout", b"")).lower()
+        if not maps_text:
+            return ""
+        if any(
+            token in maps_text
+            for token in ("libglesv2", "libglesv3", "libegl_adreno")
+        ):
+            return "gles"
+        if "libvulkan" in maps_text:
+            return "vulkan"
+        if "libegl" in maps_text:
+            return "gles"
+        return ""
+
     # -------------------------------------------------------------- deploy
+
+    @staticmethod
+    def _install_succeeded(result) -> bool:
+        return (
+            int(getattr(result, "returncode", 1)) == 0
+            and "Success" in _decode(getattr(result, "stdout", b""))
+        )
+
+    @staticmethod
+    def _layer_package_for_apk(apk_path, api):
+        name = Path(apk_path).name.lower()
+        if "gles" in name:
+            return GPU_ANDROID_GLES_LAYER_PACKAGE
+        if "gpulayer" in name or "vklayer" in name or "vulkan" in name:
+            return GPU_ANDROID_LAYER_PACKAGE
+        return (
+            GPU_ANDROID_GLES_LAYER_PACKAGE
+            if api == "gles"
+            else GPU_ANDROID_LAYER_PACKAGE
+        )
+
+    @staticmethod
+    def _install_client_rejected_flag(result) -> bool:
+        detail = (
+            _decode(getattr(result, "stderr", b""))
+            + " "
+            + _decode(getattr(result, "stdout", b""))
+        ).lower()
+        return "unknown option" in detail or "unrecognized option" in detail
+
+    def _run_install(self, serial, path, argv, *, stage="deploy"):
+        return self._run(
+            self._adb_args(serial, *argv),
+            timeout=max(self.command_timeout, 60.0),
+            stage=stage,
+            allow_failure=True,
+        )
 
     def _install_apk(self, serial, apk_path, label) -> dict:
         path = Path(apk_path)
         if not path.is_file():
             raise AndroidGpuError(f"{label} APK not found: {path}", stage="deploy")
-        result = self._run(
-            self._adb_args(serial, "install", "-r", "-t", str(path)),
-            timeout=max(self.command_timeout, 60.0),
-            stage="deploy",
-            allow_failure=True,
-        )
+        force_queryable = label == "layer"
+        install_argv = ["install", "-r", "-t"]
+        if force_queryable:
+            # Android 11+ package visibility hides a separately installed layer
+            # package from the target unless the target declares <queries> or the
+            # install grants --force-queryable. The override lives in package
+            # settings and survives later reinstalls.
+            install_argv.append("--force-queryable")
+        install_argv.append(str(path))
+        result = self._run_install(serial, path, install_argv)
+        if (
+            force_queryable
+            and not self._install_succeeded(result)
+            and self._install_client_rejected_flag(result)
+        ):
+            install_argv = ["install", "-r", "-t", str(path)]
+            result = self._run_install(serial, path, install_argv)
+        if self._install_succeeded(result):
+            return {
+                "installed": True,
+                "apk": str(path),
+                "output": _decode(getattr(result, "stdout", b"")).strip(),
+            }
         returncode = int(getattr(result, "returncode", 1))
         output = _decode(getattr(result, "stdout", b"")).strip()
         error = _decode(getattr(result, "stderr", b"")).strip()
-        if returncode != 0 or "Success" not in output:
-            detail = error or output or f"exit code {returncode}"
-            raise AndroidGpuError(
-                f"{label} APK install failed for {path}: {detail}",
+        detail = error or output or f"exit code {returncode}"
+
+        # Rebuilding the layer with a different local debug keystore leaves an
+        # older debug-signed com.perfcattle.* package on the device. Android
+        # refuses to update across mismatched signatures; only our own layer
+        # package is safe to uninstall and reinstall here.
+        if label == "layer" and (
+            "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in detail
+            or "signatures do not match" in detail
+        ):
+            layer_package = self._layer_package_for_apk(path, self.api)
+            uninstall = self._run(
+                self._adb_args(serial, "uninstall", layer_package),
+                timeout=max(self.command_timeout, 30.0),
                 stage="deploy",
-                returncode=returncode,
+                allow_failure=True,
             )
-        return {"installed": True, "apk": str(path), "output": output}
+            uninstall_text = (
+                _decode(getattr(uninstall, "stdout", b"")).strip()
+                + " "
+                + _decode(getattr(uninstall, "stderr", b"")).strip()
+            ).strip()
+            if int(getattr(uninstall, "returncode", 1)) == 0:
+                retry = self._run_install(serial, path, install_argv)
+                if (
+                    force_queryable
+                    and not self._install_succeeded(retry)
+                    and self._install_client_rejected_flag(retry)
+                ):
+                    install_argv = ["install", "-r", "-t", str(path)]
+                    retry = self._run_install(serial, path, install_argv)
+                if self._install_succeeded(retry):
+                    logger.info(
+                        "replaced Android GPU layer %s after signature mismatch",
+                        layer_package,
+                    )
+                    return {
+                        "installed": True,
+                        "apk": str(path),
+                        "output": _decode(getattr(retry, "stdout", b"")).strip(),
+                        "replaced": layer_package,
+                    }
+                retry_text = (
+                    _decode(getattr(retry, "stdout", b"")).strip()
+                    or _decode(getattr(retry, "stderr", b"")).strip()
+                    or f"exit code {getattr(retry, 'returncode', 1)}"
+                )
+                detail = (
+                    f"{detail}; uninstalled {layer_package}, retry failed: "
+                    f"{retry_text}"
+                )
+            else:
+                detail = (
+                    f"{detail}; failed to uninstall {layer_package}: "
+                    f"{uninstall_text or 'unknown error'}"
+                )
+        raise AndroidGpuError(
+            f"{label} APK install failed for {path}: {detail}",
+            stage="deploy",
+            returncode=returncode,
+        )
 
     def deploy_layer(self, serial, layer_apk) -> dict:
         selected = self._select_serial(serial)
@@ -682,6 +931,7 @@ class AndroidGpuController:
             "package": package or "",
             "snapshot": snapshot,
             "verified": {"settings": {}, "props": {}},
+            "force_stopped": False,
         }
 
     def _snapshot_device(self, serial, api=DEFAULT_ANDROID_API) -> dict:
@@ -746,7 +996,14 @@ class AndroidGpuController:
         return str(path)
 
     def cleanup(
-        self, serial, package, snapshot=None, *, remote_dir=None, api=None
+        self,
+        serial,
+        package,
+        snapshot=None,
+        *,
+        remote_dir=None,
+        api=None,
+        force_stop=True,
     ) -> dict:
         """Restores device state.
 
@@ -756,13 +1013,8 @@ class AndroidGpuController:
         previously set values are written back. Without a snapshot, this
         explicitly clears those keys (destructive cleanup for dedicated test
         devices). ``api`` selects ``vulkan`` or ``gles`` (inferred from a
-        GLES snapshot when omitted).
-
-        A snapshot backup written by ``capture`` is retained at
-        ``<output_dir>/device-state-snapshot.json`` even when capture fails,
-        times out, or is cancelled. Load that JSON and pass it as ``snapshot``
-        (or run ``gpu_android cleanup --package <pkg> --snapshot <file>``)
-        to restore the exact prior values manually.
+        GLES snapshot when omitted). ``force_stop=False`` keeps a running
+        target app untouched (used when deployment fails before launch).
         """
         if api is not None:
             api_value = _validate_api(api)
@@ -837,10 +1089,11 @@ class AndroidGpuController:
                 command = f"setprop {prop} {_shell_quote(old)}"
                 label = f"restore property {prop}={old!r}"
             run_soft(self._adb_args(selected, "shell", command), label)
-        run_soft(
-            self._adb_args(selected, "shell", f"am force-stop {package_text}"),
-            f"force-stop {package_text}",
-        )
+        if force_stop:
+            run_soft(
+                self._adb_args(selected, "shell", f"am force-stop {package_text}"),
+                f"force-stop {package_text}",
+            )
         relative_dir = _run_as_relative_dir(package_text, target_remote)
         run_silent(
             self._adb_args(
@@ -904,6 +1157,7 @@ class AndroidGpuController:
             "package": package_text,
             "snapshot": normalized_snapshot,
             "verified": {"settings": verified_settings, "props": verified_props},
+            "force_stopped": bool(force_stop),
         }
 
     # ------------------------------------------------------------- capture
@@ -973,14 +1227,26 @@ class AndroidGpuController:
         cancel_event,
         poll_interval,
         expected_api=None,
+        trigger_event=None,
+        post_trigger_timeout=None,
     ):
         sidecar = f"{remote_dir}/{CAPTURE_SIDECAR_FILENAME}"
         deadline = self._clock() + timeout
+        post_trigger_deadline = None
         interval = self.poll_interval if poll_interval is None else max(0.005, float(poll_interval))
         last_status = "capture.json not found"
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 raise self._make_cancel_error(serial, package, remote_dir)
+            if (
+                trigger_event is not None
+                and trigger_event.is_set()
+                and post_trigger_timeout is not None
+                and post_trigger_deadline is None
+            ):
+                post_trigger_deadline = self._clock() + max(
+                    0.1, float(post_trigger_timeout)
+                )
             result = self._shell(
                 serial,
                 f"run-as {package} cat {_shell_quote(sidecar)}",
@@ -1049,6 +1315,17 @@ class AndroidGpuController:
             else:
                 last_status = "capture.json not found"
             remaining = deadline - self._clock()
+            if post_trigger_deadline is not None:
+                post_remaining = post_trigger_deadline - self._clock()
+                if post_remaining <= 0:
+                    raise AndroidGpuError(
+                        f"timed out after {float(post_trigger_timeout):g}s after "
+                        f"trigger waiting for capture from {package}: {last_status}. "
+                        "Check that the selected graphics API matches the app and "
+                        "that the app is a debuggable build",
+                        stage="capture",
+                    )
+                remaining = min(remaining, post_remaining)
             if remaining <= 0:
                 raise AndroidGpuError(
                     f"timed out after {timeout:g}s waiting for capture from "
@@ -1269,13 +1546,39 @@ class AndroidGpuController:
         api=None,
         wait_trigger=False,
         trigger_delay_ms=0,
+        gpu_timing=False,
+        on_stage=None,
+        trigger_event=None,
+        post_trigger_timeout=None,
+        defer_cleanup=False,
     ) -> AndroidGpuCapture:
         api_value = _validate_api(api if api is not None else self.api)
         package_text = self._validate_package(package)
         frames_value = self._validate_frames(frames)
         timeout_value = self._validate_timeout(timeout)
+        if on_stage is not None and not callable(on_stage):
+            raise ValueError("on_stage must be callable")
+        if trigger_event is not None and not hasattr(trigger_event, "is_set"):
+            raise ValueError("trigger_event must be an event-like object")
+        if post_trigger_timeout is not None:
+            if isinstance(post_trigger_timeout, bool):
+                raise ValueError("post_trigger_timeout must be a positive number")
+            try:
+                post_trigger_timeout = float(post_trigger_timeout)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    "post_trigger_timeout must be a positive number"
+                ) from None
+            if not (post_trigger_timeout > 0):
+                raise ValueError(
+                    "post_trigger_timeout must be a positive number"
+                )
         if not isinstance(wait_trigger, bool):
             raise ValueError("wait_trigger must be a boolean")
+        if not isinstance(gpu_timing, bool):
+            raise ValueError("gpu_timing must be a boolean")
+        if not isinstance(defer_cleanup, bool):
+            raise ValueError("defer_cleanup must be a boolean")
         if isinstance(trigger_delay_ms, bool) or not isinstance(trigger_delay_ms, int):
             raise ValueError("trigger_delay_ms must be an integer")
         wait_trigger_value = bool(wait_trigger)
@@ -1333,10 +1636,12 @@ class AndroidGpuController:
             "activity": activity_text,
             "wait_trigger": wait_trigger_value,
             "trigger_delay_ms": trigger_delay_ms_value,
+            "gpu_timing": gpu_timing,
         }
         relative_dir = _run_as_relative_dir(package_text, remote_dir)
         stage = "deploy"
         triggered = False
+        target_touched = False
         try:
             if install_layer:
                 self._install_apk(selected, layer_path, "layer")
@@ -1382,7 +1687,8 @@ class AndroidGpuController:
 
             stage = "props"
             for prop, value in _capture_properties(
-                api_value, remote_dir, frames_value, wait_trigger_value
+                api_value, remote_dir, frames_value, wait_trigger_value,
+                gpu_timing,
             ):
                 self._shell(
                     selected,
@@ -1392,6 +1698,7 @@ class AndroidGpuController:
                 )
 
             stage = "launch"
+            target_touched = True
             self._shell(
                 selected,
                 f"am force-stop {package_text}",
@@ -1421,6 +1728,11 @@ class AndroidGpuController:
                     stage=stage,
                     returncode=int(getattr(start_result, "returncode", 1)),
                 )
+            if on_stage is not None:
+                try:
+                    on_stage("launched")
+                except Exception:
+                    logger.debug("Android GPU stage callback failed", exc_info=True)
 
             # wait_trigger mode: delay (>= 0) then trigger the capture. A
             # negative delay leaves triggering to a manual controller.trigger()
@@ -1461,6 +1773,8 @@ class AndroidGpuController:
                 cancel_event=cancel_event,
                 poll_interval=poll_interval,
                 expected_api=api_value,
+                trigger_event=trigger_event,
+                post_trigger_timeout=post_trigger_timeout,
             )
 
             stage = "pull"
@@ -1498,6 +1812,7 @@ class AndroidGpuController:
                 snapshot=snapshot,
                 remote_dir=remote_dir,
                 api=api_value,
+                force_stop=target_touched,
             )
             cleanup_result.setdefault("snapshot_file", snapshot_file)
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
@@ -1523,12 +1838,27 @@ class AndroidGpuController:
                 snapshot_file=snapshot_file,
             ) from exc
 
+        if defer_cleanup:
+            # The strict unified capture keeps the app and layer settings alive
+            # while the Unity FrameDebugger side is collected; the caller must
+            # invoke cleanup() afterwards.
+            result.cleanup = {
+                "ok": True,
+                "deferred": True,
+                "errors": [],
+                "force_stopped": False,
+                "snapshot": snapshot,
+                "snapshot_file": snapshot_file,
+            }
+            return result
+
         cleanup_result = self.cleanup(
             selected,
             package_text,
             snapshot=snapshot,
             remote_dir=remote_dir,
             api=api_value,
+            force_stop=True,
         )
         cleanup_result.setdefault("snapshot_file", snapshot_file)
         result.cleanup = cleanup_result

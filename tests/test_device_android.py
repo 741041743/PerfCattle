@@ -142,3 +142,60 @@ def test_launch_app_rejects_unsafe_package_name():
         assert "Invalid package name" in str(exc)
     else:
         raise AssertionError("unsafe package name should be rejected")
+
+
+def test_resolve_launcher_activity_prefers_package_manager_component():
+    with patch("perfcattle.device.android.adb") as mock_adb:
+        device = AndroidDevice()
+        mock_adb.shell.return_value = (
+            "priority=0 preferredOrder=0\n"
+            "com.example.app/.MainActivity\n"
+        )
+
+        assert (
+            device.resolveLauncherActivity("abc123", "com.example.app")
+            == "com.example.app/.MainActivity"
+        )
+    assert mock_adb.shell.call_args.kwargs["cmd"] == (
+        "cmd package resolve-activity --brief com.example.app"
+    )
+
+
+def test_resolve_launcher_activity_falls_back_to_matching_current_activity():
+    with patch("perfcattle.device.android.adb") as mock_adb:
+        device = AndroidDevice()
+
+        def shell_side_effect(cmd, deviceId, timeout=30):
+            if cmd.startswith("cmd package resolve-activity"):
+                return ""
+            if "mCurrentFocus" in cmd or "dumpsys window" in cmd:
+                return (
+                    "mCurrentFocus=Window{123 u0 "
+                    "com.example.app/com.example.app.GameActivity}"
+                )
+            return ""
+
+        mock_adb.shell.side_effect = shell_side_effect
+
+        assert (
+            device.resolveLauncherActivity("abc123", "com.example.app")
+            == "com.example.app/com.example.app.GameActivity"
+        )
+
+
+def test_resolve_launcher_activity_ignores_other_package_foreground():
+    with patch("perfcattle.device.android.adb") as mock_adb:
+        device = AndroidDevice()
+
+        def shell_side_effect(cmd, deviceId, timeout=30):
+            if cmd.startswith("cmd package resolve-activity"):
+                return ""
+            if "mCurrentFocus" in cmd or "dumpsys window" in cmd:
+                return (
+                    "mCurrentFocus=Window{123 u0 "
+                    "com.other.app/com.other.app.MainActivity}"
+                )
+            return ""
+
+        mock_adb.shell.side_effect = shell_side_effect
+        assert device.resolveLauncherActivity("abc123", "com.example.app") == ""

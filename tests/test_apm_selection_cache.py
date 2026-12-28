@@ -257,3 +257,37 @@ def test_thermal_endpoint_returns_sensor_list(monkeypatch):
         "available": True,
         "sensors": [{"type": "cpu-thermal", "temp": "45000"}],
     }
+
+
+def test_settings_load_migrates_expanded_metric_defaults_once(tmp_path, monkeypatch):
+    cache_path = tmp_path / "apm_settings.json"
+    monkeypatch.setattr(ApmSettingsCache, "CACHE_PATH", str(cache_path))
+    cache_path.write_text(
+        json.dumps(
+            {
+                "collectCpu": "1",
+                "collectGpuStats": "0",
+                "collectThermal": "0",
+                "collectBattery": "0",
+                "collectMemoryDetail": "0",
+                "collectCpuCore": "0",
+                "collectDisk": "0",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    migrated = ApmSettingsCache.load()
+    assert migrated["collectGpuStats"] == "1"
+    assert migrated["collectThermal"] == "1"
+    assert migrated["collectBattery"] == "1"
+    assert migrated["collectMemoryDetail"] == "1"
+    assert migrated["collectCpuCore"] == "1"
+    assert migrated["collectDisk"] == "1"
+    assert migrated["metricsDefaultsVersion"] == "2"
+
+    ApmSettingsCache.save({"collectGpuStats": "0", "collectThermal": "0"})
+    stored = ApmSettingsCache.load()
+    assert stored["collectGpuStats"] == "0"
+    assert stored["collectThermal"] == "0"
+    assert stored["collectBattery"] == "1"

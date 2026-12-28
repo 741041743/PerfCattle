@@ -593,3 +593,43 @@ def test_android_file_io_storaged_returns_kb_delta(monkeypatch):
     assert file_io._sample_storaged_once(sample_time=100.8) == (1.0, 2.0)
     assert file_io.last_source == "storaged"
     assert file_io.last_sample_time == 100.8
+
+
+def test_android_cpu_refreshes_stale_pid_when_strict_adb_raises(monkeypatch):
+    def refresh_pid(self, devices=None):
+        self.pid = "456"
+        return True
+
+    monkeypatch.setattr(CPU, "_refresh_pid", refresh_pid)
+    mock_adb = MagicMock()
+
+    def shell(cmd, deviceId, timeout=None):
+        if cmd == "cat /proc/123/stat":
+            raise RuntimeError(
+                "returncode: cat: /proc/123/stat: No such file or directory"
+            )
+        if cmd == "cat /proc/456/stat":
+            return process_stat(10, 5)
+        return ""
+
+    mock_adb.shell.side_effect = shell
+    monkeypatch.setattr(cpu_module, "adb", mock_adb)
+    cpu = CPU("com.example", "device-1", pid="123")
+
+    assert cpu.getprocessCpuStat() == 15.0
+    assert cpu.pid == "456"
+
+
+def test_cpu_pid_refresh_resets_previous_process_baseline():
+    class Devices:
+        def getPid(self, deviceId, pkgName, fast=False):
+            return ["456:com.example"]
+
+    cpu = CPU("com.example", "device-1", pid="123", processName="com.example")
+    cpu._last_cpu_sample = {"time": 1, "process": 100, "total": 100, "idle": 50}
+    cpu._last_cpu_rate = (50.0, 50.0)
+
+    assert cpu._refresh_pid(Devices()) is True
+    assert cpu.pid == "456"
+    assert cpu._last_cpu_sample is None
+    assert cpu._last_cpu_rate is None

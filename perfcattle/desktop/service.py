@@ -333,6 +333,100 @@ class DesktopService(QObject):
         self._require_open("gpu_stop_capture")
         return self._core.gpu_stop_capture(session)
 
+    def resolve_activity(self, platform, device, package):
+        self._require_open("resolve_activity")
+        return self._core.resolve_activity(platform, device, package)
+
+    def gpu_capture_android_frame(
+        self,
+        platform,
+        device,
+        package,
+        api="vulkan",
+        frames=1,
+        timeout=15.0,
+        activity=None,
+        wait_trigger=False,
+        trigger_delay_ms=0,
+        options=None,
+        cancel_event=None,
+        manual_trigger=False,
+    ):
+        self._require_open("gpu_capture_android_frame")
+        kwargs = {}
+        if cancel_event is not None:
+            kwargs["cancel_event"] = cancel_event
+        result = self._core.gpu_capture_android_frame(
+            platform,
+            device,
+            package,
+            api=api,
+            frames=frames,
+            timeout=timeout,
+            activity=activity,
+            wait_trigger=wait_trigger,
+            trigger_delay_ms=trigger_delay_ms,
+            options=options,
+            manual_trigger=manual_trigger,
+            **kwargs,
+        )
+        if self._closed:
+            raise RuntimeError("DesktopService is closed")
+        return result
+
+    def gpu_trigger_android_capture(self):
+        self._require_open("gpu_trigger_android_capture")
+        result = self._core.gpu_trigger_android_capture()
+        if self._closed:
+            raise RuntimeError("DesktopService is closed")
+        return result
+
+    def unified_android_frame_capture(
+        self,
+        platform,
+        device,
+        package,
+        api="auto",
+        timeout=30.0,
+        activity=None,
+        options=None,
+        cancel_event=None,
+        frame_debugger_timeout=10.0,
+    ):
+        self._require_open("unified_android_frame_capture")
+        kwargs = {}
+        if cancel_event is not None:
+            kwargs["cancel_event"] = cancel_event
+        result = self._core.unified_android_frame_capture(
+            platform,
+            device,
+            package,
+            api=api,
+            timeout=timeout,
+            activity=activity,
+            options=options,
+            frame_debugger_timeout=frame_debugger_timeout,
+            **kwargs,
+        )
+        if self._closed:
+            raise RuntimeError("DesktopService is closed")
+        return result
+
+    def unified_trigger_android_capture(self):
+        self._require_open("unified_trigger_android_capture")
+        result = self._core.unified_trigger_android_capture()
+        if self._closed:
+            raise RuntimeError("DesktopService is closed")
+        return result
+
+    def list_unified_captures(self):
+        self._require_open("list_unified_captures")
+        return self._core.list_unified_captures()
+
+    def load_unified_capture(self, scene, name):
+        self._require_open("load_unified_capture")
+        return self._core.load_unified_capture(scene, name)
+
     def gpu_capture_desktop_frame(
         self,
         exe,

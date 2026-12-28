@@ -56,6 +56,20 @@ _BATTERY_LABELS = {
     "batteryPower": "功率",
 }
 
+_GPU_STATS_LABELS = {
+    "gpu_util": "GPU 负载 (%)",
+    "gpu_clock": "GPU 频率 (MHz)",
+    "gpu_bus": "GPU 总线 (MHz)",
+    "gpu_mem_app": "应用显存 (MB)",
+    "gpu_mem_total": "总显存 (MB)",
+    "gpu_temp": "GPU 温度 (°C)",
+    "gpu_bw_read": "读带宽 (MB/s)",
+    "gpu_bw_write": "写带宽 (MB/s)",
+    "gpu_bw_read_frame": "读/帧 (MB)",
+    "gpu_bw_write_frame": "写/帧 (MB)",
+    "gpu_overdraw": "Overdraw (x)",
+}
+
 
 def metric_spec(key):
     for spec in METRIC_SPECS:
@@ -167,7 +181,9 @@ def extract_metric(logs, key):
         return _series_from_points(gpu.get("gpu"), "GPU")
     if key == "gpu_stats":
         stats = _as_dict(logs.get("gpu_stats"))
-        return _series_from_mapping(stats.get("charts"))
+        return _series_from_mapping(
+            stats.get("charts"), labels=_GPU_STATS_LABELS
+        )
     if key == "network":
         flow = _as_dict(logs.get("flow"))
         result = []

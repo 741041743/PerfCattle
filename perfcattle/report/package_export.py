@@ -26,6 +26,7 @@ ZIP 内固定有一层与包同名的根目录，解压时不会把文件散落�
             gpu/<capture>/capture.json  GPU 抓帧元数据与事件/资源摘要
             gpu/<capture>/replay.json   GPU 抓帧分析/回放导出 JSON
             gpu/<capture>/thumbnail.png GPU 抓帧回拷缩略图（backbuffer 预览，可选）
+            unified/unified_frame_*.json 严格综合帧索引（同一帧的 Unity/GPU 联合与校验）
 
 对比导出（``/apm/export/compare``）在此基础上生成一份对比汇总，并把每份
 报告的导出内容放在 ``scenes/<scene>/`` 下，便于离线查看和二次分析：
@@ -180,6 +181,11 @@ def _describe_member(relative):
     name = relative.rsplit("/", 1)[-1]
     lower = name.lower()
     normalized = relative.replace("\\", "/")
+    if "unified" in normalized.split("/")[:-1]:
+        return (
+            "严格综合帧索引",
+            "同一帧的 Unity FrameDebugger 与 GLES/Vulkan GPU 抓帧联合索引（含严格同帧校验）",
+        )
     if "gpu" in normalized.split("/")[:-1]:
         if lower == "manifest.json":
             return "GPU 抓帧清单", "场景内 GPU 抓帧名称、API、完整性与摘要"
@@ -398,6 +404,24 @@ class ReportPackageExporter(object):
         return files
 
     @staticmethod
+    def _unified_files(scene_dir):
+        root = os.path.join(scene_dir, "unified")
+        if not os.path.isdir(root) or os.path.islink(root):
+            return []
+        files = []
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = sorted(
+                name
+                for name in dirnames
+                if not os.path.islink(os.path.join(dirpath, name))
+            )
+            for name in sorted(filenames):
+                path = os.path.join(dirpath, name)
+                if os.path.isfile(path) and not os.path.islink(path):
+                    files.append(path)
+        return files
+
+    @staticmethod
     def _read_json(path):
         try:
             with open(path, "r", encoding="utf-8") as fp:
@@ -472,7 +496,9 @@ class ReportPackageExporter(object):
         frame_previews = [
             path
             for path in self._files(unity_dir, ".png")
-            if os.path.basename(path).lower().startswith("frame_debugger_")
+            if os.path.basename(path).lower().startswith(
+                ("frame_debugger_", "unified_frame_")
+            )
         ]
         snapshots = self._files(unity_dir, ".snap") + self._files(unity_dir, ".snapshot")
         snapshots = sorted(set(snapshots))
@@ -485,6 +511,8 @@ class ReportPackageExporter(object):
         )
         gpu_files = self._gpu_files(scene_dir)
         has_gpu = bool(gpu_files)
+        unified_files = self._unified_files(scene_dir)
+        has_unified = bool(unified_files)
 
         warnings = []
         json_files = []
@@ -536,6 +564,7 @@ class ReportPackageExporter(object):
         members.extend(frame_debugger_jsons)
         members.extend(frame_previews)
         members.extend(gpu_files)
+        members.extend(unified_files)
         members = self._dedupe(members)
 
         return {
@@ -544,10 +573,15 @@ class ReportPackageExporter(object):
             "xls": xls_path,
             "has_unity": has_unity,
             "has_gpu": has_gpu,
+            "has_unified": has_unified,
             "members": members,
             "gpu_files": [
                 os.path.relpath(path, scene_dir).replace(os.sep, "/")
                 for path in gpu_files
+            ],
+            "unified_files": [
+                os.path.relpath(path, scene_dir).replace(os.sep, "/")
+                for path in unified_files
             ],
             "unity_files": [
                 os.path.relpath(path, scene_dir).replace(os.sep, "/")
@@ -580,7 +614,11 @@ class ReportPackageExporter(object):
             top_markers=top_markers,
             slow_frames=slow_frames,
         )
-        if not collected["has_unity"] and not collected["has_gpu"]:
+        if (
+            not collected["has_unity"]
+            and not collected["has_gpu"]
+            and not collected.get("has_unified")
+        ):
             return {
                 "status": 1,
                 "msg": "success",
@@ -658,6 +696,7 @@ class ReportPackageExporter(object):
             "xls": collected["xls"],
             "unity_files": collected["unity_files"],
             "gpu_files": collected.get("gpu_files", []),
+            "unified_files": collected.get("unified_files", []),
             "json_files": collected["json_files"],
             "warnings": collected["warnings"],
         }

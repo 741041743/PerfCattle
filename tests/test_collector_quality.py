@@ -138,3 +138,42 @@ def test_ios_fps_jank_is_unavailable_not_zero(monkeypatch):
     fps = FPS("app", "device", Platform.iOS, "surface")
     monkeypatch.setattr(fps, "getiOSFps", lambda noLog=False: (60, None))
     assert fps.getFPS(noLog=True) == (60, None)
+
+
+class _LogStore:
+    def __init__(self, report_dir):
+        self.report_dir = str(report_dir)
+        self.lines = {}
+
+    def add_log(self, path, log_time, value):
+        import os
+
+        name = os.path.basename(str(path))
+        self.lines.setdefault(name, []).append((log_time, value))
+
+
+def test_network_and_file_io_write_report_logs(tmp_path, monkeypatch):
+    store = _LogStore(tmp_path)
+    monkeypatch.setattr(
+        Network, "_get_report_store", lambda self: store
+    )
+    network = Network("app", "device", pid="123")
+    network.getAndroidNet = lambda wifi=True: (10.0, 20.0)
+    network.last_sample_time = 1234.5
+
+    assert network.getNetWorkData(noLog=False) == (10.0, 20.0)
+    assert network.getNetWorkData(noLog=False) == (10.0, 20.0)
+    assert [value for _time, value in store.lines["upflow.log"]] == [10.0]
+    assert [value for _time, value in store.lines["downflow.log"]] == [20.0]
+
+    monkeypatch.setattr(
+        FileIO, "_get_report_store", lambda self: store
+    )
+    file_io = FileIO("app", "device", pid="123")
+    file_io.getAndroidFileIO = lambda: (5.0, 7.0)
+    file_io.last_sample_time = 1234.5
+
+    assert file_io.getFileIOData(noLog=False) == (5.0, 7.0)
+    assert file_io.getFileIOData(noLog=False) == (5.0, 7.0)
+    assert [value for _time, value in store.lines["file_read.log"]] == [5.0]
+    assert [value for _time, value in store.lines["file_write.log"]] == [7.0]

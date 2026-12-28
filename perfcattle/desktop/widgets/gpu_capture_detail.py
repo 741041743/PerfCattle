@@ -92,6 +92,31 @@ def _fill_table(table, headers, rows):
     table.resizeColumnsToContents()
 
 
+def _extract_gpu_timings(events):
+    """Map draw event index -> GPU time (ns); returns (map, frame_total_ns)."""
+    timings = {}
+    frame_total = 0.0
+    if not isinstance(events, list):
+        return timings, frame_total
+    for event in events:
+        if not isinstance(event, dict) or event.get("kind") != "gpu_timings":
+            continue
+        details = event.get("details")
+        if not isinstance(details, dict):
+            continue
+        for row in details.get("results") or []:
+            if isinstance(row, (list, tuple)) and len(row) == 2:
+                try:
+                    timings[int(row[0])] = float(row[1])
+                except (TypeError, ValueError):
+                    continue
+        try:
+            frame_total = float(details.get("frame_gpu_time_ns") or 0)
+        except (TypeError, ValueError):
+            frame_total = 0.0
+    return timings, frame_total
+
+
 def _is_capture_like(data) -> bool:
     return any(
         hasattr(data, name)
@@ -187,9 +212,12 @@ class GpuCaptureDetail(QWidget):
         self.events_table.setObjectName("gpuEventsTable")
         self.resources_table = _make_table(self.tabs)
         self.resources_table.setObjectName("gpuResourcesTable")
+        self.counters_table = _make_table(self)
+        self.counters_table.setObjectName("gpuCountersTable")
         self.tables = {
             "events": self.events_table,
             "resources": self.resources_table,
+            "counters": self.counters_table,
         }
         self.tabs.addTab(self.events_table, "GPU 事件")
         self.tabs.addTab(self.resources_table, "GPU 资源")
@@ -292,12 +320,16 @@ class GpuCaptureDetail(QWidget):
             self._clear_thumbnail()
 
     def _fill_empty_tables(self):
-        _fill_table(self.events_table, ["#", "Kind", "名称", "时间 (ns)", "详情"], [])
+        _fill_table(self.events_table, ["#", "Kind", "名称", "CPU 时间 (ns)", "GPU 耗时", "详情"], [])
         _fill_table(
             self.resources_table,
-            ["ID", "Kind", "名称", "格式", "宽", "高", "长度"],
+            ["ID", "Kind", "名称", "格式", "宽", "高", "长度", "详情"],
             [],
         )
+        _fill_table(self.counters_table, ["计数器", "值 (每帧)"], [])
+        index = self.tabs.indexOf(self.counters_table)
+        if index >= 0:
+            self.tabs.removeTab(index)
 
     def show_error(self, message):
         self.error = str(message)
@@ -427,6 +459,9 @@ class GpuCaptureDetail(QWidget):
             summary = merged
         self.summary = summary
 
+        events = document.get("events")
+        events = events if isinstance(events, list) else []
+
         api = summary.get("api") or document.get("api") or _MISSING
         complete = summary.get("complete")
         items = [
@@ -445,6 +480,49 @@ class GpuCaptureDetail(QWidget):
             ),
             "警告: {}".format(_fmt_int(summary.get("warning_count"))),
         ]
+        if summary.get("primitive_count"):
+            items.append("图元: {}".format(_fmt_int(summary.get("primitive_count"))))
+        if summary.get("draw_kind_counts"):
+            items.append(
+                "Draw 类型: {}".format(_fmt_counts(summary.get("draw_kind_counts")))
+            )
+        if summary.get("shader_count"):
+            items.append(
+                "Shader: {} (源码 {})".format(
+                    _fmt_int(summary.get("shader_count")),
+                    _fmt_int(summary.get("shader_source_count")),
+                )
+            )
+        draw_timings, frame_gpu_total = _extract_gpu_timings(events)
+        if draw_timings:
+            total_ns = frame_gpu_total or sum(draw_timings.values())
+            items.append(
+                "GPU 耗时: 帧 {:.2f} ms · {} 个 draw".format(
+                    total_ns / 1e6, len(draw_timings)
+                )
+            )
+        frame_counters = document.get("frame_gpu_counters")
+        if not isinstance(frame_counters, dict) or not frame_counters:
+            frame_counters = summary.get("frame_gpu_counters")
+        if isinstance(frame_counters, dict) and frame_counters:
+            preferred = (
+                "shader_invocations_per_pixel",
+                "early_z_rejection_pct",
+                "texture_fetch_per_pixel",
+                "l2_read_mb",
+                "l2_write_mb",
+            )
+            parts = []
+            for key in preferred:
+                value = frame_counters.get(key)
+                if value is None:
+                    continue
+                unit = "%" if key.endswith("_pct") else ""
+                parts.append(
+                    "{}: {}{}".format(key, _fmt_int(value), unit)
+                )
+            if parts:
+                items.append("帧 GPU 计数: " + " · ".join(parts[:4]))
         if isinstance(document.get("replay"), dict):
             supported = document["replay"].get("supported")
             items.append(
@@ -489,26 +567,42 @@ class GpuCaptureDetail(QWidget):
             thumbnail_path=thumbnail_path,
         )
 
-        events = document.get("events")
-        events = events if isinstance(events, list) else []
         event_rows = []
+        event_tooltips = []
+        headers = ["#", "Kind", "名称", "时间 (ns)", "详情"]
+        if draw_timings:
+            headers = ["#", "Kind", "名称", "CPU 时间 (ns)", "GPU 耗时", "详情"]
         for position, event in enumerate(events):
             if not isinstance(event, dict):
                 continue
-            event_rows.append(
-                [
-                    _fmt_int(event.get("index", position)),
-                    str(event.get("kind") or ""),
-                    str(event.get("name") or _MISSING),
-                    _fmt_int(event.get("timestamp_ns")),
-                    _fmt_details(event.get("details")),
-                ]
+            gpu_time = draw_timings.get(_fmt_int(event.get("index", position)))
+            gpu_text = _fmt_duration(gpu_time) if gpu_time is not None else (
+                "--" if draw_timings else _MISSING
             )
-        _fill_table(
-            self.events_table,
-            ["#", "Kind", "名称", "时间 (ns)", "详情"],
-            event_rows,
-        )
+            row = [
+                _fmt_int(event.get("index", position)),
+                str(event.get("kind") or ""),
+                str(event.get("name") or _MISSING),
+                _fmt_int(event.get("timestamp_ns")),
+            ]
+            if draw_timings:
+                row.append(gpu_text)
+            row.append(_fmt_details(event.get("details")))
+            event_rows.append(row)
+            details = event.get("details")
+            event_tooltips.append(
+                _fmt_details(details, limit=8000)
+                if isinstance(details, dict) and details
+                else ""
+            )
+        _fill_table(self.events_table, headers, event_rows)
+        tooltip_column = 5 if draw_timings else 4
+        for row, tooltip in enumerate(event_tooltips):
+            if not tooltip:
+                continue
+            item = self.events_table.item(row, tooltip_column)
+            if item is not None:
+                item.setToolTip(tooltip)
 
         resources = document.get("resources")
         resources = resources if isinstance(resources, list) else []
@@ -525,13 +619,36 @@ class GpuCaptureDetail(QWidget):
                     _fmt_int(resource.get("width")),
                     _fmt_int(resource.get("height")),
                     _fmt_int(resource.get("length")),
+                    _fmt_details(resource.get("details"), limit=110),
                 ]
             )
         _fill_table(
             self.resources_table,
-            ["ID", "Kind", "名称", "格式", "宽", "高", "长度"],
+            ["ID", "Kind", "名称", "格式", "宽", "高", "长度", "详情"],
             resource_rows,
         )
+        resource_entries = [r for r in resources if isinstance(r, dict)]
+        for row, resource in enumerate(resource_entries):
+            details = resource.get("details")
+            if isinstance(details, dict) and details:
+                tooltip = _fmt_details(details, limit=8000)
+                item = self.resources_table.item(min(row, self.resources_table.rowCount() - 1), 7)
+                if item is not None:
+                    item.setToolTip(tooltip)
+        frame_counters = document.get("frame_gpu_counters")
+        if not isinstance(frame_counters, dict) or not frame_counters:
+            frame_counters = summary.get("frame_gpu_counters")
+        if isinstance(frame_counters, dict) and frame_counters:
+            rows = sorted(frame_counters.items())
+            _fill_table(
+                self.counters_table,
+                ["计数器", "值 (每帧)"],
+                [[str(key), _fmt_int(value)] for key, value in rows],
+            )
+            if self.counters_table.parent() is None:
+                self.tabs.insertTab(1, self.counters_table, "GPU 计数")
+        elif self.tabs.indexOf(self.counters_table) >= 0:
+            self.tabs.removeTab(self.tabs.indexOf(self.counters_table))
         self.status_label.setText(
             "{} · {} · {} · {}".format(
                 i18n.tr("GPU 抓帧", "GPU Capture"),

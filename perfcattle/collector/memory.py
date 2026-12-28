@@ -89,7 +89,7 @@ class Memory(ReusableCollector):
             return False
         devices = devices or self._get_devices()
         process_list = devices.getPid(
-            pkgName=self._pid_lookup_name(), deviceId=self.deviceId
+            pkgName=self._pid_lookup_name(), deviceId=self.deviceId, fast=True
         )
         if not process_list:
             return False
@@ -137,11 +137,15 @@ class Memory(ReusableCollector):
             ):
                 return self._last_meminfo_output
 
-            output = adb_shell(adb,
-                cmd="dumpsys meminfo {}".format(self.pid),
-                deviceId=self.deviceId,
-                timeout=self.ADB_TIMEOUT,
-            )
+            try:
+                output = adb_shell(adb,
+                    cmd="dumpsys meminfo {}".format(self.pid),
+                    deviceId=self.deviceId,
+                    timeout=self.ADB_TIMEOUT,
+                )
+            except Exception as exc:
+                logger.debug("read meminfo for pid %s failed: %s", self.pid, exc)
+                output = ""
             if output:
                 self._last_meminfo_output = output
                 self._last_meminfo_time = time.monotonic()

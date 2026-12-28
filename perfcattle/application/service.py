@@ -5,14 +5,17 @@ desktop UI can drive the same application flows without starting a web server.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import math
 import os
 import re
 import shutil
 import sys
+import tempfile
 import threading
 import time
+import uuid
 
 from logzero import logger
 
@@ -59,12 +62,18 @@ from perfcattle.collector.network import Network
 from perfcattle.collector.thermal import ThermalSensor
 from perfcattle.core.platform import Platform
 from perfcattle.core.selection_cache import ApmSelectionCache
-from perfcattle.gpu.schema import validate_capture_files
+from perfcattle.gpu.schema import (
+    capture_thumbnail_info,
+    load_capture_json,
+    summarize_capture,
+    validate_capture_files,
+)
 from perfcattle.gpu.store import (
     MANIFEST_FILENAME,
     archive_gpu_capture,
     list_gpu_report_captures,
     merge_gpu_captures,
+    resolve_thumbnail_path,
 )
 from perfcattle.device.manager import Devices
 from perfcattle.report.captures import (
@@ -75,8 +84,22 @@ from perfcattle.report.captures import (
     list_captures,
 )
 from perfcattle.report.manager import ReportStore
+from perfcattle.report.unified_frames import (
+    archive_unified_frame,
+    list_unified_captures as list_unified_capture_rows,
+    list_unified_report_captures,
+    load_unified_frame,
+    write_failure_diagnostics,
+)
 from perfcattle.service.unity_capture import unity_capture
 from perfcattle.tools.recording import Scrcpy
+from perfcattle.unity.unified_capture import (
+    NORMAL_SYNC_REASON,
+    NormalUnifiedCapture,
+    StrictUnifiedCapture,
+    UnifiedCaptureError,
+    UNIFIED_FRAME_FORMAT,
+)
 from perfcattle.unity.profiles import (
     default_areas as unity_default_areas,
 )
@@ -115,7 +138,10 @@ _STATE_STOPPING = "STOPPING"
 
 
 def _stop_join_timeout(options):
-    return max(_STOP_JOIN_MIN_SECONDS, float(options.interval) * 3.0 + 2.0)
+    # Allow an in-flight adb sampler call (thermal/storaged/netstats) to finish
+    # before finalizing the report; stopping still wakes the scheduler at once
+    # because no new samples are dispatched after stop_event is set.
+    return max(6.0, float(options.interval) * 3.0 + 4.0)
 
 
 def _normalize_enabled_metrics(metrics):
@@ -732,6 +758,123 @@ def _as_str(value):
     return "" if value is None else str(value)
 
 
+class _UnifiedUnityAdapter:
+    """Adapter from the unified coordinator to :class:`UnityCapture`."""
+
+    def __init__(
+        self,
+        unity,
+        session,
+        capture_token,
+        cancel_event=None,
+        *,
+        manage_pause=False,
+    ):
+        self._unity = unity
+        self._session = session
+        self._capture_token = capture_token
+        self._cancel_event = cancel_event
+        self._manage_pause = manage_pause
+
+    def _check_cancel(self, stage):
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise UnifiedCaptureError(
+                "Android unified capture cancelled",
+                code="capture_cancelled",
+                stage=stage,
+            )
+
+    def helper_available(self):
+        return self._unity.strict_helper_status()
+
+    def pause(self, timeout=8):
+        self._check_cancel("unity_paused")
+        return self._unity.strict_pause(timeout=timeout)
+
+    def step(self, frames=1, timeout=8):
+        self._check_cancel("frame_step_started")
+        return self._unity.strict_step(frames, timeout=timeout)
+
+    def resume(self, timeout=8):
+        return self._unity.strict_resume(timeout=timeout)
+
+    def capture_frame_debugger(self, timeout=10):
+        self._check_cancel("frame_debugger_captured")
+        result = self._unity.frame_debugger_capture(
+            timeout=timeout,
+            frames=1,
+            manage_pause=self._manage_pause,
+            prefix="unified_frame_{}".format(self._capture_token),
+        )
+        self._session["unity_result"] = result
+        return result
+
+
+class _UnifiedGpuAdapter:
+    """Adapter from the strict coordinator to the armed GPU capture worker."""
+
+    def __init__(
+        self, controller, session, device_id, trigger_event, cancel_event=None
+    ):
+        self._controller = controller
+        self._session = session
+        self._device_id = device_id
+        self._trigger_event = trigger_event
+        self._cancel_event = cancel_event
+
+    def _check_cancel(self, stage):
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise UnifiedCaptureError(
+                "Android unified capture cancelled",
+                code="capture_cancelled",
+                stage=stage,
+            )
+
+    def trigger(self, timeout=8):
+        self._check_cancel("gpu_captured")
+        result = self._controller.trigger(self._device_id)
+        self._session["gpu_triggered"] = True
+        self._trigger_event.set()
+        return result
+
+    def wait(self, timeout=30):
+        try:
+            deadline = time.monotonic() + max(0.1, float(timeout))
+        except (TypeError, ValueError):
+            deadline = time.monotonic() + 30.0
+        while not self._session["worker_done"].wait(0.1):
+            self._check_cancel("gpu_captured")
+            if time.monotonic() >= deadline:
+                raise UnifiedCaptureError(
+                    "timed out waiting for the GPU capture to finish",
+                    code="gpu_capture_timeout",
+                    stage="gpu_captured",
+                )
+        error = self._session.get("worker_error")
+        if error is not None:
+            raise UnifiedCaptureError(
+                "GPU capture failed: {}".format(error),
+                code="gpu_capture_failed",
+                stage="gpu_captured",
+                details={
+                    "exception": type(error).__name__,
+                    "gpu_stage": getattr(error, "stage", ""),
+                },
+            )
+        result = self._session.get("worker_result")
+        if result is None:
+            raise UnifiedCaptureError(
+                "GPU capture returned no result",
+                code="gpu_capture_failed",
+                stage="gpu_captured",
+            )
+        self._session["gpu_result"] = result
+        return {
+            "json_path": getattr(result, "json_path", ""),
+            "capture_dir": getattr(result, "capture_dir", ""),
+        }
+
+
 class PerfCattleService:
     """Typed, Flask-free facade for PerfCattle's core application flows.
 
@@ -765,6 +908,7 @@ class PerfCattleService:
         selection_cache=None,
         event_bus=None,
         gpu_controller=None,
+        android_gpu_controller_factory=None,
     ):
         self.devices = devices if devices is not None else Devices()
         self.store = store if store is not None else ReportStore()
@@ -777,6 +921,10 @@ class PerfCattleService:
         self._gpu_controller = gpu_controller
         self._gpu_callback_bound = False
         self._gpu_shutdown_done = False
+        self._android_gpu_controller_factory = android_gpu_controller_factory
+        self._android_gpu_session = None
+        self._android_unified_session = None
+        self._android_gpu_last_api = {}
         self._pending_gpu_scenes = []
         if gpu_controller is not None:
             self._bind_gpu_controller(gpu_controller)
@@ -1161,6 +1309,68 @@ class PerfCattleService:
             "cores": cores,
         }
 
+    def _refresh_android_process_target(self, target):
+        """Re-resolve a stale Android PID before starting samplers.
+
+        GPU capture/Unity restarts can replace the target process while the UI
+        and selection cache still hold the old ``pid:name``. Samplers would then
+        read ``/proc/<old-pid>/stat`` and fail every second. Keep the selected
+        process name when possible and only replace its PID with the live one.
+        """
+        if target.get("platform") != Platform.Android:
+            return target
+        process = target.get("process")
+        if not process:
+            return target
+        device_id = target.get("device_id")
+        package = target.get("package")
+        pid = str(target.get("pid") or "").strip()
+        name = str(target.get("process_name") or "").strip() or package
+        try:
+            rows = list(
+                self.devices.getPid(device_id, package, fast=True) or []
+            )
+        except Exception as exc:
+            logger.debug("refresh android process failed: %s", exc)
+            return target
+        entries = []
+        for row in rows:
+            text = str(row or "").strip()
+            if not text:
+                continue
+            if ":" in text:
+                candidate_pid, candidate_name = text.split(":", 1)
+            else:
+                candidate_pid, candidate_name = text, package
+            if candidate_pid.isdigit():
+                entries.append(
+                    (candidate_pid, candidate_name.strip() or package)
+                )
+        if not entries:
+            return target
+        chosen = None
+        for candidate_pid, candidate_name in entries:
+            if candidate_name == name:
+                chosen = (candidate_pid, candidate_name)
+                break
+        if chosen is None:
+            for candidate_pid, candidate_name in entries:
+                if candidate_pid == pid:
+                    chosen = (candidate_pid, candidate_name)
+                    break
+        if chosen is None:
+            for candidate_pid, candidate_name in entries:
+                if candidate_name == package:
+                    chosen = (candidate_pid, candidate_name)
+                    break
+        if chosen is None:
+            chosen = entries[0]
+        new_pid, new_name = chosen
+        target["pid"] = new_pid
+        target["process"] = "{}:{}".format(new_pid, new_name)
+        target["process_name"] = new_name
+        return target
+
     @staticmethod
     def _metric_supported(name, platform):
         if platform != Platform.Android and name in _ANDROID_ONLY_METRICS:
@@ -1179,6 +1389,7 @@ class PerfCattleService:
 
     def start_apm(self, options):
         target = self._resolve_capture_target(options)
+        target = self._refresh_android_process_target(target)
         metrics = options.enabled_metrics()
         platform = target["platform"]
         active_metrics = (
@@ -1318,6 +1529,64 @@ class PerfCattleService:
             )
 
     @staticmethod
+    def _fallback_metric_values(name, target, exc):
+        """Shape a failed sample like the web route fallback payload.
+
+        The web endpoints always answer with a metric-shaped object (``null``
+        values / empty lists and an error text) so charts keep their timeline
+        with gaps instead of losing the metric entirely. Mirror that contract
+        for the desktop sampler so cards and curves remain visible and can
+        recover on the next successful sample.
+        """
+        message = str(exc) or type(exc).__name__
+        base = {"status": "unavailable", "error": message}
+        if name == "cpu":
+            return {"appCpuRate": None, "systemCpuRate": None, **base}
+        if name == "cpu_core":
+            return {"coreCpuRate": [], **base}
+        if name == "memory":
+            return {"totalPass": None, "swapPass": None, **base}
+        if name == "memory_detail":
+            return {"available": False, "memory_detail": {}, **base}
+        if name == "fps":
+            return {"fps": None, "jank": None, **base}
+        if name == "gpu":
+            return {"gpu": None, **base}
+        if name == "gpu_stats":
+            return {"data": {}, **base}
+        if name == "network":
+            return {
+                "upflow": None,
+                "downflow": None,
+                "fallback_reason": message,
+                **base,
+            }
+        if name == "battery":
+            if target.get("platform") == Platform.iOS:
+                return {
+                    "temperature": None,
+                    "current": None,
+                    "voltage": None,
+                    "power": None,
+                    **base,
+                }
+            return {"level": None, "temperature": None, **base}
+        if name == "disk":
+            return {"available": False, "used": None, "free": None, **base}
+        if name == "file_io":
+            return {
+                "read": None,
+                "write": None,
+                "fallback_reason": message,
+                **base,
+            }
+        if name == "thermal":
+            return {"available": False, "sensors": [], **base}
+        if name == "energy":
+            return {"value": {}, **base}
+        return {"value": None, **base}
+
+    @staticmethod
     def _metric_delay(options, target, name, values=None):
         base = float(target["interval"])
         multiplier = _METRIC_INTERVAL_MULTIPLIERS.get(name, 1.0)
@@ -1332,86 +1601,134 @@ class PerfCattleService:
                 multiplier = _GPU_UNAVAILABLE_MULTIPLIER
         return base * multiplier
 
-    def _sample_loop(self, options, target, metrics, stop_event, session):
-        """Sample each metric on its own cadence without blocking the others.
+    def _sample_metric_once(self, options, target, name, ios):
+        """Run one metric sampler (used from the concurrent worker pool)."""
+        sampler = getattr(self, "_sample_" + name, None)
+        if sampler is None:
+            return None
+        if ios:
+            IOSPerformance.begin_request(
+                target.get("process") or "",
+                target.get("process_start") or "",
+                target.get("network_process") or "",
+                target.get("network_process_start") or "",
+            )
+        try:
+            return sampler(options, target)
+        finally:
+            if ios:
+                IOSPerformance.end_request()
 
-        The original web UI scheduled each metric independently (1s for most,
-        2-3s for expensive metrics). Keep per-metric due times here so a slow
-        collector neither delays the whole loop nor causes repeated cached
-        samples and log spam.
+    def _sample_loop(self, options, target, metrics, stop_event, session):
+        """Sample all enabled metrics concurrently, like the web AJAX timers.
+
+        The original web page fired one request per metric on independent
+        timers, so CPU / memory / FPS / GPU / GPU stats / thermal all updated
+        in parallel. Running them sequentially in one loop made the first
+        sample of the full metric set take several seconds (each background
+        sampler waited behind the shared ADB semaphore) and a slow metric
+        delayed every other curve. Keep per-metric due times and dispatch due
+        samplers to a worker pool so one slow command never blocks the rest.
         """
         base_interval = float(target["interval"])
         ios = target["platform"] == Platform.iOS
         due = {name: time.monotonic() for name in metrics}
         error_state = {}
-        while not stop_event.is_set():
-            for name in metrics:
+        pending = {}
+        pending_names = set()
+        workers = max(1, len(metrics))
+        executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers,
+            thread_name_prefix="perfcattle-metric",
+        )
+
+        def record_failure(name, exc):
+            message = str(exc)
+            stamp = time.time()
+            previous = error_state.get(name)
+            if (
+                previous is None
+                or previous[0] != message
+                or stamp - previous[1] >= _SAMPLE_ERROR_REPEAT_SECONDS
+            ):
+                error_state[name] = (message, stamp)
+                logger.warning("sampling %s failed: %s", name, message)
+                self._publish(
+                    "error",
+                    {
+                        "scope": "metric",
+                        "metric": name,
+                        "message": message,
+                        "error": message,
+                        "exception": type(exc).__name__,
+                        "timestamp": stamp,
+                        "platform": options.platform,
+                        "device": options.device,
+                        "package": options.package,
+                    },
+                )
+            fallback = self._fallback_metric_values(name, target, exc)
+            self._publish_metric(name, fallback, options)
+            due[name] = time.monotonic() + self._metric_delay(
+                options, target, name, fallback
+            )
+
+        try:
+            while not stop_event.is_set():
+                now = time.monotonic()
+                for name in metrics:
+                    if name in pending_names:
+                        continue
+                    if now < due.get(name, 0.0):
+                        continue
+                    if getattr(self, "_sample_" + name, None) is None:
+                        due[name] = now + base_interval
+                        continue
+                    future = executor.submit(
+                        self._sample_metric_once,
+                        options,
+                        target,
+                        name,
+                        ios,
+                    )
+                    pending[future] = name
+                    pending_names.add(name)
                 if stop_event.is_set():
                     break
-                sampler = getattr(self, "_sample_" + name, None)
-                if sampler is None:
-                    due[name] = time.monotonic() + base_interval
-                    continue
-                if time.monotonic() < due.get(name, 0.0):
-                    continue
-                try:
-                    if ios:
-                        IOSPerformance.begin_request(
-                            target.get("process") or "",
-                            target.get("process_start") or "",
-                            target.get("network_process") or "",
-                            target.get("network_process_start") or "",
-                        )
-                    try:
-                        values = sampler(options, target)
-                    finally:
-                        if ios:
-                            IOSPerformance.end_request()
-                    if values is None or stop_event.is_set():
+                if pending:
+                    done, _unfinished = concurrent.futures.wait(
+                        list(pending),
+                        timeout=0.1,
+                        return_when=concurrent.futures.FIRST_COMPLETED,
+                    )
+                    for future in done:
+                        name = pending.pop(future)
+                        pending_names.discard(name)
+                        try:
+                            values = future.result()
+                        except Exception as exc:
+                            record_failure(name, exc)
+                            continue
+                        if values is None or stop_event.is_set():
+                            due[name] = time.monotonic() + self._metric_delay(
+                                options, target, name, values
+                            )
+                            continue
+                        self._publish_metric(name, values, options)
+                        error_state.pop(name, None)
                         due[name] = time.monotonic() + self._metric_delay(
                             options, target, name, values
                         )
-                        continue
-                    self._publish_metric(name, values, options)
-                    error_state.pop(name, None)
-                    due[name] = time.monotonic() + self._metric_delay(
-                        options, target, name, values
+                else:
+                    upcoming = [due[name] for name in metrics if name in due]
+                    wait = (
+                        min(upcoming) - time.monotonic()
+                        if upcoming
+                        else base_interval
                     )
-                except Exception as exc:
-                    message = str(exc)
-                    stamp = time.time()
-                    previous = error_state.get(name)
-                    if (
-                        previous is None
-                        or previous[0] != message
-                        or stamp - previous[1] >= _SAMPLE_ERROR_REPEAT_SECONDS
-                    ):
-                        error_state[name] = (message, stamp)
-                        logger.warning("sampling %s failed: %s", name, message)
-                        self._publish(
-                            "error",
-                            {
-                                "scope": "metric",
-                                "metric": name,
-                                "message": message,
-                                "error": message,
-                                "exception": type(exc).__name__,
-                                "timestamp": stamp,
-                                "platform": options.platform,
-                                "device": options.device,
-                                "package": options.package,
-                            },
-                        )
-                    due[name] = time.monotonic() + self._metric_delay(
-                        options, target, name
-                    )
-            upcoming = [due[name] for name in metrics if name in due]
-            wait = (
-                min(upcoming) - time.monotonic()
-                if upcoming
-                else base_interval
-            )
-            stop_event.wait(max(0.0, wait))
+                    stop_event.wait(max(0.0, wait))
+        finally:
+            executor.shutdown(wait=True, cancel_futures=True)
 
     def _publish_metric(self, name, values, options):
         self._publish(
@@ -1890,11 +2207,15 @@ class PerfCattleService:
                     continue
                 lowered = path.name.lower()
                 if lowered.endswith(SUFFIXES["frame"]):
+                    if path.name.startswith("unified_frame_"):
+                        # Strict unified frames are listed as one "unified"
+                        # capture with their embedded FrameDebugger artifact.
+                        continue
                     kind = "frame"
                 elif lowered.endswith(SUFFIXES["memory"]):
                     kind = "memory"
                 else:
-                    kind = "other"
+                    continue
                 captures.append(
                     {
                         "name": path.name,
@@ -1909,6 +2230,13 @@ class PerfCattleService:
             )
         except Exception as exc:
             logger.debug("load GPU captures failed for %s: %s", scene, exc)
+
+        try:
+            captures.extend(
+                list_unified_report_captures(os.path.join(report_dir, scene))
+            )
+        except Exception as exc:
+            logger.debug("load unified captures failed for %s: %s", scene, exc)
 
         try:
             time_range = self.store.scene_time_range(scene)
@@ -2523,6 +2851,219 @@ class PerfCattleService:
             self._gpu_shutdown_done = False
             return controller
 
+    @staticmethod
+    def _normalize_android_activity(component):
+        text = "" if component is None else str(component).strip()
+        if "/" in text:
+            text = text.split("/", 1)[1].strip()
+        return text
+
+    def resolve_activity(self, platform, device, package):
+        """Resolve the launchable Android activity for the selected app.
+
+        Returns the activity suffix expected by ``am start -n
+        <package>/<activity>`` (for example ``.MainActivity`` or
+        ``com.example.MainActivity``).
+        """
+        platform = _validate_platform(platform)
+        if platform != Platform.Android:
+            raise ValueError("Android GPU capture only supports Android")
+        device = _validate_device(device)
+        package = _validate_package(package, platform)
+        device_id = self._resolve_device_id(device, platform)
+        resolver = getattr(self.devices, "resolveLauncherActivity", None)
+        if not callable(resolver):
+            raise RuntimeError(
+                "device backend does not support Android activity resolution"
+            )
+        try:
+            component = resolver(device_id, package)
+        except Exception as exc:
+            raise RuntimeError(
+                "unable to resolve Android activity for {}: {}".format(
+                    package, exc
+                )
+            ) from exc
+        activity = self._normalize_android_activity(component)
+        if not activity:
+            raise RuntimeError(
+                "no launchable activity found for {}".format(package)
+            )
+        return activity
+
+    def _android_adb_path(self, explicit=None):
+        if explicit is not None and str(explicit).strip():
+            return str(explicit)
+        device_adb = getattr(self.devices, "adb", None)
+        if device_adb and str(device_adb).strip():
+            return str(device_adb)
+        try:
+            from perfcattle.core.adb_client import adb as adb_client
+
+            if getattr(adb_client, "adb_path", ""):
+                return str(adb_client.adb_path)
+        except Exception:
+            pass
+        return "adb"
+
+    def _get_android_gpu_controller(self, api="vulkan", *, adb=None):
+        factory = self._android_gpu_controller_factory
+        if factory is None:
+            from perfcattle.gpu.android_controller import AndroidGpuController
+
+            factory = AndroidGpuController
+        return factory(adb=self._android_adb_path(adb), api=api)
+
+    def _resolve_android_gpu_api(
+        self, device_id, package, api_requested, adb_option=None
+    ):
+        """Resolve Vulkan/GLES for the selected Android target.
+
+        Returns ``(api_value, api_source, api_correction_from)``.
+        """
+        detector = self._get_android_gpu_controller(
+            "vulkan", adb=adb_option
+        )
+        detect = getattr(detector, "detect_api", None)
+        detected = detect(device_id, package) if callable(detect) else ""
+        api_key = (str(device_id), str(package))
+        with self._lock:
+            remembered = self._android_gpu_last_api.get(api_key, "")
+        runtime_api = (
+            detected
+            if detected in ("vulkan", "gles")
+            else (remembered if remembered in ("vulkan", "gles") else "")
+        )
+        if detected in ("vulkan", "gles"):
+            with self._lock:
+                self._android_gpu_last_api[api_key] = detected
+        api_source = "manual"
+        api_correction_from = ""
+        if api_requested == "auto":
+            if runtime_api:
+                api_value = runtime_api
+                api_source = (
+                    "detected"
+                    if detected in ("vulkan", "gles")
+                    else "remembered"
+                )
+            else:
+                raise RuntimeError(
+                    "unable to auto-detect graphics API for {}; launch the "
+                    "app first or select Vulkan/GLES manually".format(package)
+                )
+        elif runtime_api and runtime_api != api_requested:
+            # The running app already tells us which API it is using; never
+            # arm the wrong layer just because the manual selection is stale.
+            api_value = runtime_api
+            api_source = "corrected"
+            api_correction_from = api_requested
+        else:
+            api_value = api_requested
+        return api_value, api_source, api_correction_from
+
+    def _relaunch_android_target_after_gpu_capture(
+        self, device_id, package, *, force=False
+    ):
+        """Resume the app that Android GPU cleanup force-stopped.
+
+        ``AndroidGpuController.cleanup`` force-stops the target to restore device
+        state. Relaunch it best-effort so the game does not look like it crashed
+        after capture; when APM is running this also keeps live sampling going.
+        """
+        active_match = False
+        with self._lock:
+            if self._state == _STATE_RUNNING and isinstance(self._target, dict):
+                active = self._target
+                active_match = (
+                    str(active.get("device_id") or "") == str(device_id or "")
+                    and str(active.get("package") or "") == str(package or "")
+                )
+        if not active_match and not force:
+            return False
+        try:
+            self.devices.launchApp(device_id, package, Platform.Android)
+        except Exception as exc:
+            logger.warning(
+                "failed to relaunch %s after Android GPU capture: %s",
+                package,
+                exc,
+            )
+            return False
+        logger.info("relaunched %s after Android GPU capture", package)
+        return True
+
+    def _gpu_capture_from_android_result(
+        self,
+        result,
+        output_dir,
+        *,
+        package,
+        device,
+        activity,
+        api,
+        started_at,
+    ):
+        from perfcattle.gpu.controller import GpuCapture
+
+        capture_dir = str(getattr(result, "capture_dir", "") or output_dir)
+        json_path = str(
+            getattr(result, "json_path", "")
+            or os.path.join(capture_dir, "capture.json")
+        )
+        document = {}
+        try:
+            document = load_capture_json(json_path)
+        except Exception:
+            document = {}
+        summary = getattr(result, "summary", None)
+        if not isinstance(summary, dict) or not summary:
+            summary = summarize_capture(document) if document else {}
+        events = getattr(result, "events", None)
+        resources = getattr(result, "resources", None)
+        warnings = getattr(result, "warnings", None)
+        if events is None:
+            events = document.get("events") if isinstance(document, dict) else []
+        if resources is None:
+            resources = (
+                document.get("resources") if isinstance(document, dict) else []
+            )
+        if warnings is None:
+            warnings = (
+                document.get("warnings") if isinstance(document, dict) else []
+            )
+        thumbnail = capture_thumbnail_info(document)
+        thumbnail_path = ""
+        if thumbnail is not None:
+            resolved = resolve_thumbnail_path(capture_dir, thumbnail)
+            if resolved is not None:
+                thumbnail_path = str(resolved)
+            else:
+                thumbnail = None
+        complete = bool(getattr(result, "complete", False))
+        return GpuCapture(
+            capture_dir=capture_dir,
+            json_path=json_path,
+            complete=complete,
+            api=str(getattr(result, "api", "") or api or ""),
+            summary=dict(summary) if isinstance(summary, dict) else {},
+            events=list(events) if isinstance(events, (list, tuple)) else [],
+            resources=(
+                list(resources) if isinstance(resources, (list, tuple)) else []
+            ),
+            warnings=(
+                list(warnings) if isinstance(warnings, (list, tuple)) else []
+            ),
+            exe=str(package or ""),
+            args=str(activity or ""),
+            started_at=started_at,
+            completed_at=time.time(),
+            temporary=True,
+            error="" if complete else "GPU capture is incomplete",
+            thumbnail=thumbnail,
+            thumbnail_path=thumbnail_path,
+        )
+
     def _on_gpu_event(self, kind, payload):
         self._publish(kind, payload)
 
@@ -2774,6 +3315,1453 @@ class PerfCattleService:
         )
         return capture
 
+    def gpu_capture_android_frame(
+        self,
+        platform,
+        device,
+        package,
+        api="vulkan",
+        frames=1,
+        timeout=15.0,
+        activity=None,
+        wait_trigger=False,
+        trigger_delay_ms=0,
+        options=None,
+        cancel_event=None,
+        manual_trigger=False,
+    ):
+        """Capture one Android Vulkan/GLES frame using the selected target app.
+
+        The device serial is resolved from ``device`` and the launchable
+        activity is resolved from ``package`` unless explicitly supplied. With
+        ``manual_trigger=True`` the app is restarted under the capture layer
+        and the method waits until :meth:`gpu_trigger_android_capture` is called,
+        so the user can enter the desired scene before capturing that frame.
+        """
+        action = "gpu_capture"
+        opts = dict(options or {})
+        started_at = time.time()
+        output_root = None
+        platform_value = ""
+        device_text = "" if device is None else str(device)
+        package_text = "" if package is None else str(package)
+        capture_device_id = None
+        capture_attempted = False
+        relaunch_needed = False
+        manual_session = None
+        try:
+            platform = _validate_platform(platform)
+            platform_value = platform
+            if platform != Platform.Android:
+                raise ValueError(
+                    "Android GPU capture only supports Android targets"
+                )
+            device = _validate_device(device)
+            package = _validate_package(package, platform)
+            api_requested = str(api or "vulkan").strip().lower()
+            if api_requested not in ("auto", "vulkan", "gles"):
+                raise ValueError(
+                    "unsupported Android GPU API {!r} "
+                    "(supported: auto, vulkan, gles)".format(api)
+                )
+            if isinstance(frames, bool):
+                raise ValueError(
+                    "frames must be an integer between 1 and 1000"
+                )
+            try:
+                frames_value = int(frames)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    "frames must be an integer between 1 and 1000"
+                ) from None
+            if frames_value < 1 or frames_value > 1000:
+                raise ValueError(
+                    "frames must be an integer between 1 and 1000"
+                )
+            try:
+                timeout_value = float(timeout)
+            except (TypeError, ValueError):
+                raise ValueError("timeout must be a number") from None
+            if not (timeout_value > 0):
+                raise ValueError("timeout must be a positive number")
+            if isinstance(trigger_delay_ms, bool):
+                raise ValueError("trigger_delay_ms must be an integer")
+            try:
+                delay_value = int(trigger_delay_ms)
+            except (TypeError, ValueError):
+                raise ValueError("trigger_delay_ms must be an integer") from None
+            if delay_value < -1:
+                raise ValueError("trigger_delay_ms must be >= -1")
+            if not isinstance(wait_trigger, bool):
+                raise ValueError("wait_trigger must be a boolean")
+            if not isinstance(manual_trigger, bool):
+                raise ValueError("manual_trigger must be a boolean")
+            if manual_trigger:
+                wait_trigger = True
+                delay_value = -1
+
+            requested_scene = None
+            if opts.get("scene") is not None:
+                requested_scene = str(opts["scene"])
+                resolve_scene_dir(self._report_dir(), requested_scene)
+
+            device_id = self._resolve_device_id(device, platform)
+            capture_device_id = device_id
+            if activity is not None and str(activity).strip():
+                activity_value = self._normalize_android_activity(activity)
+            else:
+                activity_value = self.resolve_activity(
+                    platform, device, package
+                )
+            if not activity_value:
+                raise RuntimeError(
+                    "no launchable activity found for {}".format(package)
+                )
+
+            adb_option = opts.get("adb")
+            api_value, api_source, api_correction_from = (
+                self._resolve_android_gpu_api(
+                    device_id, package, api_requested, adb_option
+                )
+            )
+
+            from perfcattle.gpu.android_controller import (
+                android_layer_apk_path,
+            )
+
+            try:
+                layer_apk = android_layer_apk_path(
+                    api_value, explicit=opts.get("layer_apk")
+                )
+            except FileNotFoundError as exc:
+                raise RuntimeError(str(exc)) from exc
+
+            output_root = tempfile.mkdtemp(prefix="perfcattle-gpu-android-")
+            controller = self._get_android_gpu_controller(
+                api_value, adb=adb_option
+            )
+            self._publish(
+                "capture_progress",
+                {
+                    "scope": "gpu",
+                    "phase": "started",
+                    "action": action,
+                    "platform": Platform.Android,
+                    "device": device,
+                    "device_id": device_id,
+                    "package": package,
+                    "activity": activity_value,
+                    "api": api_value,
+                    "api_requested": api_requested,
+                    "api_source": api_source,
+                    "api_correction_from": api_correction_from,
+                    "frames": frames_value,
+                    "wait_trigger": bool(wait_trigger),
+                    "trigger_delay_ms": delay_value,
+                    "manual_trigger": bool(manual_trigger),
+                    "output_dir": output_root,
+                    "timestamp": time.time(),
+                },
+            )
+            capture_kwargs = {
+                "activity": activity_value,
+                "api": api_value,
+                "wait_trigger": bool(wait_trigger),
+                "trigger_delay_ms": delay_value,
+                "gpu_timing": bool(opts.get("gpu_timing", False)),
+            }
+            if manual_trigger:
+                manual_session = {
+                    "controller": controller,
+                    "device_id": device_id,
+                    "package": package,
+                    "api": api_value,
+                    "armed": False,
+                    "triggered": False,
+                    "cancel_event": cancel_event,
+                    "frames": frames_value,
+                    "frame_counters": None,
+                    "counters_handle": None,
+                }
+                with self._lock:
+                    self._android_gpu_session = manual_session
+
+                def on_stage(stage, _session=manual_session):
+                    if stage != "launched":
+                        return
+                    with self._lock:
+                        if self._android_gpu_session is not _session:
+                            return
+                        _session["armed"] = True
+                    self._publish(
+                        "capture_progress",
+                        {
+                            "scope": "gpu",
+                            "phase": "armed",
+                            "action": action,
+                            "platform": Platform.Android,
+                            "device": device,
+                            "device_id": device_id,
+                            "package": package,
+                            "activity": activity_value,
+                            "api": api_value,
+                            "api_requested": api_requested,
+                            "api_source": api_source,
+                            "api_correction_from": api_correction_from,
+                            "frames": frames_value,
+                            "timestamp": time.time(),
+                        },
+                    )
+
+                trigger_event = threading.Event()
+                manual_session["trigger_event"] = trigger_event
+                capture_kwargs["on_stage"] = on_stage
+                capture_kwargs["trigger_event"] = trigger_event
+                capture_kwargs["post_trigger_timeout"] = 20.0
+            app_apk = opts.get("app_apk")
+            if app_apk is not None:
+                capture_kwargs["app_apk"] = app_apk
+            if cancel_event is not None:
+                capture_kwargs["cancel_event"] = cancel_event
+            # Sample Adreno hardware counters around the capture window so the
+            # archived capture carries per-frame GPU data (SP/RB/TP/L2) next to
+            # the API event trace. Best-effort: unsupported devices skip it.
+            frame_counters = None
+            counters_handle = None
+            try:
+                from perfcattle.gpu.frame_counters import (
+                    create_frame_gpu_counters,
+                )
+
+                frame_counters = create_frame_gpu_counters(
+                    device_id, platform=Platform.Android
+                )
+                if manual_trigger:
+                    # The capture window spans the trigger moment, not the
+                    # whole armed wait: stash the sampler in the session so
+                    # gpu_trigger_android_capture samples right before firing.
+                    if not frame_counters.prepare():
+                        logger.debug(
+                            "frame GPU counters unavailable: %s",
+                            frame_counters.unavailable_reason(),
+                        )
+                        frame_counters = None
+                    elif manual_session is not None:
+                        manual_session["frame_counters"] = frame_counters
+                else:
+                    counters_handle = frame_counters.sample_window(
+                        frames_value
+                    )
+                    if counters_handle is None:
+                        logger.debug(
+                            "frame GPU counters unavailable: %s",
+                            frame_counters.unavailable_reason(),
+                        )
+                        frame_counters = None
+            except Exception as exc:
+                logger.debug("frame GPU counters unavailable: %s", exc)
+                frame_counters = None
+            capture_attempted = True
+            result = controller.capture(
+                device_id,
+                package,
+                layer_apk,
+                output_root,
+                frames=frames_value,
+                timeout=timeout_value,
+                **capture_kwargs,
+            )
+            frame_counter_values = None
+            finish_counters = None
+            finish_handle = None
+            if manual_session is not None:
+                finish_counters = manual_session.get("frame_counters")
+                finish_handle = manual_session.get("counters_handle")
+            elif frame_counters is not None:
+                finish_counters = frame_counters
+                finish_handle = counters_handle
+            if finish_counters is not None and finish_handle is not None:
+                try:
+                    frame_counter_values = finish_counters.finish_window(
+                        finish_handle
+                    )
+                except Exception as exc:
+                    logger.debug("frame GPU counters read failed: %s", exc)
+                    frame_counter_values = None
+            cleanup_info = getattr(result, "cleanup", None)
+            if isinstance(cleanup_info, dict):
+                relaunch_needed = (
+                    cleanup_info.get("force_stopped", True) is not False
+                )
+            else:
+                relaunch_needed = True
+            if getattr(result, "triggered", False):
+                self._publish(
+                    "capture_progress",
+                    {
+                        "scope": "gpu",
+                        "phase": "triggered",
+                        "action": action,
+                        "platform": Platform.Android,
+                        "package": package,
+                        "api": api_value,
+                        "frames": frames_value,
+                        "timestamp": time.time(),
+                    },
+                )
+            capture = self._gpu_capture_from_android_result(
+                result,
+                output_root,
+                package=package,
+                device=device,
+                activity=activity_value,
+                api=api_value,
+                started_at=started_at,
+            )
+            if capture.complete:
+                validation_errors = []
+                try:
+                    validation_errors = validate_capture_files(
+                        capture.capture_dir
+                    )
+                except Exception as exc:
+                    validation_errors = [str(exc)]
+                if validation_errors:
+                    _mark_gpu_capture_unverified(
+                        capture,
+                        "capture validation failed: {}".format(
+                            "; ".join(validation_errors)
+                        ),
+                    )
+            if capture.complete and getattr(capture, "replay", None) is None:
+                try:
+                    replay_document = self._get_gpu_controller().replay_json(
+                        capture.capture_dir
+                    )
+                except Exception as exc:
+                    self._publish_gpu_error_unless_emitted(
+                        "gpu_replay",
+                        exc,
+                        capture_dir=str(getattr(capture, "capture_dir", "")),
+                    )
+                    _mark_gpu_capture_replay_failed(
+                        capture, "replay export failed: {}".format(exc)
+                    )
+                else:
+                    capture.replay = replay_document
+            archive_opts = dict(opts)
+            archive_opts.update(
+                {
+                    "platform": Platform.Android,
+                    "app": opts.get("app") or package,
+                    "devices": opts.get("devices") or device,
+                    "device": device,
+                    "gpu_package": package,
+                    "gpu_activity": activity_value,
+                    "attach_last_report": opts.get("attach_last_report", True),
+                }
+            )
+            if isinstance(frame_counter_values, dict) and frame_counter_values:
+                archive_opts["frame_gpu_counters"] = frame_counter_values
+            try:
+                entry = self._archive_gpu_capture(
+                    capture,
+                    exe=package,
+                    args=activity_value,
+                    options=archive_opts,
+                    scene_name=requested_scene,
+                )
+            except Exception as exc:
+                self._publish(
+                    "capture_progress",
+                    {
+                        "scope": "gpu",
+                        "phase": "failed",
+                        "action": action,
+                        "error": str(exc),
+                        "package": package,
+                        "scene": requested_scene or "",
+                        "timestamp": time.time(),
+                    },
+                )
+                self._publish(
+                    "error",
+                    {
+                        "scope": "gpu",
+                        "action": "gpu_archive",
+                        "message": str(exc),
+                        "error": str(exc),
+                        "exception": type(exc).__name__,
+                        "timestamp": time.time(),
+                    },
+                )
+                try:
+                    setattr(exc, "_perfcattle_gpu_event_emitted", True)
+                except Exception:
+                    pass
+                raise
+            if (
+                isinstance(entry, dict)
+                and entry.get("complete") is False
+                and getattr(capture, "complete", False)
+            ):
+                _mark_gpu_capture_unverified(
+                    capture, "archived GPU capture did not verify as complete"
+                )
+            self._publish(
+                "capture_progress",
+                {
+                    "scope": "gpu",
+                    "phase": "archived",
+                    "action": action,
+                    "platform": Platform.Android,
+                    "scene": capture.scene,
+                    "name": capture.name,
+                    "archive_dir": capture.archive_dir,
+                    "manifest_path": os.path.join(
+                        self._report_dir(),
+                        capture.scene,
+                        "gpu",
+                        MANIFEST_FILENAME,
+                    ),
+                    "complete": bool(getattr(capture, "complete", False)),
+                    "api": getattr(capture, "api", ""),
+                    "summary": getattr(capture, "summary", {}),
+                    "capture": capture,
+                    "timestamp": time.time(),
+                },
+            )
+            return capture
+        except BaseException as exc:
+            if capture_attempted and not relaunch_needed:
+                cleanup_info = getattr(exc, "cleanup", None)
+                if isinstance(cleanup_info, dict):
+                    relaunch_needed = cleanup_info.get("force_stopped") is True
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            if getattr(exc, "_perfcattle_gpu_event_emitted", False):
+                raise
+            self._publish(
+                "capture_progress",
+                {
+                    "scope": "gpu",
+                    "phase": "failed",
+                    "action": action,
+                    "platform": platform_value,
+                    "device": device_text,
+                    "package": package_text,
+                    "error": str(exc),
+                    "timestamp": time.time(),
+                },
+            )
+            self._publish_gpu_error_unless_emitted(
+                action, exc, device=device_text, package=package_text
+            )
+            raise
+        finally:
+            if output_root:
+                shutil.rmtree(output_root, ignore_errors=True)
+            if manual_session is not None:
+                with self._lock:
+                    if self._android_gpu_session is manual_session:
+                        self._android_gpu_session = None
+            if (
+                capture_attempted
+                and relaunch_needed
+                and capture_device_id
+                and package_text
+            ):
+                relaunch = opts.get("relaunch", True)
+                if isinstance(relaunch, str):
+                    relaunch = relaunch.strip().lower() not in (
+                        "0",
+                        "false",
+                        "no",
+                        "off",
+                    )
+                if self._relaunch_android_target_after_gpu_capture(
+                    capture_device_id,
+                    package_text,
+                    force=bool(relaunch),
+                ):
+                    self._publish(
+                        "capture_progress",
+                        {
+                            "scope": "gpu",
+                            "phase": "relaunched",
+                            "action": action,
+                            "package": package_text,
+                            "timestamp": time.time(),
+                        },
+                    )
+
+    def gpu_trigger_android_capture(self):
+        """Trigger the frame capture after a manual Android GPU arm.
+
+        Called after :meth:`gpu_capture_android_frame` with
+        ``manual_trigger=True`` reports the ``armed`` progress event. Sets
+        ``debug.perfcattle.trigger=1``; the waiting capture call then pulls,
+        validates and archives the current frame.
+        """
+        with self._lock:
+            session = self._android_gpu_session
+            if session is None:
+                raise RuntimeError(
+                    "no armed Android GPU capture session; arm GPU capture first"
+                )
+            if session.get("cancel_event") is not None and session[
+                "cancel_event"
+            ].is_set():
+                raise RuntimeError("Android GPU capture was cancelled")
+            if not session.get("armed"):
+                raise RuntimeError(
+                    "Android GPU capture is still restarting the app; wait until ready"
+                )
+            if session.get("triggered"):
+                return {
+                    "ok": True,
+                    "already_triggered": True,
+                    "serial": session.get("device_id", ""),
+                }
+            controller = session.get("controller")
+            device_id = session.get("device_id", "")
+            package = session.get("package", "")
+            api_value = session.get("api", "")
+            session["triggered"] = True
+        action = "gpu_capture"
+        try:
+            result = controller.trigger(device_id)
+        except Exception as exc:
+            with self._lock:
+                if self._android_gpu_session is session:
+                    session["triggered"] = False
+            self._publish_gpu_error_unless_emitted(
+                action, exc, device=str(device_id), package=str(package)
+            )
+            raise
+        frame_counters = session.get("frame_counters")
+        counters_handle = None
+        if frame_counters is not None:
+            try:
+                counters_handle = frame_counters.sample_window(
+                    int(session.get("frames", 1) or 1)
+                )
+            except Exception:
+                counters_handle = None
+            with self._lock:
+                if self._android_gpu_session is session:
+                    session["counters_handle"] = counters_handle
+        trigger_event = session.get("trigger_event")
+        if trigger_event is not None:
+            try:
+                trigger_event.set()
+            except Exception:
+                pass
+        self._publish(
+            "capture_progress",
+            {
+                "scope": "gpu",
+                "phase": "triggering",
+                "action": action,
+                "platform": Platform.Android,
+                "device": device_id,
+                "package": package,
+                "api": api_value,
+                "timestamp": time.time(),
+            },
+        )
+        return result
+
+    # -------------------------------------------- strict unified capture
+
+    def _unified_android_scene(
+        self, requested_scene, opts, package, device, activity
+    ):
+        report_dir = self._report_dir()
+        if requested_scene:
+            return requested_scene
+        with self._lock:
+            if self._state == _STATE_RUNNING and self._session_info is not None:
+                active = getattr(self._session_info, "scene", None)
+                if active:
+                    try:
+                        resolve_scene_dir(report_dir, str(active))
+                        return str(active)
+                    except ValueError:
+                        pass
+            last_report = self._last_report
+            if (
+                last_report is not None
+                and getattr(last_report, "scene", None)
+                and opts.get("attach_last_report", True)
+            ):
+                try:
+                    resolve_scene_dir(report_dir, str(last_report.scene))
+                    return str(last_report.scene)
+                except ValueError:
+                    pass
+        options = dict(opts)
+        options.update(
+            {
+                "platform": Platform.Android,
+                "app": opts.get("app") or package,
+                "devices": opts.get("devices") or device,
+                "device": device,
+                "gpu_package": package,
+                "gpu_activity": activity,
+                "scene_prefix": "unified",
+                "model": "unified",
+            }
+        )
+        return self._create_standalone_gpu_scene(package, options)
+
+    def unified_trigger_android_capture(self):
+        """Trigger the armed strict unified capture for the current screen."""
+        with self._lock:
+            session = self._android_unified_session
+            if session is None:
+                raise RuntimeError(
+                    "no armed Android unified capture session; arm unified capture first"
+                )
+            cancel_event = session.get("cancel_event")
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("Android unified capture was cancelled")
+            if not session.get("armed"):
+                raise RuntimeError(
+                    "Android unified capture is still restarting the app; wait until ready"
+                )
+            if session.get("user_triggered"):
+                return {
+                    "ok": True,
+                    "already_triggered": True,
+                    "serial": session.get("device_id", ""),
+                }
+            session["user_triggered"] = True
+            event = session.get("user_trigger_event")
+        if event is not None:
+            event.set()
+        return {
+            "ok": True,
+            "triggered": True,
+            "serial": session.get("device_id", ""),
+        }
+
+    def unified_android_frame_capture(
+        self,
+        platform,
+        device,
+        package,
+        api="auto",
+        timeout=30.0,
+        activity=None,
+        options=None,
+        cancel_event=None,
+        frame_debugger_timeout=10.0,
+    ):
+        """Arm and run one strict single-frame unified capture on Android.
+
+        The call arms the GPU layer (restarting the app under it), publishes
+        ``armed``, then blocks until :meth:`unified_trigger_android_capture`
+        is called. After the trigger it runs the strict helper pause/step +
+        GPU + FrameDebugger transaction. A ``perfcattle-unified-frame`` index
+        is only archived when every same-frame check passes.
+        """
+        action = "unified_capture"
+        opts = dict(options or {})
+        platform_value = ""
+        device_text = "" if device is None else str(device)
+        package_text = "" if package is None else str(package)
+        capture_device_id = None
+        api_value = ""
+        api_source = ""
+        api_correction_from = ""
+        activity_value = ""
+        output_root = None
+        controller = None
+        gpu_thread = None
+        session = None
+        token = uuid.uuid4().hex
+        effective_cancel = (
+            cancel_event if cancel_event is not None else threading.Event()
+        )
+        capture_attempted = False
+        try:
+            platform = _validate_platform(platform)
+            platform_value = platform
+            if platform != Platform.Android:
+                raise ValueError(
+                    "Unified frame capture only supports Android targets"
+                )
+            device = _validate_device(device)
+            package = _validate_package(package, platform)
+            api_requested = str(api or "auto").strip().lower()
+            if api_requested not in ("auto", "vulkan", "gles"):
+                raise ValueError(
+                    "unsupported Android GPU API {!r} "
+                    "(supported: auto, vulkan, gles)".format(api)
+                )
+            try:
+                timeout_value = float(timeout)
+            except (TypeError, ValueError):
+                raise ValueError("timeout must be a number") from None
+            if not (timeout_value > 0):
+                raise ValueError("timeout must be a positive number")
+            try:
+                frame_timeout_value = float(frame_debugger_timeout)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    "frame_debugger_timeout must be a number"
+                ) from None
+            if not (frame_timeout_value > 0):
+                raise ValueError(
+                    "frame_debugger_timeout must be a positive number"
+                )
+
+            requested_scene = None
+            if opts.get("scene") is not None:
+                requested_scene = str(opts["scene"])
+                resolve_scene_dir(self._report_dir(), requested_scene)
+
+            device_id = self._resolve_device_id(device, platform)
+            capture_device_id = device_id
+            if activity is not None and str(activity).strip():
+                activity_value = self._normalize_android_activity(activity)
+            else:
+                activity_value = self.resolve_activity(
+                    platform, device, package
+                )
+            if not activity_value:
+                raise RuntimeError(
+                    "no launchable activity found for {}".format(package)
+                )
+
+            adb_option = opts.get("adb")
+            api_value, api_source, api_correction_from = (
+                self._resolve_android_gpu_api(
+                    device_id, package, api_requested, adb_option
+                )
+            )
+
+            from perfcattle.gpu.android_controller import (
+                android_layer_apk_path,
+            )
+
+            try:
+                layer_apk = android_layer_apk_path(
+                    api_value, explicit=opts.get("layer_apk")
+                )
+            except FileNotFoundError as exc:
+                raise RuntimeError(str(exc)) from exc
+
+            output_root = tempfile.mkdtemp(
+                prefix="perfcattle-unified-android-"
+            )
+            controller = self._get_android_gpu_controller(
+                api_value, adb=adb_option
+            )
+            gpu_trigger_event = threading.Event()
+            user_trigger_event = threading.Event()
+            worker_done = threading.Event()
+            session = {
+                "controller": controller,
+                "device_id": device_id,
+                "package": package,
+                "api": api_value,
+                "activity": activity_value,
+                "armed": False,
+                "user_triggered": False,
+                "gpu_triggered": False,
+                "trigger_event": gpu_trigger_event,
+                "user_trigger_event": user_trigger_event,
+                "cancel_event": effective_cancel,
+                "worker_done": worker_done,
+                "worker_result": None,
+                "worker_error": None,
+                "unity_result": None,
+                "gpu_result": None,
+                "token": token,
+            }
+            with self._lock:
+                self._android_unified_session = session
+
+            self._publish(
+                "capture_progress",
+                {
+                    "scope": "unified",
+                    "phase": "started",
+                    "action": action,
+                    "platform": Platform.Android,
+                    "device": device,
+                    "device_id": device_id,
+                    "package": package,
+                    "activity": activity_value,
+                    "api": api_value,
+                    "api_requested": api_requested,
+                    "api_source": api_source,
+                    "api_correction_from": api_correction_from,
+                    "frames": 1,
+                    "mode": "auto",
+                    "capture_token": token,
+                    "output_dir": output_root,
+                    "timestamp": time.time(),
+                },
+            )
+
+            def on_gpu_stage(stage, _session=session):
+                if stage != "launched":
+                    return
+                with self._lock:
+                    if self._android_unified_session is not _session:
+                        return
+                    _session["armed"] = True
+                helper_status = {"available": False, "reason": ""}
+                checker = getattr(self.unity, "strict_helper_status", None)
+                if callable(checker):
+                    try:
+                        helper_status = checker()
+                    except Exception as exc:
+                        helper_status = {
+                            "available": False,
+                            "reason": str(exc),
+                        }
+                self._publish(
+                    "capture_progress",
+                    {
+                        "scope": "unified",
+                        "phase": "armed",
+                        "action": action,
+                        "platform": Platform.Android,
+                        "device": device,
+                        "device_id": device_id,
+                        "package": package,
+                        "activity": activity_value,
+                        "api": api_value,
+                        "api_requested": api_requested,
+                        "api_source": api_source,
+                        "api_correction_from": api_correction_from,
+                        "frames": 1,
+                        "capture_token": token,
+                        "helper_available": bool(
+                            helper_status.get("available")
+                            if isinstance(helper_status, dict)
+                            else False
+                        ),
+                        "helper_reason": (
+                            helper_status.get("reason")
+                            if isinstance(helper_status, dict)
+                            else ""
+                        ),
+                        "timestamp": time.time(),
+                    },
+                )
+
+            # The controller's overall deadline starts when the app is
+            # launched, before the user clicks "capture current frame".
+            # Keep a generous arm window (same as the standalone Android GPU
+            # flow) and enforce the capture timeout only after the trigger.
+            arm_grace_seconds = 300.0
+            post_trigger_timeout = max(10.0, timeout_value)
+            controller_timeout = arm_grace_seconds + post_trigger_timeout
+
+            def gpu_worker():
+                try:
+                    kwargs = {
+                        "activity": activity_value,
+                        "api": api_value,
+                        "wait_trigger": True,
+                        "trigger_delay_ms": -1,
+                        "gpu_timing": bool(opts.get("gpu_timing", False)),
+                        "on_stage": on_gpu_stage,
+                        "trigger_event": gpu_trigger_event,
+                        "post_trigger_timeout": post_trigger_timeout,
+                        "cancel_event": effective_cancel,
+                        "defer_cleanup": True,
+                    }
+                    if opts.get("app_apk") is not None:
+                        kwargs["app_apk"] = opts.get("app_apk")
+                    if opts.get("remote_dir") is not None:
+                        kwargs["remote_dir"] = opts.get("remote_dir")
+                    capture_result = controller.capture(
+                        device_id,
+                        package,
+                        layer_apk,
+                        output_root,
+                        frames=1,
+                        timeout=controller_timeout,
+                        **kwargs,
+                    )
+                    session["worker_result"] = capture_result
+                except BaseException as exc:
+                    session["worker_error"] = exc
+                finally:
+                    worker_done.set()
+
+            capture_attempted = True
+            gpu_thread = threading.Thread(
+                target=gpu_worker, name="unified-gpu-arm", daemon=True
+            )
+            gpu_thread.start()
+
+            # 1. Wait for the GPU layer to launch (arm) the target app.
+            while not session["armed"]:
+                if worker_done.wait(0.05):
+                    break
+                if effective_cancel.is_set():
+                    break
+            if effective_cancel.is_set():
+                raise UnifiedCaptureError(
+                    "Android unified capture cancelled",
+                    code="capture_cancelled",
+                    stage="arm",
+                )
+            if not session["armed"]:
+                worker_error = session.get("worker_error")
+                if worker_error is not None:
+                    raise worker_error
+                raise UnifiedCaptureError(
+                    "GPU layer did not arm the target app",
+                    code="gpu_arm_failed",
+                    stage="arm",
+                )
+
+            # 2. Wait for the user to enter the target scene and trigger.
+            while not session["user_trigger_event"].wait(0.05):
+                if effective_cancel.is_set():
+                    raise UnifiedCaptureError(
+                        "Android unified capture cancelled",
+                        code="capture_cancelled",
+                        stage="armed",
+                    )
+                if worker_done.is_set():
+                    worker_error = session.get("worker_error")
+                    if worker_error is not None:
+                        raise worker_error
+                    raise UnifiedCaptureError(
+                        "GPU capture ended before trigger",
+                        code="gpu_arm_failed",
+                        stage="armed",
+                    )
+
+            self._publish(
+                "capture_progress",
+                {
+                    "scope": "unified",
+                    "phase": "triggering",
+                    "action": action,
+                    "platform": Platform.Android,
+                    "device": device,
+                    "package": package,
+                    "api": api_value,
+                    "capture_token": token,
+                    "timestamp": time.time(),
+                },
+            )
+
+            frame_counters = None
+            counters_handle = None
+            try:
+                from perfcattle.gpu.frame_counters import (
+                    create_frame_gpu_counters,
+                )
+
+                frame_counters = create_frame_gpu_counters(
+                    device_id, platform=Platform.Android
+                )
+                if frame_counters.prepare():
+                    counters_handle = frame_counters.sample_window(1)
+                else:
+                    frame_counters = None
+            except Exception as exc:
+                logger.debug("unified frame GPU counters unavailable: %s", exc)
+                frame_counters = None
+
+            gpu_adapter = _UnifiedGpuAdapter(
+                controller, session, device_id, gpu_trigger_event,
+                effective_cancel,
+            )
+
+            def on_unified_stage(stage):
+                self._publish(
+                    "capture_progress",
+                    {
+                        "scope": "unified",
+                        "phase": stage,
+                        "action": action,
+                        "platform": Platform.Android,
+                        "package": package,
+                        "capture_token": token,
+                        "timestamp": time.time(),
+                    },
+                )
+
+            capture_wait_timeout = post_trigger_timeout + 60.0
+
+            def _run_normal_unified(reason_text):
+                normal_unity = _UnifiedUnityAdapter(
+                    self.unity,
+                    session,
+                    token,
+                    effective_cancel,
+                    manage_pause=True,
+                )
+                normal_coordinator = NormalUnifiedCapture(
+                    normal_unity, gpu_adapter, token_factory=lambda: token
+                )
+                return normal_coordinator.run(
+                    timeout=capture_wait_timeout,
+                    frame_debugger_timeout=frame_timeout_value,
+                    on_stage=on_unified_stage,
+                    reason=reason_text,
+                )
+
+            def _publish_fallback_normal(code, reason_text, helper_reason=""):
+                self._publish(
+                    "capture_progress",
+                    {
+                        "scope": "unified",
+                        "phase": "fallback_normal",
+                        "action": action,
+                        "platform": Platform.Android,
+                        "package": package,
+                        "capture_token": token,
+                        "code": code,
+                        "reason": reason_text,
+                        "helper_reason": helper_reason,
+                        "timestamp": time.time(),
+                    },
+                )
+
+            # Decide strict vs normal at trigger time, after the app restarted
+            # and Unity reconnected. Without a usable Helper the capture falls
+            # back to normal unified capture instead of failing after restart.
+            helper_status = {"available": False, "reason": ""}
+            checker = getattr(self.unity, "strict_helper_status", None)
+            if callable(checker):
+                try:
+                    helper_status = checker()
+                except Exception as exc:
+                    helper_status = {"available": False, "reason": str(exc)}
+            if not isinstance(helper_status, dict):
+                helper_status = {"available": bool(helper_status), "reason": ""}
+            helper_reason = str(helper_status.get("reason") or "")
+            helper_available = bool(helper_status.get("available"))
+
+            if helper_available:
+                unity_adapter = _UnifiedUnityAdapter(
+                    self.unity,
+                    session,
+                    token,
+                    effective_cancel,
+                    manage_pause=False,
+                )
+                coordinator = StrictUnifiedCapture(
+                    unity_adapter,
+                    gpu_adapter,
+                    token_factory=lambda: token,
+                )
+                try:
+                    result = coordinator.run(
+                        timeout=capture_wait_timeout,
+                        helper_timeout=15.0,
+                        frame_debugger_timeout=frame_timeout_value,
+                        on_stage=on_unified_stage,
+                    )
+                except UnifiedCaptureError as strict_exc:
+                    fallback_stages = (
+                        "validating",
+                        "unity_paused",
+                        "frame_step_started",
+                        "frame_step_confirmed",
+                    )
+                    if (
+                        session.get("gpu_triggered")
+                        or strict_exc.stage not in fallback_stages
+                    ):
+                        raise
+                    fallback_reason = (
+                        "Unity Helper strict transaction could not start "
+                        "({}: {}); fell back to normal unified capture".format(
+                            strict_exc.code, str(strict_exc)
+                        )
+                    )
+                    _publish_fallback_normal(
+                        strict_exc.code, fallback_reason, helper_reason
+                    )
+                    session["mode"] = "normal_trigger_window"
+                    result = _run_normal_unified(fallback_reason)
+            else:
+                fallback_reason = (
+                    "PerfCattle Unity Helper is unavailable"
+                    + (": {}".format(helper_reason) if helper_reason else "")
+                    + "; using normal unified capture, same-frame identity is not proven"
+                )
+                _publish_fallback_normal(
+                    "helper_unavailable", fallback_reason, helper_reason
+                )
+                session["mode"] = "normal_trigger_window"
+                result = _run_normal_unified(fallback_reason)
+
+            frame_counter_values = None
+            if frame_counters is not None and counters_handle is not None:
+                try:
+                    frame_counter_values = frame_counters.finish_window(
+                        counters_handle
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "unified frame GPU counters read failed: %s", exc
+                    )
+
+            if gpu_thread is not None:
+                gpu_thread.join(5.0)
+            capture = session.get("gpu_result") or session.get(
+                "worker_result"
+            )
+            if capture is None:
+                raise UnifiedCaptureError(
+                    "GPU capture result was lost",
+                    code="gpu_capture_missing",
+                    stage="gpu_captured",
+                )
+            if getattr(capture, "complete", False):
+                validation_errors = []
+                try:
+                    validation_errors = validate_capture_files(
+                        capture.capture_dir
+                    )
+                except Exception as exc:
+                    validation_errors = [str(exc)]
+                if validation_errors:
+                    raise UnifiedCaptureError(
+                        "GPU capture validation failed: "
+                        + "; ".join(validation_errors),
+                        code="gpu_capture_invalid",
+                        stage="validate_gpu",
+                    )
+            else:
+                raise UnifiedCaptureError(
+                    "GPU capture is incomplete",
+                    code="gpu_capture_incomplete",
+                    stage="validate_gpu",
+                )
+            if getattr(capture, "replay", None) is None:
+                try:
+                    capture.replay = self._get_gpu_controller().replay_json(
+                        capture.capture_dir
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "unified capture replay export failed: %s", exc
+                    )
+
+            scene = self._unified_android_scene(
+                requested_scene, opts, package, device, activity_value
+            )
+            scene_dir = resolve_scene_dir(self._report_dir(), scene)
+            archive_opts = dict(opts)
+            archive_opts.update(
+                {
+                    "platform": Platform.Android,
+                    "app": opts.get("app") or package,
+                    "devices": opts.get("devices") or device,
+                    "device": device,
+                    "gpu_package": package,
+                    "gpu_activity": activity_value,
+                    "attach_last_report": opts.get(
+                        "attach_last_report", True
+                    ),
+                }
+            )
+            if (
+                isinstance(frame_counter_values, dict)
+                and frame_counter_values
+            ):
+                archive_opts["frame_gpu_counters"] = frame_counter_values
+            gpu_entry = self._archive_gpu_capture(
+                capture,
+                exe=package,
+                args=activity_value,
+                options=archive_opts,
+                scene_name=scene,
+                name="unified_frame_{}".format(token),
+            )
+            unity_result = (
+                (result.get("unity") or {}).get("result")
+                or session.get("unity_result")
+                or {}
+            )
+            entry = archive_unified_frame(
+                scene_dir,
+                capture_token=token,
+                unity_result=unity_result,
+                gpu_entry=gpu_entry,
+                sync=result["sync"],
+                api=api_value,
+                package=package,
+                device=device,
+            )
+            unified_result = {
+                "status": 1,
+                "format": UNIFIED_FRAME_FORMAT,
+                "name": entry["name"],
+                "path": entry["path"],
+                "scene": scene,
+                "archive_dir": os.path.join(scene_dir, "unified"),
+                "capture_token": token,
+                "platform": Platform.Android,
+                "api": api_value,
+                "package": package,
+                "device": device,
+                "sync": result["sync"],
+                "mode": (result.get("sync") or {}).get("mode", ""),
+                "unity": (result.get("unity") or {}).get("summary") or {},
+                "gpu": (result.get("gpu") or {}).get("summary") or {},
+                "stages": result.get("stages") or [],
+                "created_at": time.strftime(
+                    "%Y-%m-%dT%H:%M:%S", time.localtime()
+                ),
+            }
+            self._publish(
+                "capture_progress",
+                {
+                    "scope": "unified",
+                    "phase": "archived",
+                    "action": action,
+                    "platform": Platform.Android,
+                    "device": device,
+                    "package": package,
+                    "scene": scene,
+                    "name": entry["name"],
+                    "archive_dir": unified_result["archive_dir"],
+                    "capture_token": token,
+                    "sync": result["sync"],
+                    "result": unified_result,
+                    "timestamp": time.time(),
+                },
+            )
+            return unified_result
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            if session is None and not isinstance(exc, UnifiedCaptureError):
+                # Input/target resolution validation failed before any capture
+                # session existed (for example unsupported platform).
+                raise
+            error = (
+                exc
+                if isinstance(exc, UnifiedCaptureError)
+                else UnifiedCaptureError(
+                    str(exc),
+                    code="strict_capture_failed",
+                    stage="",
+                    details={"exception": type(exc).__name__},
+                )
+            )
+            if session is not None:
+                if not session.get("gpu_triggered"):
+                    try:
+                        if controller is not None and capture_device_id:
+                            controller.cancel(capture_device_id)
+                    except Exception:
+                        pass
+                    effective_cancel.set()
+                if gpu_thread is not None and gpu_thread.is_alive():
+                    gpu_thread.join(15.0)
+                artifacts = {}
+                unity_result = session.get("unity_result")
+                if isinstance(unity_result, dict):
+                    for key in ("file", "json_file"):
+                        if unity_result.get(key):
+                            artifacts["unity_{}".format(key)] = (
+                                unity_result.get(key)
+                            )
+                gpu_result = session.get("gpu_result") or session.get(
+                    "worker_result"
+                )
+                gpu_dir = (
+                    getattr(gpu_result, "capture_dir", "")
+                    if gpu_result is not None
+                    else ""
+                )
+                if gpu_dir and os.path.isdir(gpu_dir):
+                    diag_dir = os.path.join(
+                        self._report_dir(), "unified_failures", token, "gpu"
+                    )
+                    try:
+                        os.makedirs(diag_dir, exist_ok=True)
+                        for filename in os.listdir(gpu_dir):
+                            src = os.path.join(gpu_dir, filename)
+                            if os.path.isfile(src) and not os.path.islink(
+                                src
+                            ):
+                                shutil.copy2(
+                                    src, os.path.join(diag_dir, filename)
+                                )
+                        artifacts["gpu_capture_dir"] = diag_dir
+                    except Exception as copy_exc:
+                        logger.warning(
+                            "failed to preserve unified GPU artifacts: %s",
+                            copy_exc,
+                        )
+                failure_payload = {
+                    "format": "perfcattle-unified-failure",
+                    "code": error.code,
+                    "stage": error.stage or "strict_capture_failed",
+                    "message": str(error),
+                    "details": dict(error.details),
+                    "platform": Platform.Android,
+                    "device": device_text,
+                    "package": package_text,
+                    "api": api_value,
+                }
+                expected_failure_file = os.path.join(
+                    self._report_dir(), "unified_failures", token, "failure.json"
+                )
+                failure_payload["details"]["failure_file"] = (
+                    expected_failure_file
+                )
+                failure_file = ""
+                try:
+                    failure_file = write_failure_diagnostics(
+                        self._report_dir(),
+                        token,
+                        failure_payload,
+                        artifacts=artifacts,
+                    )
+                except Exception as write_exc:
+                    logger.warning(
+                        "failed to write unified failure diagnostics: %s",
+                        write_exc,
+                    )
+                error.details["failure_file"] = failure_file
+                self._publish(
+                    "capture_progress",
+                    {
+                        "scope": "unified",
+                        "phase": "failed",
+                        "action": action,
+                        "platform": platform_value,
+                        "device": device_text,
+                        "package": package_text,
+                        "capture_token": token,
+                        "code": error.code,
+                        "stage": error.stage,
+                        "error": str(error),
+                        "failure_file": failure_file,
+                        "timestamp": time.time(),
+                    },
+                )
+            self._publish(
+                "error",
+                {
+                    "scope": "unified",
+                    "action": action,
+                    "message": str(error),
+                    "error": str(error),
+                    "code": error.code,
+                    "stage": error.stage,
+                    "exception": type(exc).__name__,
+                    "timestamp": time.time(),
+                },
+            )
+            raise error
+        finally:
+            if session is not None:
+                worker_result = session.get("worker_result")
+                worker_error = session.get("worker_error")
+                cleanup_info = (
+                    getattr(worker_result, "cleanup", None)
+                    if worker_result is not None
+                    else None
+                )
+                if isinstance(cleanup_info, dict) and cleanup_info.get(
+                    "deferred"
+                ):
+                    snapshot = (
+                        getattr(worker_result, "snapshot", None)
+                        or cleanup_info.get("snapshot")
+                    )
+                    try:
+                        cleanup_result = controller.cleanup(
+                            capture_device_id,
+                            package_text,
+                            snapshot=snapshot,
+                            remote_dir=opts.get("remote_dir"),
+                            api=api_value,
+                            force_stop=True,
+                        )
+                    except Exception as exc:
+                        cleanup_result = {
+                            "ok": False,
+                            "errors": [str(exc)],
+                            "force_stopped": True,
+                            "snapshot": snapshot,
+                        }
+                    worker_result.cleanup = cleanup_result
+                    if not cleanup_result.get("ok", False):
+                        warning = "Android GPU cleanup incomplete: " + "; ".join(
+                            cleanup_result.get("errors", [])
+                        )
+                        if warning not in worker_result.warnings:
+                            worker_result.warnings.append(warning)
+                        logger.warning(warning)
+                force_stopped = None
+                if worker_result is not None and isinstance(
+                    getattr(worker_result, "cleanup", None), dict
+                ):
+                    force_stopped = worker_result.cleanup.get(
+                        "force_stopped", True
+                    )
+                elif worker_error is not None and isinstance(
+                    getattr(worker_error, "cleanup", None), dict
+                ):
+                    force_stopped = worker_error.cleanup.get(
+                        "force_stopped", True
+                    )
+                if capture_attempted and force_stopped is not False:
+                    relaunch = opts.get("relaunch", True)
+                    if isinstance(relaunch, str):
+                        relaunch = relaunch.strip().lower() not in (
+                            "0",
+                            "false",
+                            "no",
+                            "off",
+                        )
+                    if self._relaunch_android_target_after_gpu_capture(
+                        capture_device_id, package_text, force=bool(relaunch)
+                    ):
+                        self._publish(
+                            "capture_progress",
+                            {
+                                "scope": "unified",
+                                "phase": "relaunched",
+                                "action": action,
+                                "package": package_text,
+                                "timestamp": time.time(),
+                            },
+                        )
+            if output_root:
+                shutil.rmtree(output_root, ignore_errors=True)
+            if session is not None:
+                with self._lock:
+                    if self._android_unified_session is session:
+                        self._android_unified_session = None
+
+    def list_unified_captures(self):
+        return list_unified_capture_rows(self._report_dir())
+
+    def load_unified_capture(self, scene, name):
+        scene_dir = resolve_scene_dir(self._report_dir(), scene)
+        document = load_unified_frame(scene_dir, name)
+        return {
+            "scene": str(scene),
+            "name": str(name),
+            "path": os.path.join(scene_dir, "unified", name),
+            "kind": "unified",
+            "data": document,
+            "report_dir": self._report_dir(),
+        }
+
     def gpu_replay_json(self, capture_path):
         """Export a GPU capture directory to replay JSON via gpu_replay."""
         controller = self._get_gpu_controller()
@@ -2803,7 +4791,10 @@ class PerfCattleService:
         os.makedirs(report_dir, exist_ok=True)
         ctime = time.strftime("%Y-%m-%d-%H-%M-%S", time.localtime())
         stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
-        base = "gpu_{}".format(stamp)
+        options = options if isinstance(options, dict) else {}
+        scene_prefix = str(options.get("scene_prefix") or "gpu")
+        model = str(options.get("model") or "gpu")
+        base = "{}_{}".format(scene_prefix, stamp)
         scene = base
         counter = 2
         while True:
@@ -2813,24 +4804,28 @@ class PerfCattleService:
             scene = "{}_{}".format(base, counter)
             counter += 1
         os.mkdir(path)
-        options = options if isinstance(options, dict) else {}
+        platform = str(options.get("platform") or Platform.Windows)
         app = options.get("app") or os.path.basename(str(exe or "")) or "gpu"
         devices = (
             options.get("devices")
             or options.get("device")
-            or "local"
+            or ("local" if platform == Platform.Windows else "")
         )
         result = {
             "app": str(app),
             "icon": "",
-            "platform": Platform.Windows,
-            "model": "gpu",
+            "platform": platform,
+            "model": model,
             "devices": str(devices),
             "ctime": ctime,
             "video": 0,
             "cores": 0,
             "gpu_exe": str(exe or ""),
         }
+        for key in ("gpu_package", "gpu_activity"):
+            value = options.get(key)
+            if value:
+                result[key] = str(value)
         result_path = os.path.join(path, "result.json")
         try:
             with open(result_path, "w", encoding="utf-8") as fp:
@@ -2848,6 +4843,7 @@ class PerfCattleService:
         args=None,
         options=None,
         scene_name=None,
+        name=None,
     ):
         report_dir = self._report_dir()
         options = options if isinstance(options, dict) else {}
@@ -2892,12 +4888,19 @@ class PerfCattleService:
                             exe, options
                         )
             scene_dir = resolve_scene_dir(report_dir, scene_name)
+            frame_counters = options.get("frame_gpu_counters")
             entry = archive_gpu_capture(
                 scene_dir,
                 capture,
+                name=name,
                 replay_document=getattr(capture, "replay", None),
                 exe=exe,
                 args=args,
+                extra=(
+                    {"frame_gpu_counters": dict(frame_counters)}
+                    if isinstance(frame_counters, dict) and frame_counters
+                    else None
+                ),
             )
             capture.scene = scene_name
             capture.name = entry["name"]

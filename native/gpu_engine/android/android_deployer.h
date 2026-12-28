@@ -133,7 +133,8 @@ class AndroidAdbController {
                                const std::string& remote_dir = "",
                                const std::string& api = "");
   bool InstallApk(const std::string& serial, const std::string& apk_path,
-                  std::string* error, int timeout_ms = 60000);
+                  std::string* error, int timeout_ms = 60000,
+                  const std::string& replace_package = "");
   AndroidCaptureResult Capture(const AndroidCaptureOptions& options);
   /* Sets debug.perfcattle.trigger=1 / debug.perfcattle.cancel=1 on the selected
    * device (validates serial/device like the other operations). */

@@ -49,6 +49,58 @@ TEXTS = {
     "浏览": "Browse",
     "取消抓帧": "Cancel Capture",
     "GPU 抓帧": "GPU Capture",
+    "严格综合抓帧": "Strict Unified Capture",
+    "普通综合抓帧": "Normal Unified Capture",
+    "严格综合帧": "Strict Unified Frame",
+    "普通综合帧": "Normal Unified Frame",
+    "综合抓帧": "Unified Capture",
+    "综合帧": "Unified Frame",
+    "普通综合抓帧中…": "Normal unified capture running…",
+    "正在执行普通综合抓帧…": "Running normal unified capture…",
+    "普通综合抓帧完成（未严格同帧校验）": "Normal unified capture complete (same-frame identity unverified)",
+    "① 重启应用并准备综合抓帧": "① Restart App & Arm Unified Capture",
+    "② 综合抓取当前帧": "② Capture Current Frame (Unified)",
+    "正在执行严格综合抓帧…": "Running strict unified capture…",
+    "等待综合抓帧": "Waiting for unified capture",
+    "严格综合抓帧完成": "Strict unified capture complete",
+    "严格综合抓帧失败": "Strict unified capture failed",
+    "严格综合抓帧中…": "Strict unified capture running…",
+    "同帧校验": "Same-frame Verification",
+    "Unity 渲染语义": "Unity Rendering Semantics",
+    "GPU API 时间线": "GPU API Timeline",
+    "严格综合帧索引": "Strict Unified Frame Index",
+    "重启应用并准备抓帧": "Restart App & Arm Capture",
+    "① 重启应用并准备抓帧": "① Restart App & Arm Capture",
+    "抓取当前帧": "Capture Current Frame",
+    "② 抓取当前帧": "② Capture Current Frame",
+    "未准备": "Not Ready",
+    "正在重启…": "Restarting…",
+    "已重启，等待抓取": "Restarted · Waiting",
+    "触发中…": "Triggering…",
+    "抓取中…": "Capturing…",
+    "等待抓帧": "Waiting for Trigger",
+    "正在重启应用…": "Restarting app…",
+    "正在重启应用并准备抓帧…": "Restarting app and arming capture…",
+    "正在抓取当前帧…": "Capturing current frame…",
+    "触发抓取失败": "Trigger failed",
+    "已触发抓取当前帧": "Current frame triggered",
+    "应用已重启，等待抓帧：请进入目标画面后点击「抓取当前帧」":
+        "App restarted and waiting: enter the target scene, then click Capture Current Frame",
+    "应用重启完成并进入目标画面后点击，抓取当前显示的这一帧":
+        "Click after the restarted app reaches the target scene to capture the frame currently on screen",
+    "抓帧需要重启应用以加载 GPU 层：先点击「重启应用并准备抓帧」，进入目标画面后再点击「抓取当前帧」":
+        "GPU capture requires restarting the app to load the capture layer: click Restart App & Arm Capture first, then enter the target scene and click Capture Current Frame",
+    "抓帧需要重启应用以加载 GPU 层：第 1 步点击「① 重启应用并准备抓帧」，进入目标画面后第 2 步点击「② 抓取当前帧」":
+        "GPU capture requires restarting the app to load the capture layer: Step 1 click ① Restart App & Arm Capture, then enter the target scene and Step 2 click ② Capture Current Frame",
+    "第 2 步：在手机上进入目标画面，然后点击「② 抓取当前帧」":
+        "Step 2: enter the target scene on the phone, then click ② Capture Current Frame",
+    "正在重启应用并加载 GPU 抓帧层，请稍候…":
+        "Restarting the app and loading the GPU capture layer, please wait…",
+    "正在抓取当前画面并归档…": "Capturing the current frame and archiving…",
+    "已识别图形 API: ": "Detected graphics API: ",
+    "已重启 · {}，等待抓取": "Restarted · {} · Waiting",
+    "应用已重启，等待抓帧：请进入目标画面后点击「② 抓取当前帧」":
+        "App restarted and waiting: enter the target scene, then click ② Capture Current Frame",
     "FrameDebugger 抓帧": "FrameDebugger",
     "Profiler 模块": "Profiler Modules",
     "采集脚本": "Helper Script",
@@ -114,6 +166,52 @@ TEXTS = {
     "停止采集后会自动归档报告": "Reports are archived automatically after stopping",
     "捕获本地 D3D11 / D3D12 程序帧数据":
         "Capture frame data from a local D3D11 / D3D12 executable",
+    "抓取 Android Vulkan / GLES 或本地 D3D11 / D3D12 帧数据":
+        "Capture Android Vulkan / GLES or local D3D11 / D3D12 frame data",
+    "当前 Android 应用": "Current Android App",
+    "Windows 本地程序": "Windows Executable",
+    "抓帧目标": "Capture Target",
+    "当前应用": "Current App",
+    "请先在上方选择 Android 设备与包名":
+        "Select an Android device and package above first",
+    "请在上方选择应用包名（设备: {}）":
+        "Select an app package above (device: {})",
+    "{} · {}（Activity 自动解析）":
+        "{} · {} (activity resolved automatically)",
+    "沿用上方设备与包名，自动解析 Activity 并重启应用抓取一帧；选择与应用一致的图形 API":
+        "Uses the device and package selected above, resolves the activity automatically and relaunches the app to capture one frame; choose the API matching the app",
+    "当前 Android 应用沿用上方选择的设备与包名，自动解析 Activity 并重启应用抓帧；Windows 程序抓取本地 D3D11 / D3D12 进程":
+        "Current Android App reuses the selected device/package, resolves the activity automatically and relaunches the app; Windows Executable captures a local D3D11 / D3D12 process",
+    "自动检测（推荐）": "Auto Detect (Recommended)",
+    "自动检测": "Auto Detect",
+    "默认根据正在运行的游戏进程自动识别 Vulkan / GLES；也可以手动指定，需与游戏实际使用的图形 API 一致":
+        "Automatically detects Vulkan / GLES from the running game process by default; you can also select it manually to match the game's graphics API",
+    "选择目标应用的图形 API：Unity Android 一般使用 Vulkan 或 OpenGLES，需与游戏实际使用的一致":
+        "Graphics API of the app: Unity Android usually uses Vulkan or OpenGLES; match the app's actual setting",
+    "无法自动识别目标应用的图形 API，请先启动应用或手动选择 Vulkan / GLES":
+        "Unable to auto-detect the app's graphics API; launch the app first or select Vulkan / GLES manually",
+    "延迟触发": "Trigger Delay",
+    "0 表示启动后立即抓取首帧；大于 0 时等待指定毫秒后在下一个帧边界触发，适合等游戏场景加载完成":
+        "0 captures the first frame immediately after launch; >0 waits this many milliseconds and triggers at the next frame boundary, useful after loading finishes",
+    "GPU 抓帧开始: ": "GPU capture started: ",
+    "提示: Android GPU 抓帧会重启所选应用，正在进行中的采集可能短暂中断":
+        "Note: Android GPU capture restarts the selected app; an active capture may be interrupted briefly",
+    "提示: Android GPU 抓帧会重启所选应用，正在进行中的采集可能短暂波动":
+        "Note: Android GPU capture restarts the selected app; an active capture may fluctuate briefly",
+    "GPU 抓帧完成后已重新启动应用": "App relaunched after GPU capture",
+    "Android GPU 抓帧已重启应用，正在重新连接 Unity…":
+        "Android GPU capture restarted the app; reconnecting Unity…",
+    "Unity 重连失败": "Unity reconnect failed",
+    "请先选择 Android 设备": "Select an Android device first",
+    "请先选择应用包名": "Select an app package first",
+    "GPU 抓帧仅支持 Android 应用或 Windows 本地程序":
+        "GPU capture supports only Android apps or Windows executables",
+    "当前平台不支持 Android GPU 抓帧":
+        "Android GPU capture is not supported on the current platform",
+    "当前服务不支持 Android GPU 抓帧":
+        "The current service does not support Android GPU capture",
+    "Android GPU 抓帧不可用": "Android GPU capture is unavailable",
+    "（Activity 自动解析）": " (activity resolved automatically)",
     "GPU 目标": "GPU Target",
     "参数": "Arguments",
     "帧数": "Frames",
@@ -373,6 +471,31 @@ TEXTS = {
         "Highlight battery at/below this value; 0 disables",
     "达到设定分钟后自动停止采集；0 表示手动停止":
         "Stop capture after this many minutes; 0 means manual stop",
+    "实时曲线": "Live Curves",
+    "CPU / 内存 / FPS / GPU / 频率 / 带宽 / 温度等指标随时间变化":
+        "CPU / memory / FPS / GPU / clock / bandwidth / temperature over time",
+    "开始采集后显示实时曲线": "Live curves appear after capture starts",
+    "CPU 使用率 (%)": "CPU Usage (%)",
+    "CPU 核心使用率 (%)": "CPU Core Usage (%)",
+    "内存 (MB)": "Memory (MB)",
+    "内存明细 (MB)": "Memory Detail (MB)",
+    "FPS (Hz) / Jank": "FPS (Hz) / Jank",
+    "GPU 使用率 (%)": "GPU Usage (%)",
+    "GPU 频率 / 总线 (MHz)": "GPU Clock / Bus (MHz)",
+    "GPU 显存占用 (MB)": "GPU Memory (MB)",
+    "GPU 显存带宽 (MB/s · MB/帧)": "GPU Bandwidth (MB/s · MB/frame)",
+    "GPU 温度 (°C)": "GPU Temperature (°C)",
+    "GPU Overdraw (x)": "GPU Overdraw (x)",
+    "网络流量 (KB)": "Network Traffic (KB)",
+    "电量 (%)": "Battery Level (%)",
+    "电池温度 (°C)": "Battery Temperature (°C)",
+    "电池电流 / 电压 / 功率": "Battery Current / Voltage / Power",
+    "磁盘空间 (MB)": "Disk Space (MB)",
+    "文件 IO (KB)": "File IO (KB)",
+    "温度传感器 (°C)": "Thermal Sensors (°C)",
+    "能耗": "Energy",
+    " · 不可用": " · unavailable",
+    "逐Draw GPU计时": "Per-Draw GPU Timing",
 }
 
 PHRASES = [
@@ -457,4 +580,27 @@ PHRASES = [
     ("刷新报告列表…", "Refreshing reports…"),
     ("开始采集: ", "Capture started: "),
     ("启动应用: ", "Launching app: "),
+    ("GPU 抓帧开始: ", "GPU capture started: "),
+    ("GPU 抓帧准备: ", "GPU capture preparing: "),
+    ("已识别图形 API: ", "Detected graphics API: "),
+    ("图形 API: ", "Graphics API: "),
+    ("检测到应用实际使用 ", "The app is actually using "),
+    ("，已自动改用 ", "; switched to "),
+    ("（原选择 ", " (requested "),
+    ("unable to auto-detect graphics API for ", "无法自动识别图形 API: "),
+    ("launch the app first or select Vulkan/GLES manually", "请先启动应用或手动选择 Vulkan / GLES"),
+    ("Android GPU capture cancelled", "Android GPU 抓帧已取消"),
+    ("（将重启应用以加载 GPU 层）", " (app will restart to load the GPU layer)"),
+    ("目标: ", "Target: "),
+    ("（Activity 自动解析）", " (activity resolved automatically)"),
+    ("正在执行 GPU 抓帧…", "Running GPU capture…"),
+    ("正在取消 GPU 抓帧…", "Cancelling GPU capture…"),
+    ("GPU 抓帧中…", "GPU capture running…"),
+    ("GPU 抓帧已触发", "GPU capture triggered"),
+    ("GPU 抓帧已归档: ", "GPU capture archived: "),
+    ("GPU 抓帧完成", "GPU capture complete"),
+    ("GPU 抓帧失败", "GPU capture failed"),
+    ("请先选择 GPU 目标程序", "Select a GPU target executable first"),
+    ("（延迟 ", " (delay "),
+    (" ms）", " ms)"),
 ]

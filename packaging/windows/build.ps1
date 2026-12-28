@@ -316,12 +316,20 @@ try {
     }
 
     # ------------------------------------------------------- Android artifacts
-    if ($BuildAndroidLayer) {
-        $androidScript = Join-Path $RepoRoot 'native\gpu_engine\android\build_android.ps1'
+    $androidScript = Join-Path $RepoRoot 'native\gpu_engine\android\build_android.ps1'
+    $androidOut = Join-Path $NativeBuildDir 'android'
+    $requiredAndroidLayers = @('perfcattle-gpulayer.apk', 'perfcattle-gleslayer.apk')
+    $missingAndroidLayers = @(
+        $requiredAndroidLayers | Where-Object {
+            -not (Test-Path -LiteralPath (Join-Path $androidOut $_) -PathType Leaf)
+        }
+    )
+    if ($BuildAndroidLayer -or $missingAndroidLayers.Count -gt 0) {
         if (-not (Test-Path -LiteralPath $androidScript -PathType Leaf)) {
             Fail "Android build script missing: $androidScript"
         }
-        Write-Host "`n-- Building Android Vulkan + GLES layer artifacts"
+        $reason = if ($BuildAndroidLayer) { 'requested' } else { 'layer APKs missing' }
+        Write-Host "`n-- Building Android Vulkan + GLES layer artifacts ($reason)"
         $previous = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
@@ -332,7 +340,6 @@ try {
             $ErrorActionPreference = $previous
         }
         if ($androidExit -ne 0) { Fail "Android layer build failed (exit $androidExit)" }
-        $androidOut = Join-Path $NativeBuildDir 'android'
         $androidDist = Join-Path $DistDir 'android'
         New-Item -ItemType Directory -Force -Path $androidDist | Out-Null
         foreach ($artifact in @(
@@ -352,7 +359,13 @@ try {
         Write-Host "-- Android artifacts copied to $androidDist"
     }
     else {
-        Write-Host "`n-- Skipping Android layer artifacts (pass -BuildAndroidLayer to build with NDK/SDK)"
+        Write-Host "`n-- Reusing existing Android layer APKs in $androidOut (pass -BuildAndroidLayer to rebuild)"
+    }
+    foreach ($layer in $requiredAndroidLayers) {
+        $layerPath = Join-Path $androidOut $layer
+        if (-not (Test-Path -LiteralPath $layerPath -PathType Leaf)) {
+            Fail "Android layer APK missing: $layerPath"
+        }
     }
 
     # ---------------------------------------------------------- Python / PyInstaller
@@ -394,6 +407,8 @@ try {
         (Join-Path $internalDir 'native\gpu_engine\gpu_capture.exe'),
         (Join-Path $internalDir 'native\gpu_engine\gpu_replay.exe'),
         (Join-Path $internalDir 'native\gpu_engine\gpu_android.exe'),
+        (Join-Path $internalDir 'assets\android\gpu\perfcattle-gpulayer.apk'),
+        (Join-Path $internalDir 'assets\android\gpu\perfcattle-gleslayer.apk'),
         (Join-Path $internalDir 'perfcattle\assets\adb\windows\adb.exe'),
         (Join-Path $internalDir 'perfcattle\assets\unity\PerfCattleCapture.cs'),
         (Join-Path $internalDir 'perfcattle\assets\report_template\android.html'),

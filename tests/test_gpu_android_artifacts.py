@@ -42,6 +42,16 @@ def test_build_script_builds_and_packages_both_abis():
     assert "Verified ABI entries" in script
 
 
+def test_layer_manifests_are_force_queryable_for_android_11_targets():
+    for relative in (
+        "native/gpu_engine/android/AndroidManifest.xml",
+        "native/gpu_engine/android/gleslayer/AndroidManifest.xml",
+    ):
+        text = (REPO_ROOT / relative).read_text(encoding="utf-8")
+        assert 'android:forceQueryable="true"' in text
+        assert 'package="com.perfcattle.' in text
+
+
 def test_built_apks_contain_both_abis():
     apks = [ANDROID_DIR / name for name in APK_LIBS]
     if not all(path.is_file() for path in apks):

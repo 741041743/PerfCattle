@@ -525,6 +525,28 @@ class AndroidDevice:
                 return line
         return ""
 
+    def resolveLauncherActivity(self, deviceId, pkgName):
+        """Resolve the launchable activity component for ``pkgName``.
+
+        Prefers the launcher activity reported by PackageManager. When that is
+        unavailable (for example on OEM builds with a restricted resolver),
+        falls back to the current foreground activity only when it belongs to
+        the requested package. Returns ``"package/activity"`` or ``""``.
+        """
+        pkgName = (pkgName or "").strip()
+        if not self.PACKAGE_RE.fullmatch(pkgName):
+            raise Exception("Invalid package name")
+        component = self._resolve_launcher_activity(deviceId, pkgName)
+        if component:
+            return component
+        try:
+            current = self.getCurrentActivity(deviceId)
+        except Exception:
+            current = ""
+        if current and current.split("/", 1)[0] == pkgName:
+            return current
+        return ""
+
     def getStartupTimeByAndroid(self, activity, deviceId):
         """获取 Android 应用启动时间"""
         return self._run_startup_time(activity, deviceId)

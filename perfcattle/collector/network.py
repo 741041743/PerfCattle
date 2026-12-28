@@ -394,10 +394,26 @@ class Network(ReusableCollector):
             "sample_epoch_ms": int((self.last_sample_time or time.time()) * 1000),
             "error": self.fallback_reason if status is not MetricStatus.OK else None,
         }
+        if noLog is False and status is MetricStatus.OK:
+            sample_time = self.last_sample_time or time.time()
+            if sample_time != self._last_logged_sample_time:
+                apm_time = datetime.datetime.fromtimestamp(sample_time).strftime(
+                    "%H:%M:%S.%f"
+                )
+                _f.add_log(
+                    os.path.join(_f.report_dir, "upflow.log"), apm_time, sendNum
+                )
+                _f.add_log(
+                    os.path.join(_f.report_dir, "downflow.log"), apm_time, recNum
+                )
+                self._last_logged_sample_time = sample_time
         if unified:
-            status_value = self.last_sample["status"]
-            return {
-                "send": MetricSample("network_send", sendNum, "KB", status_value, self.last_source, self.last_scope, sample_epoch_ms=self.last_sample["sample_epoch_ms"], error=self.last_sample["error"]).to_dict(),
-                "recv": MetricSample("network_recv", recNum, "KB", status_value, self.last_source, self.last_scope, sample_epoch_ms=self.last_sample["sample_epoch_ms"], error=self.last_sample["error"]).to_dict(),
-            }
+            return self._unified_network_sample(sendNum, recNum, status)
         return sendNum, recNum
+
+    def _unified_network_sample(self, sendNum, recNum, status):
+        status_value = self.last_sample["status"]
+        return {
+            "send": MetricSample("network_send", sendNum, "KB", status_value, self.last_source, self.last_scope, sample_epoch_ms=self.last_sample["sample_epoch_ms"], error=self.last_sample["error"]).to_dict(),
+            "recv": MetricSample("network_recv", recNum, "KB", status_value, self.last_source, self.last_scope, sample_epoch_ms=self.last_sample["sample_epoch_ms"], error=self.last_sample["error"]).to_dict(),
+        }

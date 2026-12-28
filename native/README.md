@@ -415,7 +415,10 @@ The Android loader discovers `VK_LAYER_perfcattle_capture` by scanning the
 `gpu_debug_layer_app` native lib directory and calling the layer's exported
 `vkEnumerateInstanceLayerProperties` / extension enumeration / legacy device
 enumeration entry points. Because Android 11+ filters package visibility,
-verified target apps must either declare
+the controllers install the layer APK with `adb install --force-queryable`
+(which grants the package-level visibility override without modifying the
+target manifest). If installing the layer APK manually without that flag,
+target apps must declare
 `<queries><package android:name="com.perfcattle.gpulayer"/></queries>` in their
 manifest (as the test app does) or ship `libVkLayer_perfcattle_capture.so` in
 their own `lib/arm64-v8a` and omit `gpu_debug_layer_app`.
@@ -781,7 +784,8 @@ snapshot the four GLES settings (`enable_gpu_debug_layers`, `gpu_debug_app`,
 `debug.perfcattle.frames`, `debug.perfcattle.wait_trigger`,
 `debug.perfcattle.trigger`, `debug.perfcattle.cancel`) and restore exact prior
 values on all exit paths.
-The GLES test app declares
+The GLES controllers likewise install the layer APK with `--force-queryable`;
+the GLES test app also declares
 `<queries><package android:name="com.perfcattle.gleslayer"/></queries>` for
 Android 11+ package visibility.
 
@@ -841,6 +845,65 @@ app-only `debug.perfcattle.test_frames` property (default 60, clamped 1..600)
 so wait-trigger/cancel e2e tests can keep the app alive longer; the e2e tests
 snapshot and restore it directly via adb. The KHR swap path is verified on device: the layer records the present event as
 `eglSwapBuffersWithDamageKHR` with `swap: "khr"` and `damage_rect_count: 1`.
+
+### Captured GLES data (per draw)
+
+The Android GLES layer records more than direct draw calls and viewport:
+
+- `glDrawArrays`, `glDrawElements`, `glDrawRangeElements`, instanced variants,
+  and `glDrawArraysIndirect` / `glDrawElementsIndirect` (the indirect argument
+  buffer is snapshotted from upload/map/copy paths so `count`, `instance_count`,
+  `first_index`, `base_vertex` and `base_instance` are decoded when possible).
+- Per-draw render state: blend enable/factors/equations, depth test/mask/func,
+  cull face/front face, color mask, stencil func/op/mask, scissor state/box,
+  polygon offset, dither, sample coverage and rasterizer discard.
+- Shader/program metadata: `glCreateShader` stage, `glShaderSource` source text
+  (capped at 128 KiB per shader), attached-shader lists on `glLinkProgram`, and
+  `glProgramBinary(OES)` cache metadata when Unity uses precompiled program
+  binaries.
+- `summarize_capture()` derives `draw_kind_counts`, `primitive_count`,
+  `render_state_draw_counts`, `top_programs` and `render_targets` so reports and
+  reviews do not have to re-aggregate the raw event stream.
+
+### Per-draw GPU execution times (GL_EXT_disjoint_timer_query)
+
+Setting `debug.perfcattle.gpu_timing=1` (the Python `gpu_timing=True` capture
+option) makes the layer open one `TIME_ELAPSED` query around every draw it
+records while a capture is active. Results are recycled asynchronously at swap
+time (query results are typically available one frame later; the
+capture-completing swap waits up to 200 ms so the final frame is not lost) and
+written as `gpu_timings` events whose `details` hold:
+
+- `results`: `[[draw_event_index, gpu_time_ns], ...]`
+- `frame_gpu_time_ns`: sum of the draw times for that frame
+
+Queries are skipped while the app has its own `TIME_ELAPSED` query open (same
+target cannot nest) and the whole feature is disabled when the driver does not
+expose `GL_EXT_disjoint_timer_query` (verified present on Adreno 750 /
+SM-S9260). `summarize_capture()` folds the timings into
+`gpu_timed_draw_count`, `gpu_time_ns_total`, `gpu_frame_time_ns` and
+`top_gpu_draws` so the capture detail view can show a per-draw **GPU 耗时**
+column directly.
+
+**Caveat:** timer queries measure GPU execution of the API call stream, not
+per-pass hardware counter breakdowns; overlapping work is attributed per draw.
+For stage-level counters, combine with the frame-scoped `gpu_counters.json`
+window samples described below.
+
+**GPU hardware pass timings are not available from the GLES API layer.**
+Per-frame *hardware counter attribution* is, however, collected when the KGSL
+perfcounter helper is usable: the capture flow samples a fixed Adreno counter
+set (RBBM cycles, SP ALU cycles, RB fragment invocations / total pass / 3D
+pixels, TP L1 requests, UCHE L2 read/write beats) at the capture trigger and
+again when the capture completes, and stores the per-frame deltas in
+`gpu_counters.json` next to the capture (also mirrored into the manifest entry
+as `frame_gpu_counters`).  Derived ratios include
+`shader_invocations_per_pixel`, `early_z_rejection_pct`,
+`texture_fetch_per_pixel` and L2 read/write MB.  These are window-scoped
+counters from the same KGSL ioctl path Snapdragon Profiler uses — not per-pass
+timings; see `perfcattle/gpu/frame_counters.py` for the exact counter set and
+the same-group aliasing constraint that splits the reads into multiple
+invocations.
 
 ### Limitations / notes (GLES)
 

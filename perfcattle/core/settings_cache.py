@@ -21,6 +21,15 @@ class ApmSettingsCache:
 
     CONFIG_DIR = str(runtime_paths.config_dir())
     CACHE_PATH = os.path.join(CONFIG_DIR, "apm_settings.json")
+    METRICS_DEFAULTS_VERSION = "2"
+    EXPANDED_DEFAULT_METRICS = (
+        "collectGpuStats",
+        "collectBattery",
+        "collectMemoryDetail",
+        "collectThermal",
+        "collectCpuCore",
+        "collectDisk",
+    )
     DEFAULTS = {
         "language": "cn",
         "platform": "Android",
@@ -49,16 +58,17 @@ class ApmSettingsCache:
         "collectFpsSurfaceView": "1",
         "collectRecordScreen": "0",
         "collectGpu": "1",
-        "collectGpuStats": "0",
-        "collectBattery": "0",
-        "collectMemoryDetail": "0",
-        "collectThermal": "0",
-        "collectCpuCore": "0",
-        "collectDisk": "0",
+        "collectGpuStats": "1",
+        "collectBattery": "1",
+        "collectMemoryDetail": "1",
+        "collectThermal": "1",
+        "collectCpuCore": "1",
+        "collectDisk": "1",
         "collectEnergy": "0",
         "collectUnity": "0",
         "unityDeepProfiling": "0",
         "unityAreas": "",
+        "metricsDefaultsVersion": "2",
     }
 
     @classmethod
@@ -78,6 +88,13 @@ class ApmSettingsCache:
                 value = data.get(key)
                 if value not in (None, "NaN"):
                     settings[key] = value
+            version = str(data.get("metricsDefaultsVersion") or "").strip()
+            if version != cls.METRICS_DEFAULTS_VERSION:
+                for key in cls.EXPANDED_DEFAULT_METRICS:
+                    current = str(settings.get(key, "")).strip().lower()
+                    if current in ("0", "false", "no", "off", ""):
+                        settings[key] = cls.DEFAULTS.get(key, "1")
+                settings["metricsDefaultsVersion"] = cls.METRICS_DEFAULTS_VERSION
         return settings
 
     @classmethod
@@ -92,11 +109,14 @@ class ApmSettingsCache:
                         value = values[key] if key in values else None
                     if value is not None and str(value).strip().upper() != "NAN":
                         settings[key] = value
+            settings["metricsDefaultsVersion"] = cls.METRICS_DEFAULTS_VERSION
             cls.save_all(settings)
         return settings
 
     @classmethod
     def save_all(cls, settings):
+        settings = dict(settings or {})
+        settings["metricsDefaultsVersion"] = cls.METRICS_DEFAULTS_VERSION
         cache_dir = os.path.dirname(os.path.abspath(cls.CACHE_PATH))
         os.makedirs(cache_dir, exist_ok=True)
         fd, temp_path = tempfile.mkstemp(

@@ -76,6 +76,10 @@ class Devices:
         """获取当前 Activity"""
         return self._android.getCurrentActivity(deviceId)
 
+    def resolveLauncherActivity(self, deviceId, pkgName):
+        """解析指定包名的启动 Activity 组件"""
+        return self._android.resolveLauncherActivity(deviceId, pkgName)
+
     def getStartupTimeByAndroid(self, activity, deviceId):
         """获取 Android 应用启动时间"""
         return self._android.getStartupTimeByAndroid(activity, deviceId)

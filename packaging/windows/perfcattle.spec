@@ -54,6 +54,23 @@ for asset_name in ("adb", "unity"):
     if asset_dir.is_dir():
         datas.append((str(asset_dir), "assets/" + asset_name))
 
+# Android native GPU capture layers (Vulkan + GLES/EGL). These are required by
+# the desktop Android GPU capture flow; build_android.ps1 produces them.
+ANDROID_LAYER_DEST = "assets/android/gpu"
+ANDROID_LAYER_APKS = (
+    "perfcattle-gpulayer.apk",
+    "perfcattle-gleslayer.apk",
+)
+for name in ANDROID_LAYER_APKS:
+    source = REPO_ROOT / "native" / "build" / "android" / name
+    if not source.is_file():
+        raise SystemExit(
+            "missing Android GPU layer APK: {} (build it first: "
+            "powershell -ExecutionPolicy Bypass -File "
+            "native/gpu_engine/android/build_android.ps1)".format(source)
+        )
+    datas.append((str(source), ANDROID_LAYER_DEST))
+
 # --------------------------------------------------------- hidden imports
 def _include_module(name):
     if name == "perfcattle.__main__":

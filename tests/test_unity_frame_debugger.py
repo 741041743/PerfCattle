@@ -479,3 +479,105 @@ def test_manager_frame_debugger_registers_preview_assets():
     assert any(name.endswith(".screenshot.png") for name in names)
     assert any(name.endswith(".event_0001.png") for name in names)
     assert len(result["assets"]) == 2
+
+
+def test_manager_frame_debugger_external_pause_control_and_prefix():
+    from perfcattle.unity.manager import UnityCapture
+
+    class Backend(object):
+        mode = "protocol"
+
+        def __init__(self):
+            self.files = []
+            self.calls = []
+            self._helper_missing = False
+
+        def status(self):
+            return {}
+
+        def pause(self, timeout=8):
+            self.calls.append("pause")
+            return True
+
+        def resume(self, timeout=8):
+            self.calls.append("resume")
+            return True
+
+        def step(self, frames=1, timeout=8):
+            self.calls.append(("step", frames))
+            return True
+
+        def frame_debugger(self, name, timeout=10):
+            self.calls.append(("capture", name))
+            return {
+                "file": name + ".frame-debugger.raw",
+                "name": name + ".frame-debugger.raw",
+                "size": 10,
+                "json_file": name + ".frame-debugger.json",
+                "json_name": name + ".frame-debugger.json",
+                "json_size": 20,
+                "messages": 1,
+                "event_count": 2,
+                "detail_count": 2,
+                "details_complete": True,
+            }
+
+    capture = UnityCapture()
+    backend = Backend()
+    capture._adopt(backend, {"unity_version": "2022.3"})
+
+    result = capture.frame_debugger_capture(
+        timeout=2.0, frames=1, manage_pause=False, prefix="unified_frame_token1"
+    )
+
+    assert result["status"] == 1
+    assert result["json_name"] == "unified_frame_token1.frame-debugger.json"
+    assert backend.calls == [("capture", "unified_frame_token1")]
+    assert result["details_complete"] is True
+
+
+def test_manager_strict_helper_status_requires_protocol_and_helper_channel():
+    from perfcattle.unity.manager import UnityCapture
+
+    class Backend(object):
+        mode = "protocol"
+
+        def __init__(self, helper_ok=True):
+            self.files = []
+            self._helper_ok = helper_ok
+            self._helper_missing = False
+
+        def status(self):
+            return {}
+
+        def pause(self, timeout=8):
+            return True
+
+        def resume(self, timeout=8):
+            return True
+
+        def step(self, frames=1, timeout=8):
+            return True
+
+        def _helper_open_channel(self):
+            return self._helper_ok
+
+    capture = UnityCapture()
+    assert capture.strict_helper_status()["available"] is False
+
+    backend = Backend(helper_ok=True)
+    capture._adopt(backend, {"unity_version": "2022.3"})
+    assert capture.strict_helper_status()["available"] is True
+
+    backend._helper_ok = False
+    status = capture.strict_helper_status()
+    assert status["available"] is False
+    assert "helper" in status["reason"].lower()
+
+    helper_capture = UnityCapture()
+    helper_backend = Backend()
+    helper_backend.mode = "helper"
+    helper_capture._adopt(helper_backend, {"unity_version": "2022.3"})
+    status = helper_capture.strict_helper_status()
+    assert status["available"] is False
+    assert "protocol" in status["reason"].lower()

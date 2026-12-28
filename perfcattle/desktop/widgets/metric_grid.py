@@ -57,6 +57,25 @@ def _format_gpu_stats_field(label, unit, value, *, primary=False):
     return "{} {} {}".format(label, number, unit)
 
 
+def _availability_note(values):
+    if not isinstance(values, dict):
+        return ""
+    note = values.get("error") or values.get("fallback_reason")
+    if note:
+        return str(note)
+    status = str(values.get("status") or "").strip()
+    if status.lower() in ("", "ok", "cached", "success"):
+        return ""
+    return status
+
+
+def _append_note(subtitle, values):
+    note = _availability_note(values)
+    if not note:
+        return subtitle
+    return "{} · {}".format(subtitle, note) if subtitle else note
+
+
 def _format_gpu_stats(values):
     data = values.get("data")
     data = data if isinstance(data, dict) else values
@@ -67,7 +86,7 @@ def _format_gpu_stats(values):
             primary_key = key
             break
     if primary_key is None:
-        return "--", "", ""
+        return "--", "", _append_note("", values)
     label, primary_unit = fields[primary_key]
     if primary_key == "gpu_util":
         main = _format_gpu_stats_field(
@@ -92,7 +111,7 @@ def _format_gpu_stats(values):
         parts.append(
             _format_gpu_stats_field(field_label, field_unit, data[key])
         )
-    return main, primary_unit, " · ".join(parts)
+    return main, primary_unit, _append_note(" · ".join(parts), values)
 
 
 def _number(value):
@@ -217,35 +236,35 @@ def format_metric(name, values):
         app = _fmt(values.get("appCpuRate"), 1)
         system = _fmt(values.get("systemCpuRate"), 1)
         subtitle = "系统 {}%".format(system) if system != "--" else ""
-        return app, "%", subtitle
+        return app, "%", _append_note(subtitle, values)
 
     if name == "cpu_core":
         cores = values.get("coreCpuRate") or []
         numbers = [number for number in (_number(item) for item in cores) if number is not None]
         if not numbers:
-            return "--", "%", ""
+            return "--", "%", _append_note("", values)
         average = sum(numbers) / len(numbers)
         parts = " / ".join(_fmt(number, 1) for number in numbers[:8])
-        return _fmt(average, 1), "%", "核心: {} %".format(parts)
+        return _fmt(average, 1), "%", _append_note("核心: {} %".format(parts), values)
 
     if name == "memory":
         total = _fmt(values.get("totalPass"), 1)
         swap = _fmt(values.get("swapPass"), 1)
         subtitle = "Swap {} MB".format(swap) if swap != "--" else ""
-        return total, "MB", subtitle
+        return total, "MB", _append_note(subtitle, values)
 
     if name == "memory_detail":
         detail = values.get("memory_detail")
         detail = detail if isinstance(detail, dict) else {}
         if not values.get("available", bool(detail)):
-            return "--", "MB", "不可用"
+            return "--", "MB", _append_note("不可用", values)
         main = detail.get("private_pss")
         if main is None:
             main = detail.get("java_heap")
         java = _fmt(detail.get("java_heap"), 1)
         native = _fmt(detail.get("native_heap"), 1)
         subtitle = "Java {} MB · Native {} MB".format(java, native)
-        return _fmt(main, 1), "MB", subtitle
+        return _fmt(main, 1), "MB", _append_note(subtitle, values)
 
     if name == "fps":
         fps = _fmt(values.get("fps"), 1)
@@ -275,8 +294,8 @@ def format_metric(name, values):
         up = _fmt(values.get("upflow"), 1)
         down = _fmt(values.get("downflow"), 1)
         if up == "--" and down == "--":
-            return "--", "KB", ""
-        return "↑{} ↓{}".format(up, down), "KB", ""
+            return "--", "KB", _append_note("", values)
+        return "↑{} ↓{}".format(up, down), "KB", _append_note("", values)
 
     if name == "battery":
         if "level" in values:
@@ -287,14 +306,14 @@ def format_metric(name, values):
                 if temperature != "--"
                 else ""
             )
-            return level, "%", subtitle
+            return level, "%", _append_note(subtitle, values)
         temperature = _fmt(values.get("temperature"), 1)
         parts = []
         if values.get("current") is not None:
             parts.append("电流 {} mA".format(_fmt(values.get("current"), 1)))
         if values.get("voltage") is not None:
             parts.append("电压 {} V".format(_fmt(values.get("voltage"), 2)))
-        return temperature, "°C", " · ".join(parts)
+        return temperature, "°C", _append_note(" · ".join(parts), values)
 
     if name == "disk":
         used = _number(values.get("used"))
@@ -305,14 +324,14 @@ def format_metric(name, values):
             if free is not None
             else ""
         )
-        return used_text, "MB", subtitle
+        return used_text, "MB", _append_note(subtitle, values)
 
     if name == "file_io":
         read = _fmt(values.get("read"), 1)
         write = _fmt(values.get("write"), 1)
         if read == "--" and write == "--":
-            return "--", "KB", ""
-        return "读 {} · 写 {}".format(read, write), "KB", ""
+            return "--", "KB", _append_note("", values)
+        return "读 {} · 写 {}".format(read, write), "KB", _append_note("", values)
 
     if name == "thermal":
         sensors = values.get("sensors") or []
@@ -328,13 +347,13 @@ def format_metric(name, values):
             label = sensor.get("name") or sensor.get("type") or sensor.get("zone") or "sensor"
             readings.append((str(label), celsius))
         if not readings:
-            return "--", "°C", ""
+            return "--", "°C", _append_note("", values)
         hottest = max(celsius for _, celsius in readings)
         subtitle = " · ".join(
             "{} {:.1f}°C".format(label, celsius)
             for label, celsius in readings[:4]
         )
-        return _fmt(hottest, 1), "°C", subtitle
+        return _fmt(hottest, 1), "°C", _append_note(subtitle, values)
 
     if name == "energy":
         value = values.get("value")
@@ -346,7 +365,7 @@ def format_metric(name, values):
             ]
             total = sum(numbers) if numbers else None
             subtitle = "{} 项".format(len(numbers)) if numbers else ""
-            return _fmt(total, 2), "", subtitle
+            return _fmt(total, 2), "", _append_note(subtitle, values)
         if isinstance(value, (list, tuple)):
             numbers = [
                 number

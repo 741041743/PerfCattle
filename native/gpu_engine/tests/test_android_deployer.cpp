@@ -1205,7 +1205,7 @@ TEST(AndroidDeployer, CaptureEndToEndPullsValidatesAndCleansUp) {
   EXPECT_EQ(result.error, "");
   EXPECT_TRUE(cleanup_state_cleared(*fake));
 
-  EXPECT_TRUE(has_command(fake->calls, "install -r -t " + layer.string()));
+  EXPECT_TRUE(has_command(fake->calls, "install -r -t --force-queryable " + layer.string()));
   EXPECT_TRUE(has_command(fake->calls, "install -r -t " + app.string()));
   EXPECT_TRUE(has_command(fake->calls, "run-as com.perfcattle.vulkantest mkdir -p files/perfcattle"));
   EXPECT_TRUE(has_command(fake->calls, "settings put global enable_gpu_debug_layers 1"));

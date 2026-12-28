@@ -109,6 +109,9 @@ def list_captures(root, kind):
         for path in folder.glob('*'):
             if not path.name.lower().endswith(SUFFIXES[kind]) or path.is_symlink() or not path.is_file():
                 continue
+            if kind == 'frame' and path.name.startswith('unified_frame_'):
+                # Strict unified frames are listed as one "unified" capture.
+                continue
             try:
                 stat = path.stat()
             except OSError:
@@ -139,6 +142,8 @@ def capture_data(path):
         data['summary'] = frame_summary(data)
         data['summary']['draw_types'] = sorted(DRAW_TYPES)
         return 'frame', data
+    if not path.name.lower().endswith(SUFFIXES['memory']):
+        raise ValueError('unsupported capture file: {}'.format(path.name))
     data = _json(Path(write_snapshot_json(str(path))))
     data['pss'] = _optional(Path(str(path) + '.pss.json')) or None
     return 'memory', data

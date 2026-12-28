@@ -763,3 +763,228 @@ TEST(GlesCaptureState, UnavailableThumbnailWarnsWithoutFailingCapture) {
   EXPECT_NE(doc.warnings.front().find("no current GL context"),
             std::string::npos);
 }
+
+
+TEST(GlesCaptureState, RenderStateAndIndirectDrawsAreRecorded) {
+  TempDir dir;
+  GlesCaptureState state;
+  state.set_capture_directory(dir.path);
+  const uint32_t context_id =
+      state.register_resource(0x30, make_resource("egl_context", "ctx"));
+  const uint32_t program_id =
+      state.register_resource(0x31, make_resource("program", "program"));
+  const uint32_t indirect_id =
+      state.register_resource(0x32, make_resource("buffer", "indirect"));
+  const uint32_t surface_id =
+      state.register_resource(0x33, make_resource("egl_surface", "surface"));
+
+  state.bind_context(context_id);
+  state.bind_program(program_id);
+  state.set_capability(0x0BE2u, true);  // GL_BLEND
+  state.set_capability(0x0B71u, true);  // GL_DEPTH_TEST
+  state.set_capability(0x0B44u, true);  // GL_CULL_FACE
+  state.set_blend_func(0x0302u, 0x0303u, 0x0001u, 0x0000u);
+  state.set_blend_equation(0x8006u, 0x8006u);
+  state.set_depth_func(0x0203u);  // GL_LEQUAL
+  state.set_depth_mask(false);
+  state.set_cull_face(0x0404u);  // GL_FRONT
+  state.set_front_face(0x0900u);  // GL_CW
+  state.set_color_mask(true, false, true, true);
+  state.bind_buffer(0x8F3Fu, indirect_id);
+
+  // glDrawElementsIndirect args: count=6, instance=3, firstIndex=0,
+  // baseVertex=5, baseInstance=2.
+  std::vector<uint8_t> args(20u);
+  auto put = [&args](size_t index, uint32_t value) {
+    args[index * 4u] = static_cast<uint8_t>(value & 0xFFu);
+    args[index * 4u + 1u] = static_cast<uint8_t>((value >> 8) & 0xFFu);
+    args[index * 4u + 2u] = static_cast<uint8_t>((value >> 16) & 0xFFu);
+    args[index * 4u + 3u] = static_cast<uint8_t>((value >> 24) & 0xFFu);
+  };
+  put(0, 6u);
+  put(1, 3u);
+  put(2, 0u);
+  put(3, 5u);
+  put(4, 2u);
+  state.record_buffer_data(0x8F3Fu, args.data(), args.size(), 0u, true);
+
+  ASSERT_TRUE(state.begin_capture(1u));
+  state.record_draw_elements_indirect("glDrawElementsIndirect",
+                                      kGlTriangles, kGlUnsignedShort, 0u);
+  state.record_draw_arrays_indirect("glDrawArraysIndirect", kGlTriangles, 0u);
+  state.record_present("eglSwapBuffers", surface_id, 0u);
+
+  const CaptureDocument doc = read_document(dir.path);
+  ASSERT_EQ(doc.events.size(), 3u);
+  const EventRecord& draw = doc.events[0];
+  EXPECT_EQ(draw.kind, "draw");
+  EXPECT_EQ(draw.name, "glDrawElementsIndirect");
+  EXPECT_EQ(draw.details.at("draw_kind").get<std::string>(),
+            "elements_indirect");
+  EXPECT_TRUE(draw.details.at("indexed").get<bool>());
+  EXPECT_TRUE(draw.details.at("indirect").get<bool>());
+  EXPECT_TRUE(draw.details.at("indirect_args_known").get<bool>());
+  EXPECT_EQ(draw.details.at("index_count").get<int32_t>(), 6);
+  EXPECT_EQ(draw.details.at("instance_count").get<int32_t>(), 3);
+  EXPECT_TRUE(draw.details.at("instanced").get<bool>());
+  EXPECT_EQ(draw.details.at("base_vertex").get<uint32_t>(), 5u);
+  EXPECT_EQ(draw.details.at("base_instance").get<uint32_t>(), 2u);
+  EXPECT_EQ(draw.details.at("draw_indirect_buffer").get<uint32_t>(),
+            indirect_id);
+  const auto& rs = draw.details.at("render_state");
+  EXPECT_TRUE(rs.at("blend").get<bool>());
+  EXPECT_EQ(rs.at("blend_src_rgb").get<std::string>(), "GL_SRC_ALPHA");
+  EXPECT_EQ(rs.at("blend_dst_rgb").get<std::string>(),
+            "GL_ONE_MINUS_SRC_ALPHA");
+  EXPECT_EQ(rs.at("blend_src_alpha").get<std::string>(), "GL_ONE");
+  EXPECT_EQ(rs.at("blend_dst_alpha").get<std::string>(), "GL_ZERO");
+  EXPECT_TRUE(rs.at("depth_test").get<bool>());
+  EXPECT_FALSE(rs.at("depth_mask").get<bool>());
+  EXPECT_EQ(rs.at("depth_func").get<std::string>(), "GL_LEQUAL");
+  EXPECT_TRUE(rs.at("cull_face").get<bool>());
+  EXPECT_EQ(rs.at("cull_face_mode").get<std::string>(), "GL_FRONT");
+  EXPECT_EQ(rs.at("front_face").get<std::string>(), "GL_CW");
+  EXPECT_TRUE(rs.at("color_mask")[1].get<bool>() == false);
+
+  // Arrays-indirect reads only the first 16 bytes of the same buffer.
+  const EventRecord& arrays = doc.events[1];
+  EXPECT_EQ(arrays.details.at("draw_kind").get<std::string>(),
+            "arrays_indirect");
+  EXPECT_FALSE(arrays.details.at("indexed").get<bool>());
+  EXPECT_EQ(arrays.details.at("vertex_count").get<int32_t>(), 6);
+  EXPECT_EQ(arrays.details.at("instance_count").get<int32_t>(), 3);
+  EXPECT_EQ(arrays.details.at("first_vertex").get<int32_t>(), 0);
+}
+
+TEST(GlesCaptureState, IndirectDrawsWithoutBufferDataAreStillRecorded) {
+  TempDir dir;
+  GlesCaptureState state;
+  state.set_capture_directory(dir.path);
+  const uint32_t surface_id =
+      state.register_resource(0x40, make_resource("egl_surface", "surface"));
+  ASSERT_TRUE(state.begin_capture(1u));
+  state.record_draw_elements_indirect("glDrawElementsIndirect",
+                                      kGlTriangles, kGlUnsignedShort, 0u);
+  state.record_present("eglSwapBuffers", surface_id, 0u);
+  const CaptureDocument doc = read_document(dir.path);
+  ASSERT_EQ(doc.events.size(), 2u);
+  EXPECT_EQ(doc.events[0].details.at("draw_kind").get<std::string>(),
+            "elements_indirect");
+  EXPECT_FALSE(doc.events[0].details.at("indirect_args_known").get<bool>());
+}
+
+TEST(GlesCaptureState, ShaderAndProgramResourcesCanBeUpsertedBeforeCapture) {
+  TempDir dir;
+  GlesCaptureState state;
+  state.set_capture_directory(dir.path);
+  const uint64_t shader_key = 0x5000ull;
+  ResourceRecord shader = make_resource("shader", "shader_7");
+  shader.details = {{"gl_name", 7u}, {"source", "old"}, {"stage", "GL_VERTEX_SHADER"}};
+  const uint32_t shader_id = state.register_or_update_resource(shader_key, shader);
+  ASSERT_NE(shader_id, 0u);
+
+  shader.details = {{"gl_name", 7u}, {"source", "void main() {}"},
+                    {"stage", "GL_VERTEX_SHADER"}};
+  EXPECT_EQ(state.register_or_update_resource(shader_key, shader), shader_id);
+
+  ResourceRecord program = make_resource("program", "program_9");
+  program.details = {{"gl_name", 9u},
+                     {"shaders", nlohmann::json::array({{{"gl_name", 7u}, {"resource", shader_id}}})}};
+  const uint32_t program_id =
+      state.register_or_update_resource(0x5001ull, program);
+  ASSERT_NE(program_id, 0u);
+
+  ASSERT_TRUE(state.begin_capture(1u));
+  state.record_clear(kGlColorBufferBit);
+  state.stop_capture();
+
+  const CaptureDocument doc = read_document(dir.path);
+  const ResourceRecord* stored_shader = find_resource(doc, shader_id);
+  ASSERT_NE(stored_shader, nullptr);
+  EXPECT_EQ(stored_shader->details.at("source").get<std::string>(),
+            "void main() {}");
+  const ResourceRecord* stored_program = find_resource(doc, program_id);
+  ASSERT_NE(stored_program, nullptr);
+  ASSERT_EQ(stored_program->details.at("shaders").size(), 1u);
+  EXPECT_EQ(stored_program->details.at("shaders")[0].at("resource").get<uint32_t>(),
+            shader_id);
+}
+
+
+TEST(GlesCaptureState, CopiesBufferSnapshotsIntoIndirectDrawArgs) {
+  TempDir dir;
+  GlesCaptureState state;
+  state.set_capture_directory(dir.path);
+  const uint32_t staging_id =
+      state.register_resource(0x50, make_resource("buffer", "staging"));
+  const uint32_t indirect_id =
+      state.register_resource(0x51, make_resource("buffer", "indirect"));
+  const uint32_t surface_id =
+      state.register_resource(0x52, make_resource("egl_surface", "surface"));
+  state.bind_buffer(0x8F37u, staging_id);  // GL_COPY_WRITE_BUFFER
+  std::vector<uint8_t> staging(20u, 0u);
+  auto put = [&staging](size_t index, uint32_t value) {
+    staging[index * 4u] = static_cast<uint8_t>(value & 0xFFu);
+    staging[index * 4u + 1u] = static_cast<uint8_t>((value >> 8) & 0xFFu);
+    staging[index * 4u + 2u] = static_cast<uint8_t>((value >> 16) & 0xFFu);
+    staging[index * 4u + 3u] = static_cast<uint8_t>((value >> 24) & 0xFFu);
+  };
+  put(0, 12u);  // index count
+  put(1, 4u);   // instance count
+  put(2, 0u);
+  put(3, 2u);
+  put(4, 1u);
+  state.record_buffer_data(0x8F37u, staging.data(), staging.size(), 0u, true);
+  state.bind_buffer(0x8F3Fu, indirect_id);  // GL_DRAW_INDIRECT_BUFFER
+  state.copy_buffer_data(0x8F37u, 0x8F3Fu, 0u, 0u, staging.size());
+  EXPECT_TRUE(state.has_indirect_buffer_snapshot());
+
+  ASSERT_TRUE(state.begin_capture(1u));
+  state.record_draw_elements_indirect("glDrawElementsIndirect",
+                                      kGlTriangles, kGlUnsignedShort, 0u);
+  state.record_present("eglSwapBuffers", surface_id, 0u);
+  const CaptureDocument doc = read_document(dir.path);
+  ASSERT_EQ(doc.events.size(), 2u);
+  const auto& details = doc.events[0].details;
+  EXPECT_TRUE(details.at("indirect_args_known").get<bool>());
+  EXPECT_EQ(details.at("index_count").get<int32_t>(), 12);
+  EXPECT_EQ(details.at("instance_count").get<int32_t>(), 4);
+  EXPECT_EQ(details.at("base_vertex").get<uint32_t>(), 2u);
+  EXPECT_EQ(details.at("base_instance").get<uint32_t>(), 1u);
+}
+
+TEST(GlesCaptureState, BaseVertexDrawsRecordBaseVertex) {
+  TempDir dir;
+  GlesCaptureState state;
+  state.set_capture_directory(dir.path);
+  const uint32_t surface_id =
+      state.register_resource(0x50, make_resource("egl_surface", "surface"));
+  ASSERT_TRUE(state.begin_capture(1u));
+  state.record_draw_elements("glDrawElementsBaseVertex", kGlTriangles, 6,
+                             kGlUnsignedShort, 0x1000u, 1, false, 12);
+  state.record_draw_elements("glDrawElementsInstancedBaseVertex", kGlTriangles,
+                             12, kGlUnsignedShort, 0x2000u, 3, true, 24);
+  state.record_present("eglSwapBuffers", surface_id, 0u);
+
+  const CaptureDocument doc = read_document(dir.path);
+  ASSERT_EQ(doc.events.size(), 3u);
+  const EventRecord& base = doc.events[0];
+  ASSERT_EQ(base.kind, "draw");
+  EXPECT_EQ(base.name, "glDrawElementsBaseVertex");
+  EXPECT_EQ(base.details.at("draw_kind").get<std::string>(), "elements");
+  EXPECT_TRUE(base.details.at("indexed").get<bool>());
+  EXPECT_FALSE(base.details.at("instanced").get<bool>());
+  EXPECT_EQ(base.details.at("index_count").get<int32_t>(), 6);
+  EXPECT_EQ(base.details.at("base_vertex").get<int32_t>(), 12);
+  EXPECT_EQ(base.details.at("instance_count").get<int32_t>(), 1);
+
+  const EventRecord& instanced = doc.events[1];
+  ASSERT_EQ(instanced.kind, "draw");
+  EXPECT_EQ(instanced.name, "glDrawElementsInstancedBaseVertex");
+  EXPECT_EQ(instanced.details.at("draw_kind").get<std::string>(),
+            "elements_instanced");
+  EXPECT_TRUE(instanced.details.at("instanced").get<bool>());
+  EXPECT_EQ(instanced.details.at("index_count").get<int32_t>(), 12);
+  EXPECT_EQ(instanced.details.at("base_vertex").get<int32_t>(), 24);
+  EXPECT_EQ(instanced.details.at("instance_count").get<int32_t>(), 3);
+}

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -59,6 +60,24 @@ std::string CommandFailureDetail(const AndroidCommandResult& result) {
     detail = "exit code " + std::to_string(result.exit_code);
   }
   return detail;
+}
+
+std::string LayerPackageForApk(const std::string& apk_path,
+                               const std::string& api) {
+  std::string name = std::filesystem::path(apk_path).filename().string();
+  std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) {
+    return static_cast<char>(std::tolower(ch));
+  });
+  if (name.find("gles") != std::string::npos) {
+    return "com.perfcattle.gleslayer";
+  }
+  if (name.find("gpulayer") != std::string::npos ||
+      name.find("vklayer") != std::string::npos ||
+      name.find("vulkan") != std::string::npos) {
+    return "com.perfcattle.gpulayer";
+  }
+  return api == "gles" ? "com.perfcattle.gleslayer"
+                       : "com.perfcattle.gpulayer";
 }
 
 bool WriteBinaryFile(const std::filesystem::path& path, const std::string& data,
@@ -450,7 +469,8 @@ AndroidProbeResult AndroidAdbController::Probe(const std::string& serial) {
 
 bool AndroidAdbController::InstallApk(const std::string& serial,
                                       const std::string& apk_path,
-                                      std::string* error, int timeout_ms) {
+                                      std::string* error, int timeout_ms,
+                                      const std::string& replace_package) {
   std::error_code ec;
   if (apk_path.empty() || !std::filesystem::is_regular_file(apk_path, ec)) {
     if (error != nullptr) {
@@ -458,10 +478,50 @@ bool AndroidAdbController::InstallApk(const std::string& serial,
     }
     return false;
   }
-  const AndroidCommandResult result =
-      Run(BuildInstallCommand(adb_, serial, apk_path), timeout_ms);
+  std::vector<std::string> install_command =
+      BuildInstallCommand(adb_, serial, apk_path);
+  if (!replace_package.empty()) {
+    // Android 11+ package visibility hides a separate layer package from the
+    // target unless the target declares <queries>; --force-queryable sets the
+    // package-level override used by the GPU debug layer lookup.
+    install_command.insert(install_command.end() - 1, "--force-queryable");
+  }
+  AndroidCommandResult result = Run(install_command, timeout_ms);
   if (!result.launched || result.timed_out || result.exit_code != 0 ||
       result.stdout_data.find("Success") == std::string::npos) {
+    const std::string first_detail = CommandFailureDetail(result);
+    std::string lower_detail = first_detail;
+    std::transform(lower_detail.begin(), lower_detail.end(),
+                   lower_detail.begin(), [](unsigned char ch) {
+                     return static_cast<char>(std::tolower(ch));
+                   });
+    const bool flag_rejected =
+        lower_detail.find("unknown option") != std::string::npos ||
+        lower_detail.find("unrecognized option") != std::string::npos;
+    if (!replace_package.empty() && flag_rejected) {
+      install_command = BuildInstallCommand(adb_, serial, apk_path);
+      result = Run(install_command, timeout_ms);
+    }
+  }
+  if (!result.launched || result.timed_out || result.exit_code != 0 ||
+      result.stdout_data.find("Success") == std::string::npos) {
+    const std::string detail = CommandFailureDetail(result);
+    const bool signature_mismatch =
+        detail.find("INSTALL_FAILED_UPDATE_INCOMPATIBLE") !=
+            std::string::npos ||
+        detail.find("signatures do not match") != std::string::npos;
+    if (signature_mismatch && !replace_package.empty()) {
+      const AndroidCommandResult uninstall =
+          Run({adb_, "-s", serial, "uninstall", replace_package}, timeout_ms);
+      if (uninstall.launched && !uninstall.timed_out &&
+          uninstall.exit_code == 0) {
+        result = Run(install_command, timeout_ms);
+        if (result.launched && !result.timed_out && result.exit_code == 0 &&
+            result.stdout_data.find("Success") != std::string::npos) {
+          return true;
+        }
+      }
+    }
     if (error != nullptr) {
       *error = "APK install failed for " + apk_path + ": " +
                CommandFailureDetail(result);
@@ -787,7 +847,9 @@ AndroidCaptureResult AndroidAdbController::Capture(
 
   std::string error;
   try {
-    if (!InstallApk(serial, options.layer_apk, &error, options.install_timeout_ms)) {
+    if (!InstallApk(serial, options.layer_apk, &error,
+                    options.install_timeout_ms,
+                    LayerPackageForApk(options.layer_apk, options.api))) {
       finish_with_cleanup(error);
       return result;
     }

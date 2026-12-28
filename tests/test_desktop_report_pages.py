@@ -850,7 +850,8 @@ def test_report_detail_page_renders_metadata_logs_captures_and_capture(tmp_path)
         scene,
         scene_dir,
         captures=[
-            {"name": "frame.frame-debugger.json", "size": 2048, "kind": "frame"}
+            {"name": "meta.json", "size": 64, "kind": "other"},
+            {"name": "frame.frame-debugger.json", "size": 2048, "kind": "frame"},
         ],
     )
     service = FakeReportService(tmp_path)
@@ -875,6 +876,7 @@ def test_report_detail_page_renders_metadata_logs_captures_and_capture(tmp_path)
         assert "FPS" in logs_text
         assert page.capture_list.count() == 1
         assert "frame.frame-debugger.json" in page.capture_list.item(0).text()
+        assert "meta.json" not in page.log_panel.text()
         assert _wait_until(lambda: page.capture_detail.kind == "frame")
         assert page.capture_detail.tables["events"].rowCount() == 4
 

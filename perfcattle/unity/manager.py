@@ -560,8 +560,13 @@ class UnityCapture(object):
                 result["warning"] = data["warning"]
             return result
 
-    def frame_debugger_capture(self, timeout=10, frames=1):
-        """Capture one or more Unity FrameDebugger frames into the staging directory."""
+    def frame_debugger_capture(self, timeout=10, frames=1, manage_pause=True, prefix=None):
+        """Capture one or more Unity FrameDebugger frames into the staging directory.
+
+        When ``manage_pause`` is False the caller owns the helper pause/step/
+        resume sequence (used by the strict unified capture transaction); this
+        method then only drives the FrameDebugger protocol.
+        """
         try:
             frames = int(frames)
         except (TypeError, ValueError):
@@ -585,7 +590,7 @@ class UnityCapture(object):
             pause = getattr(self.backend, "pause", None)
             resume = getattr(self.backend, "resume", None)
             step = getattr(self.backend, "step", None)
-            if callable(pause):
+            if manage_pause and callable(pause):
                 try:
                     paused = bool(pause())
                     if paused:
@@ -612,9 +617,20 @@ class UnityCapture(object):
                             # Give the player a moment to flush messages from
                             # the previous disable before enabling next time.
                             time.sleep(0.05)
-                    name = self._capture_name("frame_debugger")
                     try:
-                        data = self.backend.frame_debugger(name, timeout=timeout)
+                        if prefix:
+                            capture_name = (
+                                str(prefix)
+                                if index == 0
+                                else "{}_{}".format(prefix, index + 1)
+                            )
+                        else:
+                            capture_name = self._capture_name("frame_debugger")
+                        data = self._capture_frame_debugger_once(
+                            name=capture_name,
+                            timeout=timeout,
+                            captures=captures,
+                        )
                     except Exception as e:
                         logger.exception(e)
                         result = {"status": 0, "msg": str(e)}
@@ -622,30 +638,7 @@ class UnityCapture(object):
                             result["frames"] = len(captures)
                             result["captures"] = captures
                         return result
-                    self.files.append({"name": data["name"], "size": data["size"]})
-                    if data.get("json_name"):
-                        self.files.append(
-                            {"name": data["json_name"], "size": data["json_size"]}
-                        )
-                    for asset in data.get("assets") or []:
-                        self.files.append(asset)
-                    captures.append(
-                        {
-                            "file": data["file"],
-                            "name": data["name"],
-                            "size": data["size"],
-                            "json_file": data.get("json_file"),
-                            "json_name": data.get("json_name"),
-                            "json_size": data.get("json_size"),
-                            "messages": data.get("messages", 0),
-                            "event_count": data.get("event_count", 0),
-                            "detail_count": data.get("detail_count"),
-                            "details_complete": data.get("details_complete"),
-                            "assets": data.get("assets") or [],
-                            "preview": data.get("preview"),
-                            "warning": data.get("warning"),
-                        }
-                    )
+                    captures.append(data)
             finally:
                 if paused and callable(resume):
                     try:
@@ -691,6 +684,90 @@ class UnityCapture(object):
             if warnings:
                 result["warning"] = "; ".join(warnings)
             return result
+
+    def _capture_frame_debugger_once(self, *, name, timeout, captures):
+        data = self.backend.frame_debugger(name, timeout=timeout)
+        self.files.append({"name": data["name"], "size": data["size"]})
+        if data.get("json_name"):
+            self.files.append(
+                {"name": data["json_name"], "size": data["json_size"]}
+            )
+        for asset in data.get("assets") or []:
+            self.files.append(asset)
+        return {
+            "file": data["file"],
+            "name": data["name"],
+            "size": data["size"],
+            "json_file": data.get("json_file"),
+            "json_name": data.get("json_name"),
+            "json_size": data.get("json_size"),
+            "messages": data.get("messages", 0),
+            "event_count": data.get("event_count", 0),
+            "detail_count": data.get("detail_count"),
+            "details_complete": data.get("details_complete"),
+            "assets": data.get("assets") or [],
+            "preview": data.get("preview"),
+            "warning": data.get("warning"),
+        }
+
+    # ------------------------------------------- strict unified capture
+
+    def strict_helper_status(self):
+        """Return whether the live protocol backend can drive helper pause/step."""
+        with self.lock:
+            if not self.available or self.backend is None:
+                return {
+                    "available": False,
+                    "reason": self.last_error or "unity capture is not running",
+                }
+            if self.mode != "protocol":
+                return {
+                    "available": False,
+                    "reason": "strict unified capture requires the protocol backend",
+                }
+            backend = self.backend
+        for name in ("pause", "step", "resume"):
+            if not callable(getattr(backend, name, None)):
+                return {
+                    "available": False,
+                    "reason": "Unity Helper pause/step control is unavailable",
+                }
+        opener = getattr(backend, "_helper_open_channel", None)
+        if callable(opener):
+            try:
+                ok = bool(opener())
+            except Exception as exc:
+                return {"available": False, "reason": str(exc)}
+            if not ok:
+                return {
+                    "available": False,
+                    "reason": "PerfCattleCapture helper control channel is not available",
+                }
+        elif getattr(backend, "_helper_missing", False):
+            return {
+                "available": False,
+                "reason": "PerfCattleCapture helper is missing",
+            }
+        return {"available": True, "reason": ""}
+
+    def strict_pause(self, timeout=8):
+        backend = self._strict_backend()
+        return bool(backend.pause(timeout=timeout))
+
+    def strict_step(self, frames=1, timeout=8):
+        backend = self._strict_backend()
+        return bool(backend.step(frames, timeout=timeout))
+
+    def strict_resume(self, timeout=8):
+        backend = self._strict_backend()
+        return bool(backend.resume(timeout=timeout))
+
+    def _strict_backend(self):
+        with self.lock:
+            backend = self.backend
+            if backend is None or self.mode != "protocol":
+                raise RuntimeError("Unity protocol backend is not running")
+        return backend
 
     def apply_options(self, deep_profiling=None, areas=None):
         """在采集过程中修改 Deep Profiling / Profiler Modules。

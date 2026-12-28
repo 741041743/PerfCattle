@@ -1931,6 +1931,10 @@ def test_load_report_returns_metadata_logs_and_captures(tmp_path):
         json.dumps({"events": []}), encoding="utf-8"
     )
     (unity_dir / "memory_1.snap").write_bytes(b"snap-bytes")
+    (unity_dir / "meta.json").write_text(
+        json.dumps({"app": "com.example"}), encoding="utf-8"
+    )
+    (unity_dir / "profiler.raw").write_bytes(b"raw-data")
     service, _, _, _ = make_service(tmp_path, store=_real_store(report_dir))
 
     data = service.load_report("scene_a")
@@ -1950,6 +1954,23 @@ def test_load_report_returns_metadata_logs_and_captures(tmp_path):
     }
     assert all(item["size"] > 0 for item in data.captures)
     assert data.time_range == {"min": 0.0, "max": 1.0}
+
+
+def test_load_report_ignores_unity_metadata_and_raw_files(tmp_path):
+    report_dir = tmp_path / "report"
+    scene_dir = _write_scene(report_dir, "scene_unity_files")
+    unity_dir = scene_dir / "unity"
+    unity_dir.mkdir()
+    (unity_dir / "meta.json").write_text(
+        json.dumps({"app": "com.example"}), encoding="utf-8"
+    )
+    (unity_dir / "profiler.raw").write_bytes(b"raw-data")
+    (unity_dir / "preview.png").write_bytes(b"png")
+    service, _, _, _ = make_service(tmp_path, store=_real_store(report_dir))
+
+    data = service.load_report("scene_unity_files")
+
+    assert data.captures == []
 
 
 @pytest.mark.parametrize(
@@ -2491,3 +2512,126 @@ def test_import_application_without_flask():
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_start_apm_refreshes_stale_android_pid_before_sampling(
+    tmp_path, fake_collectors
+):
+    devices = FakeDevices()
+    devices.device_id = "device-1"
+    devices.processes = {
+        ("device-1", "com.example.app"): ["456:com.example.app"]
+    }
+    service, _, _, _ = make_service(tmp_path, devices=devices)
+    seen = threading.Event()
+
+    def on_event(event):
+        if event.kind == "metric" and event.payload.get("metric") == "cpu":
+            seen.set()
+
+    service.subscribe(on_event)
+    options = CaptureOptions(
+        platform="Android",
+        device="Pixel(Pixel 8)",
+        package="com.example.app",
+        process="123:com.example.app",
+        interval=0.02,
+        metrics={"cpu": True},
+        baselines=False,
+    )
+    session = service.start_apm(options)
+    try:
+        assert wait_for(seen.is_set)
+        assert session.process == "456:com.example.app"
+        assert session.pid == "456"
+        assert FakeCPU.last_kwargs["pid"] == "456"
+        assert FakeCPU.last_kwargs["processName"] == "com.example.app"
+    finally:
+        service.stop_apm()
+
+
+def test_start_apm_publishes_fallback_metric_when_collector_fails(
+    tmp_path, fake_collectors
+):
+    service, _, _, _ = make_service(tmp_path)
+    fallback = {}
+    error_seen = threading.Event()
+
+    def on_event(event):
+        if event.kind == "error" and event.payload.get("metric") == "memory":
+            error_seen.set()
+        if event.kind == "metric" and event.payload.get("metric") == "memory":
+            fallback.update(event.payload.get("values") or {})
+
+    service.subscribe(on_event)
+    FakeMemory.error = RuntimeError("memory sampler exploded")
+    options = CaptureOptions(
+        platform="Android",
+        device="Pixel(Pixel 8)",
+        package="com.example.app",
+        interval=0.02,
+        metrics={"memory": True},
+        baselines=False,
+    )
+    service.start_apm(options)
+    try:
+        assert wait_for(lambda: error_seen.is_set() and "status" in fallback)
+        assert fallback["totalPass"] is None
+        assert fallback["swapPass"] is None
+        assert fallback["status"] == "unavailable"
+        assert "memory sampler exploded" in fallback["error"]
+        assert service.is_running is True
+    finally:
+        FakeMemory.error = None
+        service.stop_apm()
+
+
+def test_slow_metric_does_not_block_other_metrics(
+    tmp_path, fake_collectors, monkeypatch
+):
+    class SlowCPU(FakeCPU):
+        release = threading.Event()
+
+        @classmethod
+        def getObject(cls, *args, **kwargs):
+            cls.last_kwargs = kwargs
+            return cls()
+
+        def getCpuRate(self, noLog=False, unified=False):
+            type(self).release.wait(5)
+            return type(self).rate
+
+    monkeypatch.setattr(service_module, "CPU", SlowCPU)
+    service, _, _, _ = make_service(tmp_path)
+    seen = {}
+    memory_seen = threading.Event()
+    cpu_seen = threading.Event()
+
+    def on_event(event):
+        if event.kind != "metric":
+            return
+        name = event.payload.get("metric")
+        seen[name] = event.payload.get("values")
+        if name == "memory":
+            memory_seen.set()
+        if name == "cpu":
+            cpu_seen.set()
+
+    service.subscribe(on_event)
+    options = CaptureOptions(
+        platform="Android",
+        device="Pixel(Pixel 8)",
+        package="com.example.app",
+        interval=0.02,
+        metrics={"cpu": True, "memory": True},
+        baselines=False,
+    )
+    service.start_apm(options)
+    try:
+        assert wait_for(memory_seen.is_set)
+        assert not cpu_seen.is_set()
+        SlowCPU.release.set()
+        assert wait_for(cpu_seen.is_set)
+    finally:
+        SlowCPU.release.set()
+        service.stop_apm()

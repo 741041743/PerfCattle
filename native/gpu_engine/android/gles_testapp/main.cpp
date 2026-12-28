@@ -322,6 +322,20 @@ bool initialize_gles(GlesState& state, ANativeWindow* window) {
                       vendor != nullptr ? vendor : "",
                       renderer != nullptr ? renderer : "",
                       version != nullptr ? version : "");
+  {
+    // Surface the extension list so device-support questions (e.g. whether
+    // GL_EXT_disjoint_timer_query is available for per-draw GPU timing) can
+    // be answered directly from logcat.
+    const char* extensions =
+        reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    if (extensions != nullptr) {
+      std::string list(extensions);
+      for (size_t offset = 0; offset < list.size(); offset += 900) {
+        __android_log_print(ANDROID_LOG_INFO, kLogTag, "GLES extensions[%zu]: %s",
+                            offset, list.substr(offset, 900).c_str());
+      }
+    }
+  }
 
   if (!create_program(state)) {
     return false;

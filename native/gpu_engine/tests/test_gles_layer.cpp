@@ -72,6 +72,16 @@ std::atomic<int> g_fake_get_error_calls{0};
 std::atomic<int> g_fake_pixel_storei_calls{0};
 std::atomic<int> g_fake_bind_framebuffer_calls{0};
 std::atomic<int> g_fake_bind_buffer_calls{0};
+std::atomic<int> g_fake_draw_indirect_calls{0};
+std::atomic<int> g_fake_buffer_data_calls{0};
+std::atomic<int> g_fake_begin_query_calls{0};
+std::atomic<int> g_fake_end_query_calls{0};
+std::atomic<int> g_fake_gen_queries_calls{0};
+std::atomic<int> g_fake_get_query_object_calls{0};
+std::string g_gl_extensions;
+GLuint g_stub_next_query_id = 900000u;
+bool g_timer_result_available = true;
+GLuint g_timer_result_value = 12345u;
 std::atomic<bool> g_gl_string_available{false};
 std::atomic<bool> g_slow_gl_string{false};
 std::atomic<bool> g_throw_cancel_property_read{false};
@@ -112,6 +122,8 @@ void clear_props() {
   g_stub_props.clear();
 }
 
+const GLubyte* stub_extensions_string();
+
 const GLubyte* fake_glGetString(GLenum name) {
   g_fake_get_string_calls.fetch_add(1);
   if (g_slow_gl_string.load()) {
@@ -127,6 +139,10 @@ const GLubyte* fake_glGetString(GLenum name) {
       return reinterpret_cast<const GLubyte*>("FakeRenderer");
     case GL_VERSION:
       return reinterpret_cast<const GLubyte*>("FakeVersion");
+    case GL_EXTENSIONS:
+      return g_gl_extensions.empty()
+                 ? nullptr
+                 : stub_extensions_string();
     default:
       return nullptr;
   }
@@ -285,6 +301,10 @@ void fake_glPixelStorei(GLenum pname, GLint param) {
 
 void fake_glBindBuffer(GLenum target, GLuint buffer) {
   g_fake_bind_buffer_calls.fetch_add(1);
+  if (target == 0x8F3Fu || target == 0x8892u) {
+    (void)buffer;
+    return;
+  }
   if (target == GL_PIXEL_PACK_BUFFER) {
     if (!g_fake_gl_state.gles3) {
       g_fake_gl_state.pending_error = GL_INVALID_ENUM;
@@ -295,6 +315,72 @@ void fake_glBindBuffer(GLenum target, GLuint buffer) {
   }
   g_fake_gl_state.pending_error = GL_INVALID_ENUM;
 }
+
+const GLubyte* stub_extensions_string() {
+  return reinterpret_cast<const GLubyte*>(g_gl_extensions.c_str());
+}
+
+void fake_glGenQueries(GLsizei n, GLuint* ids) {
+  g_fake_gen_queries_calls.fetch_add(1);
+  if (ids == nullptr || n <= 0) {
+    return;
+  }
+  for (GLsizei i = 0; i < n; ++i) {
+    ids[i] = g_stub_next_query_id++;
+  }
+}
+
+void fake_glDeleteQueries(GLsizei, const GLuint*) {}
+
+void fake_glBeginQuery(GLenum target, GLuint) {
+  g_fake_begin_query_calls.fetch_add(1);
+  (void)target;
+}
+
+void fake_glEndQuery(GLenum target) {
+  g_fake_end_query_calls.fetch_add(1);
+  (void)target;
+}
+
+void fake_glGetQueryObjectuiv(GLuint, GLenum pname, GLuint* params) {
+  g_fake_get_query_object_calls.fetch_add(1);
+  if (params == nullptr) {
+    return;
+  }
+  if (pname == GL_QUERY_RESULT_AVAILABLE) {
+    *params = g_timer_result_available ? 1u : 0u;
+    return;
+  }
+  if (pname == GL_QUERY_RESULT) {
+    *params = g_timer_result_value;
+    return;
+  }
+  *params = 0u;
+}
+
+GLuint fake_glCreateShader(GLenum) { return 7u; }
+void fake_glShaderSource(GLuint, GLsizei, const GLchar* const*,
+                         const GLint*) {}
+void fake_glAttachShader(GLuint, GLuint) {}
+void fake_glLinkProgram(GLuint) {}
+void fake_glUseProgram(GLuint) {}
+void fake_glEnable(GLenum) {}
+void fake_glDisable(GLenum) {}
+void fake_glBlendFunc(GLenum, GLenum) {}
+void fake_glDepthMask(GLboolean) {}
+void fake_glDepthFunc(GLenum) {}
+void fake_glBufferData(GLenum, GLsizeiptr, const void*, GLenum) {
+  g_fake_buffer_data_calls.fetch_add(1);
+}
+void fake_glDrawElementsIndirect(GLenum, GLenum, const void*) {
+  g_fake_draw_indirect_calls.fetch_add(1);
+}
+void fake_glDrawElements(GLenum, GLsizei, GLenum, const void*) {}
+void fake_glDrawElementsBaseVertex(GLenum, GLsizei, GLenum, const void*,
+                                   GLint) {}
+void fake_glDrawElementsInstancedBaseVertex(GLenum, GLsizei, GLenum,
+                                            const void*, GLsizei, GLint) {}
+void fake_glDrawArrays(GLenum, GLint, GLsizei) {}
 
 void fake_glBindFramebuffer(GLenum target, GLuint framebuffer) {
   g_fake_bind_framebuffer_calls.fetch_add(1);
@@ -406,12 +492,18 @@ struct TempDir {
 struct LayerEnv {
   TempDir dir;
 
-  explicit LayerEnv(uint32_t frames = 1u, bool wait_trigger = false) {
+  explicit LayerEnv(uint32_t frames = 1u, bool wait_trigger = false,
+                    bool gpu_timing = false) {
     PerfCattleGlesLayer_ResetForTesting();
     {
       std::lock_guard<std::mutex> lock(g_stub_mutex);
       g_stub_logs.clear();
       g_stub_props.clear();
+    }
+    // Latched properties (capture_dir/frames/wait_trigger/gpu_timing) must be
+    // set before AndroidGLESLayer_Initialize runs ensure_configured below.
+    if (gpu_timing) {
+      set_prop("debug.perfcattle.gpu_timing", "1");
     }
     g_fake_clear_calls.store(0);
     g_fake_get_string_calls.store(0);
@@ -425,6 +517,16 @@ struct LayerEnv {
     g_fake_pixel_storei_calls.store(0);
     g_fake_bind_framebuffer_calls.store(0);
     g_fake_bind_buffer_calls.store(0);
+    g_fake_draw_indirect_calls.store(0);
+    g_fake_buffer_data_calls.store(0);
+    g_fake_begin_query_calls.store(0);
+    g_fake_end_query_calls.store(0);
+    g_fake_gen_queries_calls.store(0);
+    g_fake_get_query_object_calls.store(0);
+    g_gl_extensions.clear();
+    g_stub_next_query_id = 900000u;
+    g_timer_result_available = true;
+    g_timer_result_value = 12345u;
     g_gl_string_available.store(false);
     g_slow_gl_string.store(false);
     g_throw_cancel_property_read.store(false);
@@ -478,7 +580,12 @@ const char* const kInterceptedNames[] = {
     "glClear", "glClearColor", "glClearDepthf", "glClearStencil",
     "glViewport", "glUseProgram", "glBindBuffer", "glBindFramebuffer",
     "glDrawArrays", "glDrawElements", "glDrawArraysInstanced",
-    "glDrawElementsInstanced", "eglCreateWindowSurface", "eglCreateContext",
+    "glDrawElementsInstanced", "glDrawElementsBaseVertex",
+    "glDrawElementsBaseVertexEXT", "glDrawElementsBaseVertexOES",
+    "glDrawElementsInstancedBaseVertex",
+    "glDrawElementsInstancedBaseVertexEXT",
+    "glDrawElementsInstancedBaseVertexOES", "eglCreateWindowSurface",
+    "eglCreateContext",
     "eglMakeCurrent", "eglSwapBuffers", "eglSwapBuffersWithDamageKHR",
 };
 
@@ -1324,4 +1431,316 @@ TEST(GlesLayer, PresentBoundaryExceptionIsContainedAndLatchesFailure) {
   EXPECT_TRUE(has_failure_log);
 }
 
+
+void register_timing_procs() {
+  AndroidGLESLayer_GetProcAddress("glGenQueries",
+                                  reinterpret_cast<void*>(&fake_glGenQueries));
+  AndroidGLESLayer_GetProcAddress(
+      "glDeleteQueries", reinterpret_cast<void*>(&fake_glDeleteQueries));
+  AndroidGLESLayer_GetProcAddress("glBeginQuery",
+                                  reinterpret_cast<void*>(&fake_glBeginQuery));
+  AndroidGLESLayer_GetProcAddress("glEndQuery",
+                                  reinterpret_cast<void*>(&fake_glEndQuery));
+  AndroidGLESLayer_GetProcAddress(
+      "glGetQueryObjectuiv", reinterpret_cast<void*>(&fake_glGetQueryObjectuiv));
+}
+
+TEST(GlesLayer, GpuTimingCapturesPerDrawNanoseconds) {
+  LayerEnv env(1u, false, true);
+  g_gl_string_available.store(true);
+  g_gl_extensions = "GL_ARB_x GL_EXT_disjoint_timer_query GL_KHR_debug";
+  register_timing_procs();
+  auto clear = wrapper_for("glClear", &fake_glClear);
+  auto draw = wrapper_for("glDrawElements", &fake_glDrawElements);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  auto make_current = wrapper_for("eglMakeCurrent", &fake_eglMakeCurrent);
+  ASSERT_NE(clear, nullptr);
+  ASSERT_NE(draw, nullptr);
+  ASSERT_NE(swap, nullptr);
+  ASSERT_NE(make_current, nullptr);
+  ASSERT_NE(AndroidGLESLayer_GetProcAddress(
+                "glGetString", reinterpret_cast<void*>(&fake_glGetString)),
+            nullptr);
+
+  const EGLDisplay display = reinterpret_cast<EGLDisplay>(1);
+  const EGLSurface surface = reinterpret_cast<EGLSurface>(2);
+  const EGLContext context = reinterpret_cast<EGLContext>(3);
+  ASSERT_EQ(make_current(display, surface, surface, context), EGL_TRUE);
+
+  clear(GL_COLOR_BUFFER_BIT);
+  draw(0x0004u, 6u, 0x1403u, reinterpret_cast<const void*>(0u));
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+
+  ASSERT_TRUE(fs::exists(env.dir.path / "capture.json"));
+  const CaptureDocument document = read_document(env.dir.path);
+  EXPECT_TRUE(document.complete);
+  // draw at index 1, clear at 0, timings after them, present last.
+  const EventRecord* draw_event = nullptr;
+  for (const EventRecord& event : document.events) {
+    if (event.kind == "draw") draw_event = &event;
+  }
+  ASSERT_NE(draw_event, nullptr);
+  const uint32_t draw_index = draw_event->index;
+  const EventRecord* timings = nullptr;
+  for (const EventRecord& event : document.events) {
+    if (event.kind == "gpu_timings") timings = &event;
+  }
+  ASSERT_NE(timings, nullptr) << "missing gpu_timings event; query begins="
+      << g_fake_begin_query_calls.load()
+      << " ends=" << g_fake_end_query_calls.load()
+      << " getobj=" << g_fake_get_query_object_calls.load()
+      << " events=" << document.events.size();
+  EXPECT_EQ(timings->details.at("frame").get<uint32_t>(), 0u);
+  EXPECT_EQ(timings->details.at("frame_gpu_time_ns").get<uint64_t>(),
+            12345u);
+  ASSERT_EQ(timings->details.at("results").size(), 1u);
+  EXPECT_EQ(timings->details.at("results")[0][0].get<uint32_t>(), draw_index);
+  EXPECT_EQ(timings->details.at("results")[0][1].get<uint64_t>(), 12345u);
+  // One begin per timed draw only (the app made none itself).
+  EXPECT_EQ(g_fake_begin_query_calls.load(), 1);
+  EXPECT_EQ(g_fake_end_query_calls.load(), 1);
+  EXPECT_GE(g_fake_get_query_object_calls.load(), 2);
+}
+
+TEST(GlesLayer, GpuTimingSkippedWhileAppTimerQueryOpen) {
+  LayerEnv env(1u, false, true);
+  g_gl_string_available.store(true);
+  g_gl_extensions = "GL_EXT_disjoint_timer_query";
+  register_timing_procs();
+  auto clear = wrapper_for("glClear", &fake_glClear);
+  auto begin_query = wrapper_for("glBeginQuery", &fake_glBeginQuery);
+  auto end_query = wrapper_for("glEndQuery", &fake_glEndQuery);
+  auto draw = wrapper_for("glDrawElements", &fake_glDrawElements);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  auto make_current = wrapper_for("eglMakeCurrent", &fake_eglMakeCurrent);
+  ASSERT_NE(AndroidGLESLayer_GetProcAddress(
+                "glGetString", reinterpret_cast<void*>(&fake_glGetString)),
+            nullptr);
+  const EGLDisplay display = reinterpret_cast<EGLDisplay>(1);
+  const EGLSurface surface = reinterpret_cast<EGLSurface>(2);
+  const EGLContext context = reinterpret_cast<EGLContext>(3);
+  ASSERT_EQ(make_current(display, surface, surface, context), EGL_TRUE);
+
+  clear(GL_COLOR_BUFFER_BIT);
+  // App opens its own TIME_ELAPSED query; ours must not nest.
+  begin_query(GL_TIME_ELAPSED, 555u);
+  draw(0x0004u, 6u, 0x1403u, reinterpret_cast<const void*>(0u));
+  end_query(GL_TIME_ELAPSED);
+  ASSERT_EQ(swap(display, surface), EGL_TRUE);
+
+  const CaptureDocument document = read_document(env.dir.path);
+  EXPECT_TRUE(document.complete);
+  for (const EventRecord& event : document.events) {
+    EXPECT_NE(event.kind, "gpu_timings")
+        << "timing must be skipped while the app query is open";
+  }
+  // Only the app's begin: the layer must not have begun its own query.
+  EXPECT_EQ(g_fake_begin_query_calls.load(), 1);
+}
+
+TEST(GlesLayer, GpuTimingDisabledWithoutPropertyOrExtension) {
+  // Gate off via property: no query calls even with the extension present.
+  {
+    LayerEnv env(1u);
+    g_gl_extensions = "GL_EXT_disjoint_timer_query";
+    register_timing_procs();
+    auto clear = wrapper_for("glClear", &fake_glClear);
+    auto draw = wrapper_for("glDrawElements", &fake_glDrawElements);
+    auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+    auto make_current = wrapper_for("eglMakeCurrent", &fake_eglMakeCurrent);
+    ASSERT_NE(AndroidGLESLayer_GetProcAddress(
+                  "glGetString", reinterpret_cast<void*>(&fake_glGetString)),
+              nullptr);
+    const EGLDisplay display = reinterpret_cast<EGLDisplay>(1);
+    const EGLSurface surface = reinterpret_cast<EGLSurface>(2);
+    const EGLContext context = reinterpret_cast<EGLContext>(3);
+    ASSERT_EQ(make_current(display, surface, surface, context), EGL_TRUE);
+    clear(GL_COLOR_BUFFER_BIT);
+    draw(0x0004u, 6u, 0x1403u, reinterpret_cast<const void*>(0u));
+    ASSERT_EQ(swap(display, surface), EGL_TRUE);
+    const CaptureDocument document = read_document(env.dir.path);
+    for (const EventRecord& event : document.events) {
+      EXPECT_NE(event.kind, "gpu_timings");
+    }
+    EXPECT_EQ(g_fake_begin_query_calls.load(), 0);
+  }
+  // Gate off via missing extension: property on but driver lacks it.
+  {
+    LayerEnv env(1u, false, true);
+  g_gl_string_available.store(true);
+    g_gl_extensions.clear();
+    register_timing_procs();
+    auto clear = wrapper_for("glClear", &fake_glClear);
+    auto draw = wrapper_for("glDrawElements", &fake_glDrawElements);
+    auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+    auto make_current = wrapper_for("eglMakeCurrent", &fake_eglMakeCurrent);
+    ASSERT_NE(AndroidGLESLayer_GetProcAddress(
+                  "glGetString", reinterpret_cast<void*>(&fake_glGetString)),
+              nullptr);
+    const EGLDisplay display = reinterpret_cast<EGLDisplay>(1);
+    const EGLSurface surface = reinterpret_cast<EGLSurface>(2);
+    const EGLContext context = reinterpret_cast<EGLContext>(3);
+    ASSERT_EQ(make_current(display, surface, surface, context), EGL_TRUE);
+    clear(GL_COLOR_BUFFER_BIT);
+    draw(0x0004u, 6u, 0x1403u, reinterpret_cast<const void*>(0u));
+    ASSERT_EQ(swap(display, surface), EGL_TRUE);
+    const CaptureDocument document = read_document(env.dir.path);
+    for (const EventRecord& event : document.events) {
+      EXPECT_NE(event.kind, "gpu_timings");
+    }
+    EXPECT_EQ(g_fake_begin_query_calls.load(), 0);
+  }
+}
+
+TEST(GlesLayer, CapturesIndirectDrawsRenderStateAndShaderSources) {
+  LayerEnv env(1u);
+  auto create_shader = wrapper_for("glCreateShader", &fake_glCreateShader);
+  auto shader_source = wrapper_for("glShaderSource", &fake_glShaderSource);
+  auto attach_shader = wrapper_for("glAttachShader", &fake_glAttachShader);
+  auto link_program = wrapper_for("glLinkProgram", &fake_glLinkProgram);
+  auto use_program = wrapper_for("glUseProgram", &fake_glUseProgram);
+  auto enable = wrapper_for("glEnable", &fake_glEnable);
+  auto blend_func = wrapper_for("glBlendFunc", &fake_glBlendFunc);
+  auto depth_mask = wrapper_for("glDepthMask", &fake_glDepthMask);
+  auto depth_func = wrapper_for("glDepthFunc", &fake_glDepthFunc);
+  auto bind_buffer = wrapper_for("glBindBuffer", &fake_glBindBuffer);
+  auto buffer_data = wrapper_for("glBufferData", &fake_glBufferData);
+  auto draw_indirect =
+      wrapper_for("glDrawElementsIndirect", &fake_glDrawElementsIndirect);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  ASSERT_NE(create_shader, nullptr);
+  ASSERT_NE(shader_source, nullptr);
+  ASSERT_NE(attach_shader, nullptr);
+  ASSERT_NE(link_program, nullptr);
+  ASSERT_NE(use_program, nullptr);
+  ASSERT_NE(enable, nullptr);
+  ASSERT_NE(blend_func, nullptr);
+  ASSERT_NE(depth_mask, nullptr);
+  ASSERT_NE(depth_func, nullptr);
+  ASSERT_NE(bind_buffer, nullptr);
+  ASSERT_NE(buffer_data, nullptr);
+  ASSERT_NE(draw_indirect, nullptr);
+  ASSERT_NE(swap, nullptr);
+
+  GLuint shader = create_shader(0x8B31u);  // GL_VERTEX_SHADER
+  ASSERT_EQ(shader, 7u);
+  const GLchar* source = "#version 300 es void main() { gl_Position = vec4(0.0); }";
+  shader_source(shader, 1, &source, nullptr);
+  attach_shader(9u, shader);
+  link_program(9u);
+
+  enable(0x0BE2u);  // GL_BLEND
+  blend_func(0x0302u, 0x0303u);  // SRC_ALPHA, ONE_MINUS_SRC_ALPHA
+  depth_mask(0);
+  depth_func(0x0203u);  // GL_LEQUAL
+  bind_buffer(0x8F3Fu, 55u);  // GL_DRAW_INDIRECT_BUFFER
+  const GLuint args[5] = {3u, 2u, 0u, 0u, 1u};
+  buffer_data(0x8F3Fu, sizeof(args), args, 0x88E4u);
+  use_program(9u);
+  draw_indirect(0x0004u, 0x1403u, reinterpret_cast<const void*>(0u));
+  ASSERT_EQ(swap(reinterpret_cast<EGLDisplay>(1),
+                 reinterpret_cast<EGLSurface>(2)),
+            EGL_TRUE);
+
+  ASSERT_TRUE(fs::exists(env.dir.path / "capture.json"));
+  const CaptureDocument document = read_document(env.dir.path);
+  EXPECT_TRUE(document.complete);
+  EXPECT_EQ(g_fake_draw_indirect_calls.load(), 1);
+  EXPECT_EQ(g_fake_buffer_data_calls.load(), 1);
+
+  const EventRecord* draw = nullptr;
+  for (const EventRecord& event : document.events) {
+    if (event.name == "glDrawElementsIndirect") draw = &event;
+  }
+  ASSERT_NE(draw, nullptr);
+  EXPECT_EQ(draw->details.at("draw_kind").get<std::string>(),
+            "elements_indirect");
+  EXPECT_TRUE(draw->details.at("indirect_args_known").get<bool>());
+  EXPECT_EQ(draw->details.at("index_count").get<int32_t>(), 3);
+  EXPECT_EQ(draw->details.at("instance_count").get<int32_t>(), 2);
+  EXPECT_EQ(draw->details.at("base_instance").get<uint32_t>(), 1u);
+  const auto& rs = draw->details.at("render_state");
+  EXPECT_TRUE(rs.at("blend").get<bool>());
+  EXPECT_EQ(rs.at("blend_src_rgb").get<std::string>(), "GL_SRC_ALPHA");
+  EXPECT_EQ(rs.at("depth_func").get<std::string>(), "GL_LEQUAL");
+  EXPECT_FALSE(rs.at("depth_mask").get<bool>());
+
+  bool has_shader_source = false;
+  bool has_program_link = false;
+  for (const auto& resource : document.resources) {
+    if (resource.kind == "shader" &&
+        resource.details.value("source", "") ==
+            "#version 300 es void main() { gl_Position = vec4(0.0); }") {
+      has_shader_source = true;
+    }
+    if (resource.kind == "program" &&
+        resource.details.contains("shaders") &&
+        resource.details.at("shaders").size() == 1) {
+      has_program_link = true;
+    }
+  }
+  EXPECT_TRUE(has_shader_source);
+  EXPECT_TRUE(has_program_link);
+}
+
 }  // namespace
+
+
+TEST(GlesLayer, CapturesBaseVertexDraws) {
+  LayerEnv env(1u);
+  auto clear = wrapper_for("glClear", &fake_glClear);
+  auto draw_base =
+      wrapper_for("glDrawElementsBaseVertex", &fake_glDrawElementsBaseVertex);
+  auto draw_inst_base = wrapper_for(
+      "glDrawElementsInstancedBaseVertex",
+      &fake_glDrawElementsInstancedBaseVertex);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  ASSERT_NE(clear, nullptr);
+  ASSERT_NE(draw_base, nullptr);
+  ASSERT_NE(draw_inst_base, nullptr);
+  ASSERT_NE(swap, nullptr);
+  // Extension-suffixed entry points are wrapped as well.
+  EXPECT_NE(AndroidGLESLayer_GetProcAddress(
+                "glDrawElementsBaseVertexEXT",
+                reinterpret_cast<void*>(&fake_glDrawElementsBaseVertex)),
+            nullptr);
+  EXPECT_NE(AndroidGLESLayer_GetProcAddress(
+                "glDrawElementsBaseVertexOES",
+                reinterpret_cast<void*>(&fake_glDrawElementsBaseVertex)),
+            nullptr);
+  EXPECT_NE(AndroidGLESLayer_GetProcAddress(
+                "glDrawElementsInstancedBaseVertexEXT",
+                reinterpret_cast<void*>(&fake_glDrawElementsInstancedBaseVertex)),
+            nullptr);
+  EXPECT_NE(AndroidGLESLayer_GetProcAddress(
+                "glDrawElementsInstancedBaseVertexOES",
+                reinterpret_cast<void*>(&fake_glDrawElementsInstancedBaseVertex)),
+            nullptr);
+
+  clear(GL_COLOR_BUFFER_BIT);
+  draw_base(0x0004u, 6u, 0x1403u, reinterpret_cast<const void*>(0u), 12);
+  draw_inst_base(0x0004u, 12u, 0x1403u, reinterpret_cast<const void*>(0x10),
+                 3, 24);
+  ASSERT_EQ(swap(reinterpret_cast<EGLDisplay>(1),
+                 reinterpret_cast<EGLSurface>(2)),
+            EGL_TRUE);
+
+  ASSERT_TRUE(fs::exists(env.dir.path / "capture.json"));
+  const CaptureDocument document = read_document(env.dir.path);
+  EXPECT_TRUE(document.complete);
+  const EventRecord* base = nullptr;
+  const EventRecord* instanced = nullptr;
+  for (const EventRecord& event : document.events) {
+    if (event.name == "glDrawElementsBaseVertex") base = &event;
+    if (event.name == "glDrawElementsInstancedBaseVertex") instanced = &event;
+  }
+  ASSERT_NE(base, nullptr);
+  ASSERT_NE(instanced, nullptr);
+  EXPECT_EQ(base->details.at("index_count").get<int32_t>(), 6);
+  EXPECT_EQ(base->details.at("base_vertex").get<int32_t>(), 12);
+  EXPECT_FALSE(base->details.at("instanced").get<bool>());
+  EXPECT_EQ(instanced->details.at("index_count").get<int32_t>(), 12);
+  EXPECT_EQ(instanced->details.at("base_vertex").get<int32_t>(), 24);
+  EXPECT_EQ(instanced->details.at("instance_count").get<int32_t>(), 3);
+  EXPECT_TRUE(instanced->details.at("instanced").get<bool>());
+}

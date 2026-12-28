@@ -2,11 +2,14 @@
 #define PERFCATTLE_GPU_TEST_STUB_GLES2_GL2_H
 
 typedef unsigned char GLubyte;
+typedef char GLchar;
 typedef unsigned int GLenum;
 typedef unsigned int GLbitfield;
 typedef float GLfloat;
 typedef int GLint;
 typedef int GLsizei;
+typedef long GLsizeiptr;
+typedef long GLintptr;
 typedef unsigned int GLuint;
 typedef unsigned char GLboolean;
 
@@ -19,6 +22,10 @@ typedef unsigned char GLboolean;
 #define GL_VENDOR 0x1F00
 #define GL_RENDERER 0x1F01
 #define GL_VERSION 0x1F02
+#define GL_EXTENSIONS 0x1F03
+#define GL_TIME_ELAPSED 0x88BF
+#define GL_QUERY_RESULT 0x8866
+#define GL_QUERY_RESULT_AVAILABLE 0x8867
 #define GL_COLOR_BUFFER_BIT 0x00004000
 #define GL_RGBA 0x1908
 #define GL_UNSIGNED_BYTE 0x1401

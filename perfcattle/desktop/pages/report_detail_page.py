@@ -45,6 +45,7 @@ _CAPTURE_KIND_TITLES = {
     "frame": "帧调试器",
     "memory": "内存快照",
     "gpu": "GPU 抓帧",
+    "unified": "综合帧",
     "other": "其他",
 }
 
@@ -374,6 +375,8 @@ class ReportDetailPage(QWidget):
                 if not name:
                     continue
                 kind = str(_field(entry, "kind", "") or "other")
+                if kind not in ("frame", "memory", "gpu", "unified"):
+                    continue
                 size = _field(entry, "size", None)
                 kind_title = i18n.translate_text(
                     _CAPTURE_KIND_TITLES.get(kind, kind)

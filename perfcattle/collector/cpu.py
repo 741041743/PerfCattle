@@ -82,11 +82,19 @@ class CPU(ReusableCollector):
             return False
         devices = devices or self._get_devices()
         process_list = devices.getPid(
-            pkgName=self._pid_lookup_name(), deviceId=self.deviceId
+            pkgName=self._pid_lookup_name(), deviceId=self.deviceId, fast=True
         )
         if not process_list:
             return False
-        self.pid = process_list[0].split(":")[0]
+        new_pid = process_list[0].split(":")[0]
+        if self.pid and self.pid != new_pid:
+            # New process image: the previous /proc delta belongs to a dead
+            # process and must not be compared with the restarted one.
+            self._last_cpu_sample = None
+            self._last_core_cpu_sample = None
+            self._last_cpu_rate = None
+            self._last_core_cpu_rate = None
+        self.pid = new_pid
         return True
 
     def _read_cpu_stat_lines(self):
@@ -151,18 +159,33 @@ class CPU(ReusableCollector):
             raise ValueError("invalid process cpu stat output")
 
     def getprocessCpuStat(self):
-        """获取某一时刻进程的 CPU 使用量"""
+        """获取某一时刻进程的 CPU 使用量。
+
+        应用在采集前被重启（例如 Android GPU 抓帧）后，保存的 PID 会失效。
+        ``adb_shell(strict=True)`` 对 ``cat /proc/<pid>/stat`` 的失败会直接抛错，
+        所以这里必须捕获读取异常并重新解析当前进程 PID 后再重试，不能只依赖
+        空输出解析失败。
+        """
+        last_error = None
         for attempt in range(2):
             cmd = "cat /proc/{}/stat".format(self.pid)
-            result = adb_shell(adb,
-                cmd=cmd, deviceId=self.deviceId, timeout=self.ADB_TIMEOUT
-            )
+            try:
+                result = adb_shell(adb,
+                    cmd=cmd, deviceId=self.deviceId, timeout=self.ADB_TIMEOUT
+                )
+            except Exception as exc:
+                result = ""
+                last_error = exc
             try:
                 return self._parse_process_stat(result)
-            except ValueError:
+            except ValueError as exc:
+                last_error = exc
                 if attempt == 0 and self._refresh_pid():
                     continue
                 raise
+        if last_error is not None:
+            raise last_error
+        raise ValueError("invalid process cpu stat output")
 
     def getTotalCpuStat(self):
         """获取某一时刻总 CPU 使用量"""

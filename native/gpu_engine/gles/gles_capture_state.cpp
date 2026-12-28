@@ -15,6 +15,8 @@ constexpr uint32_t kGlElementArrayBuffer = 0x8893u;
 constexpr uint32_t kGlFramebuffer = 0x8D40u;
 constexpr uint32_t kGlReadFramebuffer = 0x8CA8u;
 constexpr uint32_t kGlDrawFramebuffer = 0x8CA9u;
+constexpr uint32_t kGlDrawIndirectBuffer = 0x8F3Fu;
+constexpr size_t kMaxIndirectBufferBytes = 262144u;
 
 uint64_t monotonic_now_ns() {
   return static_cast<uint64_t>(
@@ -67,6 +69,52 @@ const char* index_type_name(uint32_t type) {
   }
 }
 
+const char* enum_name(uint32_t value, const char* fallback) {
+  switch (value) {
+    case 0x0000u: return "GL_ZERO";
+    case 0x0001u: return "GL_ONE";
+    case 0x0300u: return "GL_SRC_COLOR";
+    case 0x0301u: return "GL_ONE_MINUS_SRC_COLOR";
+    case 0x0302u: return "GL_SRC_ALPHA";
+    case 0x0303u: return "GL_ONE_MINUS_SRC_ALPHA";
+    case 0x0304u: return "GL_DST_ALPHA";
+    case 0x0305u: return "GL_ONE_MINUS_DST_ALPHA";
+    case 0x0306u: return "GL_DST_COLOR";
+    case 0x0307u: return "GL_ONE_MINUS_DST_COLOR";
+    case 0x0308u: return "GL_SRC_ALPHA_SATURATE";
+    case 0x8001u: return "GL_CONSTANT_COLOR";
+    case 0x8002u: return "GL_ONE_MINUS_CONSTANT_COLOR";
+    case 0x8003u: return "GL_CONSTANT_ALPHA";
+    case 0x8004u: return "GL_ONE_MINUS_CONSTANT_ALPHA";
+    case 0x8006u: return "GL_FUNC_ADD";
+    case 0x800Au: return "GL_MIN";
+    case 0x800Bu: return "GL_MAX";
+    case 0x8007u: return "GL_FUNC_SUBTRACT";
+    case 0x8008u: return "GL_FUNC_REVERSE_SUBTRACT";
+    case 0x0200u: return "GL_NEVER";
+    case 0x0201u: return "GL_LESS";
+    case 0x0202u: return "GL_EQUAL";
+    case 0x0203u: return "GL_LEQUAL";
+    case 0x0204u: return "GL_GREATER";
+    case 0x0205u: return "GL_NOTEQUAL";
+    case 0x0206u: return "GL_GEQUAL";
+    case 0x0207u: return "GL_ALWAYS";
+    case 0x0404u: return "GL_FRONT";
+    case 0x0405u: return "GL_BACK";
+    case 0x0408u: return "GL_FRONT_AND_BACK";
+    case 0x0900u: return "GL_CW";
+    case 0x0901u: return "GL_CCW";
+    case 0x1E00u: return "GL_KEEP";
+    case 0x1E01u: return "GL_REPLACE";
+    case 0x1E02u: return "GL_INCR";
+    case 0x1E03u: return "GL_DECR";
+    case 0x150Au: return "GL_INVERT";
+    case 0x8507u: return "GL_INCR_WRAP";
+    case 0x8508u: return "GL_DECR_WRAP";
+    default: return fallback;
+  }
+}
+
 }  // namespace
 
 GlesCaptureState::GlesCaptureState() = default;
@@ -93,6 +141,106 @@ bool GlesCaptureState::take_injected_failure_locked(std::string& message) {
   return true;
 }
 
+void GlesCaptureState::reset_render_state_locked() {
+  blend_enabled_ = false;
+  blend_src_rgb_ = 1u;
+  blend_dst_rgb_ = 0u;
+  blend_src_alpha_ = 1u;
+  blend_dst_alpha_ = 0u;
+  blend_equation_rgb_ = 0x8006u;
+  blend_equation_alpha_ = 0x8006u;
+  depth_test_ = false;
+  depth_mask_ = true;
+  depth_func_ = 0x0201u;
+  cull_face_enabled_ = false;
+  cull_face_mode_ = 0x0405u;
+  front_face_ = 0x0901u;
+  color_mask_[0] = true;
+  color_mask_[1] = true;
+  color_mask_[2] = true;
+  color_mask_[3] = true;
+  stencil_test_ = false;
+  stencil_func_front_ = 0x0207u;
+  stencil_func_back_ = 0x0207u;
+  stencil_ref_front_ = 0;
+  stencil_ref_back_ = 0;
+  stencil_value_mask_front_ = 0xFFFFFFFFu;
+  stencil_value_mask_back_ = 0xFFFFFFFFu;
+  stencil_fail_front_ = 0x1E00u;
+  stencil_zfail_front_ = 0x1E00u;
+  stencil_zpass_front_ = 0x1E00u;
+  stencil_fail_back_ = 0x1E00u;
+  stencil_zfail_back_ = 0x1E00u;
+  stencil_zpass_back_ = 0x1E00u;
+  stencil_write_mask_front_ = 0xFFFFFFFFu;
+  stencil_write_mask_back_ = 0xFFFFFFFFu;
+  scissor_test_ = false;
+  scissor_box_[0] = 0;
+  scissor_box_[1] = 0;
+  scissor_box_[2] = 0;
+  scissor_box_[3] = 0;
+  polygon_offset_fill_ = false;
+  polygon_offset_factor_ = 0.0f;
+  polygon_offset_units_ = 0.0f;
+  dither_ = true;
+  sample_alpha_to_coverage_ = false;
+  sample_coverage_ = false;
+  rasterizer_discard_ = false;
+  indirect_buffer_ = 0;
+  indirect_buffers_.clear();
+}
+
+nlohmann::json GlesCaptureState::render_state_json_locked() const {
+  nlohmann::json state = nlohmann::json::object();
+  state["blend"] = blend_enabled_;
+  state["blend_src_rgb"] = enum_name(blend_src_rgb_, "GL_UNKNOWN");
+  state["blend_dst_rgb"] = enum_name(blend_dst_rgb_, "GL_UNKNOWN");
+  state["blend_src_alpha"] = enum_name(blend_src_alpha_, "GL_UNKNOWN");
+  state["blend_dst_alpha"] = enum_name(blend_dst_alpha_, "GL_UNKNOWN");
+  state["blend_equation_rgb"] = enum_name(blend_equation_rgb_, "GL_UNKNOWN");
+  state["blend_equation_alpha"] =
+      enum_name(blend_equation_alpha_, "GL_UNKNOWN");
+  state["depth_test"] = depth_test_;
+  state["depth_mask"] = depth_mask_;
+  state["depth_func"] = enum_name(depth_func_, "GL_UNKNOWN");
+  state["cull_face"] = cull_face_enabled_;
+  state["cull_face_mode"] = enum_name(cull_face_mode_, "GL_UNKNOWN");
+  state["front_face"] = enum_name(front_face_, "GL_UNKNOWN");
+  state["color_mask"] = nlohmann::json::array(
+      {color_mask_[0], color_mask_[1], color_mask_[2], color_mask_[3]});
+  state["stencil_test"] = stencil_test_;
+  state["stencil_func_front"] =
+      enum_name(stencil_func_front_, "GL_UNKNOWN");
+  state["stencil_func_back"] = enum_name(stencil_func_back_, "GL_UNKNOWN");
+  state["stencil_ref_front"] = stencil_ref_front_;
+  state["stencil_ref_back"] = stencil_ref_back_;
+  state["stencil_value_mask_front"] = stencil_value_mask_front_;
+  state["stencil_value_mask_back"] = stencil_value_mask_back_;
+  state["stencil_op_front"] = nlohmann::json::object({
+      {"fail", enum_name(stencil_fail_front_, "GL_UNKNOWN")},
+      {"zfail", enum_name(stencil_zfail_front_, "GL_UNKNOWN")},
+      {"zpass", enum_name(stencil_zpass_front_, "GL_UNKNOWN")},
+  });
+  state["stencil_op_back"] = nlohmann::json::object({
+      {"fail", enum_name(stencil_fail_back_, "GL_UNKNOWN")},
+      {"zfail", enum_name(stencil_zfail_back_, "GL_UNKNOWN")},
+      {"zpass", enum_name(stencil_zpass_back_, "GL_UNKNOWN")},
+  });
+  state["stencil_write_mask_front"] = stencil_write_mask_front_;
+  state["stencil_write_mask_back"] = stencil_write_mask_back_;
+  state["scissor_test"] = scissor_test_;
+  state["scissor"] = nlohmann::json::array(
+      {scissor_box_[0], scissor_box_[1], scissor_box_[2], scissor_box_[3]});
+  state["polygon_offset_fill"] = polygon_offset_fill_;
+  state["polygon_offset"] = nlohmann::json::array(
+      {polygon_offset_factor_, polygon_offset_units_});
+  state["dither"] = dither_;
+  state["sample_alpha_to_coverage"] = sample_alpha_to_coverage_;
+  state["sample_coverage"] = sample_coverage_;
+  state["rasterizer_discard"] = rasterizer_discard_;
+  return state;
+}
+
 void GlesCaptureState::reset_bindings_locked() {
   program_id_ = 0;
   array_buffer_ = 0;
@@ -110,6 +258,7 @@ void GlesCaptureState::reset_bindings_locked() {
   clear_color_[3] = 0.0f;
   clear_depth_ = 1.0f;
   clear_stencil_ = 0;
+  reset_render_state_locked();
 }
 
 void GlesCaptureState::clear_capture_state_locked() {
@@ -117,6 +266,7 @@ void GlesCaptureState::clear_capture_state_locked() {
   resources_.clear();
   next_resource_id_ = 1;
   reset_bindings_locked();
+  indirect_buffers_.clear();
   context_id_ = 0;
   thumbnail_recorded_ = false;
   require_frame_work_for_first_present_ = false;
@@ -170,6 +320,42 @@ uint32_t GlesCaptureState::register_resource(uint64_t key,
   }
   resources_[id] = stored;
 
+  if (active_ && writer_) {
+    std::string injected;
+    if (take_injected_failure_locked(injected)) {
+      set_write_failure_locked(injected);
+    } else if (!writer_->write_resource(stored)) {
+      set_write_failure_locked(writer_->last_error());
+    }
+  }
+  return id;
+}
+
+uint32_t GlesCaptureState::register_or_update_resource(
+    uint64_t key, const ResourceRecord& record) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (key != 0u) {
+    const auto it = key_to_id_.find(key);
+    if (it != key_to_id_.end()) {
+      uint32_t id = it->second;
+      if (!(active_ && writer_)) {
+        ResourceRecord stored = record;
+        stored.id = id;
+        resources_[id] = stored;
+      }
+      return id;
+    }
+  }
+  uint32_t id = next_resource_id_++;
+  if (id == 0u) {
+    id = next_resource_id_++;
+  }
+  ResourceRecord stored = record;
+  stored.id = id;
+  if (key != 0u) {
+    key_to_id_[key] = id;
+  }
+  resources_[id] = stored;
   if (active_ && writer_) {
     std::string injected;
     if (take_injected_failure_locked(injected)) {
@@ -358,6 +544,8 @@ void GlesCaptureState::bind_buffer(uint32_t target, uint32_t buffer_id) {
     array_buffer_ = buffer_id;
   } else if (target == kGlElementArrayBuffer) {
     element_array_buffer_ = buffer_id;
+  } else if (target == kGlDrawIndirectBuffer) {
+    indirect_buffer_ = buffer_id;
   }
 }
 
@@ -401,8 +589,152 @@ void GlesCaptureState::set_clear_stencil(int32_t stencil) {
   clear_stencil_ = stencil;
 }
 
+void GlesCaptureState::set_capability(uint32_t capability, bool enabled) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  switch (capability) {
+    case 0x0BE2u: blend_enabled_ = enabled; break;
+    case 0x0B71u: depth_test_ = enabled; break;
+    case 0x0B90u: stencil_test_ = enabled; break;
+    case 0x0B44u: cull_face_enabled_ = enabled; break;
+    case 0x0C11u: scissor_test_ = enabled; break;
+    case 0x8037u: polygon_offset_fill_ = enabled; break;
+    case 0x0BD0u: dither_ = enabled; break;
+    case 0x809Eu: sample_alpha_to_coverage_ = enabled; break;
+    case 0x80A0u: sample_coverage_ = enabled; break;
+    case 0x8C89u: rasterizer_discard_ = enabled; break;
+    default: break;
+  }
+}
+
+void GlesCaptureState::set_blend_func(uint32_t src_rgb, uint32_t dst_rgb,
+                                      uint32_t src_alpha,
+                                      uint32_t dst_alpha) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  blend_src_rgb_ = src_rgb;
+  blend_dst_rgb_ = dst_rgb;
+  blend_src_alpha_ = src_alpha;
+  blend_dst_alpha_ = dst_alpha;
+}
+
+void GlesCaptureState::set_blend_equation(uint32_t mode_rgb,
+                                          uint32_t mode_alpha) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  blend_equation_rgb_ = mode_rgb;
+  blend_equation_alpha_ = mode_alpha;
+}
+
+void GlesCaptureState::set_depth_mask(bool enabled) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  depth_mask_ = enabled;
+}
+
+void GlesCaptureState::set_depth_func(uint32_t func) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  depth_func_ = func;
+}
+
+void GlesCaptureState::set_cull_face(uint32_t mode) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  cull_face_mode_ = mode;
+}
+
+void GlesCaptureState::set_front_face(uint32_t mode) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  front_face_ = mode;
+}
+
+void GlesCaptureState::set_color_mask(bool red, bool green, bool blue,
+                                      bool alpha) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  color_mask_[0] = red;
+  color_mask_[1] = green;
+  color_mask_[2] = blue;
+  color_mask_[3] = alpha;
+}
+
+void GlesCaptureState::set_stencil_func(uint32_t face, uint32_t func,
+                                        int32_t ref, uint32_t mask) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (face == 0x0404u || face == 0x0408u) {
+    stencil_func_front_ = func;
+    stencil_ref_front_ = ref;
+    stencil_value_mask_front_ = mask;
+  }
+  if (face == 0x0405u || face == 0x0408u) {
+    stencil_func_back_ = func;
+    stencil_ref_back_ = ref;
+    stencil_value_mask_back_ = mask;
+  }
+}
+
+void GlesCaptureState::set_stencil_op(uint32_t face, uint32_t fail,
+                                      uint32_t zfail, uint32_t zpass) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (face == 0x0404u || face == 0x0408u) {
+    stencil_fail_front_ = fail;
+    stencil_zfail_front_ = zfail;
+    stencil_zpass_front_ = zpass;
+  }
+  if (face == 0x0405u || face == 0x0408u) {
+    stencil_fail_back_ = fail;
+    stencil_zfail_back_ = zfail;
+    stencil_zpass_back_ = zpass;
+  }
+}
+
+void GlesCaptureState::set_stencil_mask(uint32_t face, uint32_t mask) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (face == 0x0404u || face == 0x0408u) {
+    stencil_write_mask_front_ = mask;
+  }
+  if (face == 0x0405u || face == 0x0408u) {
+    stencil_write_mask_back_ = mask;
+  }
+}
+
+void GlesCaptureState::set_scissor(int32_t x, int32_t y, int32_t width,
+                                   int32_t height) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  scissor_box_[0] = x;
+  scissor_box_[1] = y;
+  scissor_box_[2] = width;
+  scissor_box_[3] = height;
+}
+
+void GlesCaptureState::set_polygon_offset(float factor, float units) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  polygon_offset_factor_ = factor;
+  polygon_offset_units_ = units;
+}
+
+void GlesCaptureState::record_buffer_data(uint32_t target, const void* data,
+                                          size_t size, uint64_t offset,
+                                          bool replace) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto bound = bound_buffers_.find(target);
+  if (bound == bound_buffers_.end() || bound->second == 0u) {
+    return;
+  }
+  const uint32_t buffer_id = bound->second;
+  if (offset > kMaxIndirectBufferBytes ||
+      size > kMaxIndirectBufferBytes - offset) {
+    indirect_buffers_.erase(buffer_id);
+    return;
+  }
+  std::vector<uint8_t>& buffer = indirect_buffers_[buffer_id];
+  if (replace) {
+    buffer.assign(static_cast<size_t>(offset) + size, 0u);
+  } else if (buffer.size() < static_cast<size_t>(offset) + size) {
+    buffer.resize(static_cast<size_t>(offset) + size, 0u);
+  }
+  if (data != nullptr && size > 0u) {
+    std::memcpy(buffer.data() + static_cast<size_t>(offset), data, size);
+  }
+}
+
 uint64_t GlesCaptureState::start_event_locked(
-    const std::string& kind, const std::string& name, nlohmann::json details) {
+    const std::string& kind, const std::string& name, nlohmann::json details,
+    uint32_t* event_index_out) {
   if (!active_ || !writer_) {
     return 0u;
   }
@@ -417,6 +749,9 @@ uint64_t GlesCaptureState::start_event_locked(
   }
   EventRecord event;
   event.index = event_index_++;
+  if (event_index_out != nullptr) {
+    *event_index_out = event.index;
+  }
   event.kind = kind;
   event.name = name;
   event.timestamp_ns = ts;
@@ -438,8 +773,10 @@ nlohmann::json GlesCaptureState::binding_details_locked() const {
   details["element_array_buffer"] = element_array_buffer_;
   details["framebuffer"] = draw_framebuffer_;
   details["read_framebuffer"] = read_framebuffer_;
+  details["draw_indirect_buffer"] = indirect_buffer_;
   details["viewport"] = nlohmann::json::array(
       {viewport_x_, viewport_y_, viewport_width_, viewport_height_});
+  details["render_state"] = render_state_json_locked();
   return details;
 }
 
@@ -460,13 +797,13 @@ void GlesCaptureState::record_clear(uint32_t mask) {
   (void)start_event_locked("clear", "glClear", std::move(details));
 }
 
-void GlesCaptureState::record_draw_arrays(const char* name, uint32_t mode,
-                                          int32_t first, int32_t count,
-                                          int32_t instance_count,
-                                          bool instanced) {
+int32_t GlesCaptureState::record_draw_arrays(const char* name, uint32_t mode,
+                                             int32_t first, int32_t count,
+                                             int32_t instance_count,
+                                             bool instanced) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!active_ || !writer_) {
-    return;
+    return -1;
   }
   nlohmann::json details = binding_details_locked();
   details["draw_kind"] = instanced ? "arrays_instanced" : "arrays";
@@ -484,18 +821,21 @@ void GlesCaptureState::record_draw_arrays(const char* name, uint32_t mode,
   details["first_instance"] = 0;
   details["instance_count"] = instance_count;
   details["indices"] = static_cast<uint64_t>(0u);
-  (void)start_event_locked("draw", name == nullptr ? "glDrawArrays" : name,
-                           std::move(details));
+  uint32_t index = 0u;
+  start_event_locked("draw", name == nullptr ? "glDrawArrays" : name,
+                     std::move(details), &index);
+  return static_cast<int32_t>(index);
 }
 
-void GlesCaptureState::record_draw_elements(const char* name, uint32_t mode,
-                                            int32_t count, uint32_t type,
-                                            uint64_t indices,
-                                            int32_t instance_count,
-                                            bool instanced) {
+int32_t GlesCaptureState::record_draw_elements(const char* name, uint32_t mode,
+                                               int32_t count, uint32_t type,
+                                               uint64_t indices,
+                                               int32_t instance_count,
+                                               bool instanced,
+                                               int32_t base_vertex) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!active_ || !writer_) {
-    return;
+    return -1;
   }
   nlohmann::json details = binding_details_locked();
   details["draw_kind"] = instanced ? "elements_instanced" : "elements";
@@ -511,10 +851,173 @@ void GlesCaptureState::record_draw_elements(const char* name, uint32_t mode,
   details["first_vertex"] = 0;
   details["first_index"] = 0;
   details["first_instance"] = 0;
+  details["base_vertex"] = base_vertex;
   details["instance_count"] = instance_count;
   details["indices"] = indices;
-  (void)start_event_locked("draw", name == nullptr ? "glDrawElements" : name,
-                           std::move(details));
+  uint32_t index = 0u;
+  start_event_locked("draw", name == nullptr ? "glDrawElements" : name,
+                     std::move(details), &index);
+  return static_cast<int32_t>(index);
+}
+
+bool GlesCaptureState::has_indirect_buffer_snapshot() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (indirect_buffer_ == 0u) return false;
+  const auto it = indirect_buffers_.find(indirect_buffer_);
+  return it != indirect_buffers_.end() && !it->second.empty();
+}
+
+void GlesCaptureState::copy_buffer_data(uint32_t read_target,
+                                       uint32_t write_target,
+                                       uint64_t read_offset,
+                                       uint64_t write_offset, size_t size) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto source_bound = bound_buffers_.find(read_target);
+  const auto dest_bound = bound_buffers_.find(write_target);
+  if (source_bound == bound_buffers_.end() ||
+      dest_bound == bound_buffers_.end() || source_bound->second == 0u ||
+      dest_bound->second == 0u || size == 0u) {
+    return;
+  }
+  const auto source = indirect_buffers_.find(source_bound->second);
+  if (source == indirect_buffers_.end() ||
+      read_offset > source->second.size() ||
+      size > source->second.size() - read_offset) {
+    return;
+  }
+  if (write_offset > kMaxIndirectBufferBytes ||
+      size > kMaxIndirectBufferBytes - write_offset) {
+    return;
+  }
+  std::vector<uint8_t>& dest = indirect_buffers_[dest_bound->second];
+  const size_t end =
+      static_cast<size_t>(write_offset) + static_cast<size_t>(size);
+  if (dest.size() < end) {
+    dest.resize(end, 0u);
+  }
+  std::memcpy(dest.data() + static_cast<size_t>(write_offset),
+              source->second.data() + static_cast<size_t>(read_offset),
+              static_cast<size_t>(size));
+}
+
+int32_t GlesCaptureState::record_draw_arrays_indirect(const char* name,
+                                                      uint32_t mode,
+                                                      uint64_t offset) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!active_ || !writer_) {
+    return -1;
+  }
+  uint32_t count = 0u;
+  uint32_t instance_count = 1u;
+  uint32_t first = 0u;
+  uint32_t base_instance = 0u;
+  bool args_known = false;
+  const auto it = indirect_buffers_.find(indirect_buffer_);
+  if (indirect_buffer_ != 0u && it != indirect_buffers_.end() &&
+      offset + 16u <= it->second.size()) {
+    const uint8_t* raw = it->second.data() + static_cast<size_t>(offset);
+    count = static_cast<uint32_t>(raw[0]) |
+            (static_cast<uint32_t>(raw[1]) << 8) |
+            (static_cast<uint32_t>(raw[2]) << 16) |
+            (static_cast<uint32_t>(raw[3]) << 24);
+    instance_count = static_cast<uint32_t>(raw[4]) |
+                     (static_cast<uint32_t>(raw[5]) << 8) |
+                     (static_cast<uint32_t>(raw[6]) << 16) |
+                     (static_cast<uint32_t>(raw[7]) << 24);
+    first = static_cast<uint32_t>(raw[8]) |
+            (static_cast<uint32_t>(raw[9]) << 8) |
+            (static_cast<uint32_t>(raw[10]) << 16) |
+            (static_cast<uint32_t>(raw[11]) << 24);
+    base_instance = static_cast<uint32_t>(raw[12]) |
+                    (static_cast<uint32_t>(raw[13]) << 8) |
+                    (static_cast<uint32_t>(raw[14]) << 16) |
+                    (static_cast<uint32_t>(raw[15]) << 24);
+    args_known = true;
+  }
+  nlohmann::json details = binding_details_locked();
+  details["draw_kind"] = "arrays_indirect";
+  details["primitive_mode"] = mode;
+  details["mode_name"] = mode_name(mode);
+  details["count"] = static_cast<int32_t>(count);
+  details["vertex_count"] = static_cast<int32_t>(count);
+  details["index_count"] = 0;
+  details["type"] = 0u;
+  details["type_name"] = "";
+  details["indexed"] = false;
+  details["instanced"] = instance_count > 1u;
+  details["first_vertex"] = static_cast<int32_t>(first);
+  details["first_index"] = 0;
+  details["first_instance"] = static_cast<int32_t>(base_instance);
+  details["instance_count"] = static_cast<int32_t>(instance_count);
+  details["base_instance"] = base_instance;
+  details["indices"] = static_cast<uint64_t>(0u);
+  details["indirect"] = true;
+  details["indirect_offset"] = offset;
+  details["indirect_args_known"] = args_known;
+  uint32_t index = 0u;
+  start_event_locked("draw", name == nullptr ? "glDrawArraysIndirect" : name,
+                     std::move(details), &index);
+  return static_cast<int32_t>(index);
+}
+
+int32_t GlesCaptureState::record_draw_elements_indirect(const char* name,
+                                                        uint32_t mode,
+                                                        uint32_t type,
+                                                        uint64_t offset) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!active_ || !writer_) {
+    return -1;
+  }
+  uint32_t count = 0u;
+  uint32_t instance_count = 1u;
+  uint32_t first_index = 0u;
+  uint32_t base_vertex = 0u;
+  uint32_t base_instance = 0u;
+  bool args_known = false;
+  const auto it = indirect_buffers_.find(indirect_buffer_);
+  if (indirect_buffer_ != 0u && it != indirect_buffers_.end() &&
+      offset + 20u <= it->second.size()) {
+    const uint8_t* raw = it->second.data() + static_cast<size_t>(offset);
+    auto read_u32 = [raw](size_t index) -> uint32_t {
+      const uint8_t* p = raw + index * 4u;
+      return static_cast<uint32_t>(p[0]) |
+             (static_cast<uint32_t>(p[1]) << 8) |
+             (static_cast<uint32_t>(p[2]) << 16) |
+             (static_cast<uint32_t>(p[3]) << 24);
+    };
+    count = read_u32(0);
+    instance_count = read_u32(1);
+    first_index = read_u32(2);
+    base_vertex = read_u32(3);
+    base_instance = read_u32(4);
+    args_known = true;
+  }
+  nlohmann::json details = binding_details_locked();
+  details["draw_kind"] = "elements_indirect";
+  details["primitive_mode"] = mode;
+  details["mode_name"] = mode_name(mode);
+  details["count"] = static_cast<int32_t>(count);
+  details["vertex_count"] = 0;
+  details["index_count"] = static_cast<int32_t>(count);
+  details["type"] = type;
+  details["type_name"] = index_type_name(type);
+  details["indexed"] = true;
+  details["instanced"] = instance_count > 1u;
+  details["first_vertex"] = 0;
+  details["first_index"] = static_cast<int32_t>(first_index);
+  details["first_instance"] = static_cast<int32_t>(base_instance);
+  details["instance_count"] = static_cast<int32_t>(instance_count);
+  details["base_vertex"] = base_vertex;
+  details["base_instance"] = base_instance;
+  details["indices"] = static_cast<uint64_t>(0u);
+  details["indirect"] = true;
+  details["indirect_offset"] = offset;
+  details["indirect_args_known"] = args_known;
+  uint32_t index = 0u;
+  start_event_locked("draw",
+                     name == nullptr ? "glDrawElementsIndirect" : name,
+                     std::move(details), &index);
+  return static_cast<int32_t>(index);
 }
 
 void GlesCaptureState::record_present(const char* name, uint32_t surface_id,
@@ -575,6 +1078,26 @@ void GlesCaptureState::record_present(const char* name, uint32_t surface_id,
   } else {
     ++frame_index_;
   }
+}
+
+void GlesCaptureState::record_timings(
+    uint32_t frame_index, uint64_t frame_gpu_time_ns,
+    const std::vector<std::pair<uint32_t, uint64_t>>& results) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!active_ || !writer_) {
+    return;
+  }
+  nlohmann::json details = nlohmann::json::object();
+  details["frame"] = frame_index;
+  if (frame_gpu_time_ns > 0u) {
+    details["frame_gpu_time_ns"] = frame_gpu_time_ns;
+  }
+  nlohmann::json rows = nlohmann::json::array();
+  for (const auto& result : results) {
+    rows.push_back({result.first, result.second});
+  }
+  details["results"] = rows;
+  (void)start_event_locked("gpu_timings", "gpu_timings", std::move(details));
 }
 
 bool GlesCaptureState::present_recordable_locked() const {

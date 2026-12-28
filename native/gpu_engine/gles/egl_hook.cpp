@@ -64,10 +64,15 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <limits>
+#include <map>
 #include <mutex>
+#include <thread>
+#include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -109,9 +114,71 @@ typedef void (*PFN_glBindBuffer)(GLenum, GLuint);
 typedef void (*PFN_glBindFramebuffer)(GLenum, GLuint);
 typedef void (*PFN_glDrawArrays)(GLenum, GLint, GLsizei);
 typedef void (*PFN_glDrawElements)(GLenum, GLsizei, GLenum, const void*);
+typedef void (*PFN_glDrawRangeElements)(GLenum, GLuint, GLuint, GLsizei,
+                                        GLenum, const void*);
 typedef void (*PFN_glDrawArraysInstanced)(GLenum, GLint, GLsizei, GLsizei);
 typedef void (*PFN_glDrawElementsInstanced)(GLenum, GLsizei, GLenum,
                                             const void*, GLsizei);
+typedef void (*PFN_glDrawElementsBaseVertex)(GLenum, GLsizei, GLenum,
+                                             const void*, GLint);
+typedef void (*PFN_glDrawElementsInstancedBaseVertex)(GLenum, GLsizei, GLenum,
+                                                      const void*, GLsizei,
+                                                      GLint);
+typedef void (*PFN_glDrawArraysIndirect)(GLenum, const void*);
+typedef void (*PFN_glDrawElementsIndirect)(GLenum, GLenum, const void*);
+typedef void (*PFN_glEnable)(GLenum);
+typedef void (*PFN_glDisable)(GLenum);
+typedef void (*PFN_glBlendFunc)(GLenum, GLenum);
+typedef void (*PFN_glBlendFuncSeparate)(GLenum, GLenum, GLenum, GLenum);
+typedef void (*PFN_glBlendEquation)(GLenum);
+typedef void (*PFN_glBlendEquationSeparate)(GLenum, GLenum);
+typedef void (*PFN_glDepthMask)(GLboolean);
+typedef void (*PFN_glDepthFunc)(GLenum);
+typedef void (*PFN_glCullFace)(GLenum);
+typedef void (*PFN_glFrontFace)(GLenum);
+typedef void (*PFN_glColorMask)(GLboolean, GLboolean, GLboolean, GLboolean);
+typedef void (*PFN_glStencilFunc)(GLenum, GLint, GLuint);
+typedef void (*PFN_glStencilFuncSeparate)(GLenum, GLenum, GLint, GLuint);
+typedef void (*PFN_glStencilOp)(GLenum, GLenum, GLenum);
+typedef void (*PFN_glStencilOpSeparate)(GLenum, GLenum, GLenum, GLenum);
+typedef void (*PFN_glStencilMask)(GLuint);
+typedef void (*PFN_glStencilMaskSeparate)(GLenum, GLuint);
+typedef void (*PFN_glScissor)(GLint, GLint, GLsizei, GLsizei);
+typedef void (*PFN_glPolygonOffset)(GLfloat, GLfloat);
+typedef GLuint (*PFN_glCreateShader)(GLenum);
+typedef void (*PFN_glShaderSource)(GLuint, GLsizei, const GLchar* const*,
+                                   const GLint*);
+typedef void (*PFN_glAttachShader)(GLuint, GLuint);
+typedef void (*PFN_glDetachShader)(GLuint, GLuint);
+typedef void (*PFN_glLinkProgram)(GLuint);
+typedef void (*PFN_glProgramBinaryOES)(GLuint, GLenum, const void*, GLint);
+typedef void (*PFN_glProgramBinary)(GLuint, GLenum, const void*, GLsizei);
+typedef void* (*PFN_glMapBufferRange)(GLenum, GLintptr, GLsizeiptr, GLbitfield);
+typedef GLboolean (*PFN_glUnmapBuffer)(GLenum);
+typedef void (*PFN_glCopyBufferSubData)(GLenum, GLenum, GLintptr, GLintptr,
+                                        GLsizeiptr);
+typedef void (*PFN_glGetBufferParameteriv)(GLenum, GLenum, GLint*);
+typedef void (*PFN_glGenQueries)(GLsizei, GLuint*);
+typedef void (*PFN_glDeleteQueries)(GLsizei, const GLuint*);
+typedef void (*PFN_glBeginQuery)(GLenum, GLuint);
+typedef void (*PFN_glEndQuery)(GLenum);
+typedef void (*PFN_glGetQueryObjectuiv)(GLuint, GLenum, GLuint*);
+
+#ifndef GL_EXT_DISJOINT_TIMER_QUERY_NAME
+#define GL_EXT_DISJOINT_TIMER_QUERY_NAME "GL_EXT_disjoint_timer_query"
+#endif
+#ifndef GL_TIME_ELAPSED
+#define GL_TIME_ELAPSED 0x88BF
+#endif
+#ifndef GL_QUERY_RESULT
+#define GL_QUERY_RESULT 0x8866
+#endif
+#ifndef GL_QUERY_RESULT_AVAILABLE
+#define GL_QUERY_RESULT_AVAILABLE 0x8867
+#endif
+typedef void (*PFN_glBufferData)(GLenum, GLsizeiptr, const void*, GLenum);
+typedef void (*PFN_glBufferSubData)(GLenum, GLintptr, GLsizeiptr,
+                                    const void*);
 typedef EGLBoolean (*PFN_eglQuerySurface)(EGLDisplay, EGLSurface, EGLint,
                                           EGLint*);
 typedef EGLContext (*PFN_eglGetCurrentContext)(void);
@@ -173,8 +240,86 @@ std::atomic<PFN_glBindBuffer> g_next_glBindBuffer{nullptr};
 std::atomic<PFN_glBindFramebuffer> g_next_glBindFramebuffer{nullptr};
 std::atomic<PFN_glDrawArrays> g_next_glDrawArrays{nullptr};
 std::atomic<PFN_glDrawElements> g_next_glDrawElements{nullptr};
+std::atomic<PFN_glDrawRangeElements> g_next_glDrawRangeElements{nullptr};
 std::atomic<PFN_glDrawArraysInstanced> g_next_glDrawArraysInstanced{nullptr};
 std::atomic<PFN_glDrawElementsInstanced> g_next_glDrawElementsInstanced{nullptr};
+std::atomic<PFN_glDrawElementsBaseVertex> g_next_glDrawElementsBaseVertex{nullptr};
+std::atomic<PFN_glDrawElementsBaseVertex> g_next_glDrawElementsBaseVertexEXT{nullptr};
+std::atomic<PFN_glDrawElementsBaseVertex> g_next_glDrawElementsBaseVertexOES{nullptr};
+std::atomic<PFN_glDrawElementsInstancedBaseVertex>
+    g_next_glDrawElementsInstancedBaseVertex{nullptr};
+std::atomic<PFN_glDrawElementsInstancedBaseVertex>
+    g_next_glDrawElementsInstancedBaseVertexEXT{nullptr};
+std::atomic<PFN_glDrawElementsInstancedBaseVertex>
+    g_next_glDrawElementsInstancedBaseVertexOES{nullptr};
+std::atomic<PFN_glDrawArraysIndirect> g_next_glDrawArraysIndirect{nullptr};
+std::atomic<PFN_glDrawElementsIndirect> g_next_glDrawElementsIndirect{nullptr};
+std::atomic<PFN_glEnable> g_next_glEnable{nullptr};
+std::atomic<PFN_glDisable> g_next_glDisable{nullptr};
+std::atomic<PFN_glBlendFunc> g_next_glBlendFunc{nullptr};
+std::atomic<PFN_glBlendFuncSeparate> g_next_glBlendFuncSeparate{nullptr};
+std::atomic<PFN_glBlendEquation> g_next_glBlendEquation{nullptr};
+std::atomic<PFN_glBlendEquationSeparate> g_next_glBlendEquationSeparate{nullptr};
+std::atomic<PFN_glDepthMask> g_next_glDepthMask{nullptr};
+std::atomic<PFN_glDepthFunc> g_next_glDepthFunc{nullptr};
+std::atomic<PFN_glCullFace> g_next_glCullFace{nullptr};
+std::atomic<PFN_glFrontFace> g_next_glFrontFace{nullptr};
+std::atomic<PFN_glColorMask> g_next_glColorMask{nullptr};
+std::atomic<PFN_glStencilFunc> g_next_glStencilFunc{nullptr};
+std::atomic<PFN_glStencilFuncSeparate> g_next_glStencilFuncSeparate{nullptr};
+std::atomic<PFN_glStencilOp> g_next_glStencilOp{nullptr};
+std::atomic<PFN_glStencilOpSeparate> g_next_glStencilOpSeparate{nullptr};
+std::atomic<PFN_glStencilMask> g_next_glStencilMask{nullptr};
+std::atomic<PFN_glStencilMaskSeparate> g_next_glStencilMaskSeparate{nullptr};
+std::atomic<PFN_glScissor> g_next_glScissor{nullptr};
+std::atomic<PFN_glPolygonOffset> g_next_glPolygonOffset{nullptr};
+std::atomic<PFN_glCreateShader> g_next_glCreateShader{nullptr};
+std::atomic<PFN_glShaderSource> g_next_glShaderSource{nullptr};
+std::atomic<PFN_glAttachShader> g_next_glAttachShader{nullptr};
+std::atomic<PFN_glDetachShader> g_next_glDetachShader{nullptr};
+std::atomic<PFN_glLinkProgram> g_next_glLinkProgram{nullptr};
+std::atomic<PFN_glProgramBinaryOES> g_next_glProgramBinaryOES{nullptr};
+std::atomic<PFN_glProgramBinary> g_next_glProgramBinary{nullptr};
+std::atomic<PFN_glMapBufferRange> g_next_glMapBufferRange{nullptr};
+std::atomic<PFN_glUnmapBuffer> g_next_glUnmapBuffer{nullptr};
+std::atomic<PFN_glCopyBufferSubData> g_next_glCopyBufferSubData{nullptr};
+std::atomic<PFN_glGenQueries> g_next_glGenQueries{nullptr};
+std::atomic<PFN_glDeleteQueries> g_next_glDeleteQueries{nullptr};
+std::atomic<PFN_glBeginQuery> g_next_glBeginQuery{nullptr};
+std::atomic<PFN_glEndQuery> g_next_glEndQuery{nullptr};
+std::atomic<PFN_glGetQueryObjectuiv> g_next_glGetQueryObjectuiv{nullptr};
+std::atomic<PFN_glBufferData> g_next_glBufferData{nullptr};
+std::atomic<PFN_glBufferSubData> g_next_glBufferSubData{nullptr};
+std::unordered_map<GLuint, GLenum> g_shader_types;
+std::unordered_map<GLuint, std::set<GLuint>> g_program_shaders;
+
+struct MappedBufferRange {
+  void* pointer = nullptr;
+  GLintptr offset = 0;
+  GLsizeiptr length = 0;
+};
+thread_local std::map<GLenum, MappedBufferRange> g_mapped_buffers;
+
+/* -------- GL_EXT_disjoint_timer_query per-draw GPU timing (optional) -----
+ * Enabled with debug.perfcattle.gpu_timing. The layer opens one timer query
+ * around every draw it records while a capture is active, recycles the
+ * results asynchronously at swap time (results are typically available one
+ * frame later) and writes them as "gpu_timings" events whose results map draw
+ * event indices to GPU execution times in nanoseconds. Queries are skipped
+ * while the app has its own TIME_ELAPSED query open (same target cannot
+ * nest), and everything is best-effort: any failure disables timing for the
+ * process without disturbing the target. */
+bool g_gpu_timing_enabled = false;   /* debug.perfcattle.gpu_timing */
+bool g_timer_extension_ok = false;   /* extension seen on the driver */
+bool g_app_timer_active = false;     /* app's own TIME_ELAPSED query open */
+std::vector<GLuint> g_timing_query_pool;
+size_t g_timing_query_next = 0;
+struct PendingTiming {
+  GLuint query;
+  uint32_t event_index;
+  uint32_t frame;
+};
+std::deque<PendingTiming> g_pending_timings;
 std::atomic<PFN_eglCreateWindowSurface> g_next_eglCreateWindowSurface{nullptr};
 std::atomic<PFN_eglCreateContext> g_next_eglCreateContext{nullptr};
 std::atomic<PFN_eglMakeCurrent> g_next_eglMakeCurrent{nullptr};
@@ -306,13 +451,16 @@ void ensure_configured() {
         parse_frames(read_android_property("debug.perfcattle.frames"));
     g_wait_trigger =
         parse_truthy_property(read_android_property("debug.perfcattle.wait_trigger"));
+    g_gpu_timing_enabled =
+        parse_truthy_property(read_android_property("debug.perfcattle.gpu_timing"));
     g_enabled = !g_capture_dir.empty();
     if (g_enabled) {
       state().set_capture_directory(g_capture_dir);
       log_info(std::string("PerfCattle GLES layer enabled: dir=") +
                g_capture_dir + " frames=" +
                std::to_string(g_requested_frames) +
-               " wait_trigger=" + (g_wait_trigger ? "1" : "0"));
+               " wait_trigger=" + (g_wait_trigger ? "1" : "0") +
+               " gpu_timing=" + (g_gpu_timing_enabled ? "1" : "0"));
     }
   } catch (...) {
     g_enabled = false;
@@ -396,6 +544,9 @@ void* resolve_next_proc(const char* name) {
   return next_layer_proc(const_cast<void*>(layer_id), name);
 }
 
+template <typename Fn>
+Fn load_or_resolve_proc(std::atomic<Fn>& slot, const char* name);
+
 std::string gl_string(PFN_glGetString fn, GLenum name) {
   if (fn == nullptr) {
     return std::string();
@@ -450,6 +601,12 @@ void query_adapter() {
       adapter.description = description;
       state().set_adapter(adapter);
       success = true;
+      const std::string extensions = gl_string(fn, GL_EXTENSIONS);
+      if (extensions.find(GL_EXT_DISJOINT_TIMER_QUERY_NAME) !=
+          std::string::npos) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_timer_extension_ok = true;
+      }
     }
   } catch (...) {
     log_error("failed to query GL adapter description");
@@ -670,6 +827,9 @@ constexpr uint64_t kTagSurface = 0x3000000000000000ull;
 constexpr uint64_t kTagProgram = 0x4000000000000000ull;
 constexpr uint64_t kTagBuffer = 0x5000000000000000ull;
 constexpr uint64_t kTagFramebuffer = 0x6000000000000000ull;
+constexpr uint64_t kTagShader = 0x7000000000000000ull;
+constexpr uint32_t kGlDrawIndirectBuffer = 0x8F3Fu;
+constexpr size_t kMaxShaderSourceBytes = 131072u;
 
 uint64_t handle_key(const void* handle) {
   // Strip TBI/PAC top-byte bits from Android pointers before applying our
@@ -752,6 +912,18 @@ uint32_t register_context(EGLContext context) {
   return state().register_resource(key, record);
 }
 
+const char* shader_stage_name(GLenum type) {
+  switch (type) {
+    case 0x8B31u: return "GL_VERTEX_SHADER";
+    case 0x8B30u: return "GL_FRAGMENT_SHADER";
+    case 0x8D65u: return "GL_COMPUTE_SHADER";
+    case 0x8DD9u: return "GL_GEOMETRY_SHADER";
+    case 0x8D66u: return "GL_TESS_CONTROL_SHADER";
+    case 0x8D67u: return "GL_TESS_EVALUATION_SHADER";
+    default: return "GL_UNKNOWN_SHADER";
+  }
+}
+
 uint32_t register_program(GLuint program) {
   if (program == 0u) {
     return 0u;
@@ -766,6 +938,71 @@ uint32_t register_program(GLuint program) {
   record.name = "program_" + std::to_string(program);
   record.details = {{"gl_name", program}};
   return state().register_resource(key, record);
+}
+
+uint32_t register_program_linked(GLuint program) {
+  if (program == 0u) {
+    return 0u;
+  }
+  std::vector<GLuint> shader_names;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto it = g_program_shaders.find(program);
+    if (it != g_program_shaders.end()) {
+      shader_names.assign(it->second.begin(), it->second.end());
+    }
+  }
+  nlohmann::json shaders = nlohmann::json::array();
+  for (GLuint shader : shader_names) {
+    const uint64_t shader_key = kTagShader | static_cast<uint64_t>(shader);
+    nlohmann::json entry = nlohmann::json::object();
+    entry["gl_name"] = shader;
+    entry["resource"] = state().find_resource(shader_key);
+    GLenum type = 0u;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      const auto type_it = g_shader_types.find(shader);
+      if (type_it != g_shader_types.end()) {
+        type = type_it->second;
+      }
+    }
+    entry["stage"] = shader_stage_name(type);
+    shaders.push_back(entry);
+  }
+  perfcattle::ResourceRecord record;
+  record.kind = "program";
+  record.name = "program_" + std::to_string(program);
+  record.details = {{"gl_name", program}, {"shaders", shaders}};
+  const uint64_t key = kTagProgram | static_cast<uint64_t>(program);
+  return state().register_or_update_resource(key, record);
+}
+
+void register_shader_source(GLuint shader, const std::string& source,
+                            size_t full_bytes, bool truncated) {
+  if (shader == 0u) {
+    return;
+  }
+  GLenum type = 0u;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const auto it = g_shader_types.find(shader);
+    if (it != g_shader_types.end()) {
+      type = it->second;
+    }
+  }
+  perfcattle::ResourceRecord record;
+  record.kind = "shader";
+  record.name = "shader_" + std::to_string(shader);
+  record.length = static_cast<uint64_t>(full_bytes);
+  record.details = {
+      {"gl_name", shader},
+      {"stage", shader_stage_name(type)},
+      {"source", source},
+      {"source_bytes", static_cast<uint64_t>(full_bytes)},
+      {"source_truncated", truncated},
+  };
+  const uint64_t key = kTagShader | static_cast<uint64_t>(shader);
+  (void)state().register_or_update_resource(key, record);
 }
 
 uint32_t register_buffer(GLuint buffer) {
@@ -944,13 +1181,187 @@ void Wrapper_glBindFramebuffer(GLenum target, GLuint framebuffer) {
   }
 }
 
-void record_draw_arrays_guarded(const char* name, GLenum mode, GLint first,
-                                GLsizei count, GLsizei instance_count,
-                                bool instanced) {
+/* --------------------------------------------------- per-draw GPU timing */
+
+PFN_glGetQueryObjectuiv resolve_gl_get_query_objectuiv() {
+  PFN_glGetQueryObjectuiv get =
+      g_next_glGetQueryObjectuiv.load(std::memory_order_acquire);
+  if (get == nullptr) {
+    get = reinterpret_cast<PFN_glGetQueryObjectuiv>(
+        const_cast<void*>(resolve_next_proc("glGetQueryObjectuiv")));
+    if (get != nullptr) {
+      g_next_glGetQueryObjectuiv.store(get, std::memory_order_release);
+    }
+  }
+  return get;
+}
+
+/* Opens one TIME_ELAPSED query around the next draw. Returns 0 when timing
+ * is disabled, the driver lacks the extension, the app holds its own
+ * TIME_ELAPSED query (same target cannot nest) or no capture is active. */
+GLuint gpu_timing_begin() {
+  if (!g_gpu_timing_enabled || !g_timer_extension_ok) {
+    return 0u;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_app_timer_active) {
+      return 0u;
+    }
+  }
+  if (!tracking_enabled() || !state().capture_active()) {
+    return 0u;
+  }
+  PFN_glGenQueries gen =
+      load_or_resolve_proc(g_next_glGenQueries, "glGenQueries");
+  PFN_glBeginQuery begin =
+      load_or_resolve_proc(g_next_glBeginQuery, "glBeginQuery");
+  if (gen == nullptr || begin == nullptr) {
+    return 0u;
+  }
+  GLuint query = 0u;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_timing_query_next >= g_timing_query_pool.size()) {
+      const GLsizei batch = 512;
+      std::vector<GLuint> ids(static_cast<size_t>(batch), 0u);
+      gen(batch, ids.data());
+      for (GLuint id : ids) {
+        if (id != 0u) {
+          g_timing_query_pool.push_back(id);
+        }
+      }
+      if (g_timing_query_pool.empty()) {
+        // Driver refuses query allocation: stop trying for this process.
+        g_timer_extension_ok = false;
+        return 0u;
+      }
+    }
+    query = g_timing_query_pool[g_timing_query_next++];
+  }
+  begin(GL_TIME_ELAPSED, query);
+  return query;
+}
+
+void gpu_timing_end(GLuint query) {
+  if (query == 0u) {
+    return;
+  }
+  PFN_glEndQuery end = load_or_resolve_proc(g_next_glEndQuery, "glEndQuery");
+  if (end != nullptr) {
+    end(GL_TIME_ELAPSED);
+  }
+}
+
+void gpu_timing_attach(GLuint query, int32_t event_index) {
+  if (query == 0u || event_index < 0) {
+    return;
+  }
+  const uint32_t frame = state().current_frame_index();
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_pending_timings.push_back(
+      PendingTiming{query, static_cast<uint32_t>(event_index), frame});
+}
+
+/* Drains completed timer queries and writes them as gpu_timings events
+ * grouped by frame. Non-blocking during normal swaps; ``wait_ms`` > 0 (used
+ * on the capture-completing swap) briefly waits so the final frame's GPU
+ * times are not lost. */
+void poll_gpu_timings(int wait_ms) {
+  if (!g_gpu_timing_enabled || !g_timer_extension_ok) {
+    return;
+  }
+  PFN_glGetQueryObjectuiv get = resolve_gl_get_query_objectuiv();
+  if (get == nullptr) {
+    return;
+  }
+  PFN_glDeleteQueries del =
+      load_or_resolve_proc(g_next_glDeleteQueries, "glDeleteQueries");
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+  for (;;) {
+    std::map<uint32_t, std::vector<std::pair<uint32_t, uint64_t>>>
+        results_by_frame;
+    bool all_resolved = true;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      std::deque<PendingTiming> keep;
+      for (const PendingTiming& slot : g_pending_timings) {
+        GLuint available = 0u;
+        get(slot.query, GL_QUERY_RESULT_AVAILABLE, &available);
+        if (available != 0u) {
+          GLuint value = 0u;
+          get(slot.query, GL_QUERY_RESULT, &value);
+          results_by_frame[slot.frame].emplace_back(slot.event_index, value);
+          if (del != nullptr) {
+            del(1, &slot.query);
+          }
+        } else {
+          keep.push_back(slot);
+          all_resolved = false;
+        }
+      }
+      g_pending_timings.swap(keep);
+    }
+    for (const auto& entry : results_by_frame) {
+      uint64_t total = 0u;
+      for (const auto& row : entry.second) {
+        total += row.second;
+      }
+      try {
+        if (state().capture_active()) {
+          state().record_timings(entry.first, total, entry.second);
+        }
+      } catch (...) {
+        log_error("gpu timings recording failed");
+      }
+    }
+    if (all_resolved || wait_ms <= 0) {
+      break;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+}
+
+/* App query tracking: same-target timer queries cannot nest, so when the app
+ * opens its own TIME_ELAPSED query our per-draw queries pause until it
+ * closes. */
+void Wrapper_glBeginQuery(GLenum target, GLuint id) {
+  PFN_glBeginQuery next = g_next_glBeginQuery.load(std::memory_order_acquire);
+  if (next != nullptr) {
+    next(target, id);
+  }
+  try {
+    if (static_cast<uint32_t>(target) == GL_TIME_ELAPSED && id != 0u) {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      g_app_timer_active = true;
+    }
+  } catch (...) {
+    log_error("glBeginQuery tracking failed");
+  }
+}
+
+void Wrapper_glEndQuery(GLenum target) {
+  if (static_cast<uint32_t>(target) == GL_TIME_ELAPSED) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_app_timer_active = false;
+  }
+  PFN_glEndQuery next = g_next_glEndQuery.load(std::memory_order_acquire);
+  if (next != nullptr) {
+    next(target);
+  }
+}
+
+int32_t record_draw_arrays_guarded(const char* name, GLenum mode, GLint first,
+                                   GLsizei count, GLsizei instance_count,
+                                   bool instanced) {
   try {
     ensure_capture_started(true);
     if (tracking_enabled()) {
-      state().record_draw_arrays(
+      return state().record_draw_arrays(
           name, static_cast<uint32_t>(mode), static_cast<int32_t>(first),
           static_cast<int32_t>(count), static_cast<int32_t>(instance_count),
           instanced);
@@ -958,53 +1369,81 @@ void record_draw_arrays_guarded(const char* name, GLenum mode, GLint first,
   } catch (...) {
     log_error("draw array recording failed");
   }
+  return -1;
 }
 
-void record_draw_elements_guarded(const char* name, GLenum mode, GLsizei count,
-                                  GLenum type, const void* indices,
-                                  GLsizei instance_count, bool instanced) {
+int32_t record_draw_elements_guarded(const char* name, GLenum mode,
+                                     GLsizei count, GLenum type,
+                                     const void* indices,
+                                     GLsizei instance_count, bool instanced,
+                                     GLint base_vertex = 0) {
   try {
     ensure_capture_started(true);
     if (tracking_enabled()) {
-      state().record_draw_elements(
+      return state().record_draw_elements(
           name, static_cast<uint32_t>(mode), static_cast<int32_t>(count),
           static_cast<uint32_t>(type),
           static_cast<uint64_t>(reinterpret_cast<uintptr_t>(indices)),
-          static_cast<int32_t>(instance_count), instanced);
+          static_cast<int32_t>(instance_count), instanced,
+          static_cast<int32_t>(base_vertex));
     }
   } catch (...) {
     log_error("draw element recording failed");
   }
+  return -1;
 }
 
 void Wrapper_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
   PFN_glDrawArrays next = g_next_glDrawArrays.load(std::memory_order_acquire);
+  const GLuint timing_query = gpu_timing_begin();
   if (next != nullptr) {
     next(mode, first, count);
   }
-  record_draw_arrays_guarded("glDrawArrays", mode, first, count, 1, false);
+  gpu_timing_end(timing_query);
+  const int32_t event_index =
+      record_draw_arrays_guarded("glDrawArrays", mode, first, count, 1, false);
+  gpu_timing_attach(timing_query, event_index);
 }
 
 void Wrapper_glDrawElements(GLenum mode, GLsizei count, GLenum type,
                             const void* indices) {
   PFN_glDrawElements next =
       g_next_glDrawElements.load(std::memory_order_acquire);
+  const GLuint timing_query = gpu_timing_begin();
   if (next != nullptr) {
     next(mode, count, type, indices);
   }
-  record_draw_elements_guarded("glDrawElements", mode, count, type, indices, 1,
-                               false);
+  gpu_timing_end(timing_query);
+  const int32_t event_index = record_draw_elements_guarded(
+      "glDrawElements", mode, count, type, indices, 1, false);
+  gpu_timing_attach(timing_query, event_index);
+}
+
+void Wrapper_glDrawRangeElements(GLenum mode, GLuint start, GLuint end,
+                                 GLsizei count, GLenum type,
+                                 const void* indices) {
+  PFN_glDrawRangeElements next =
+      g_next_glDrawRangeElements.load(std::memory_order_acquire);
+  const GLuint timing_query = gpu_timing_begin();
+  if (next != nullptr) next(mode, start, end, count, type, indices);
+  gpu_timing_end(timing_query);
+  const int32_t event_index = record_draw_elements_guarded(
+      "glDrawRangeElements", mode, count, type, indices, 1, false);
+  gpu_timing_attach(timing_query, event_index);
 }
 
 void Wrapper_glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count,
                                    GLsizei instance_count) {
   PFN_glDrawArraysInstanced next =
       g_next_glDrawArraysInstanced.load(std::memory_order_acquire);
+  const GLuint timing_query = gpu_timing_begin();
   if (next != nullptr) {
     next(mode, first, count, instance_count);
   }
-  record_draw_arrays_guarded("glDrawArraysInstanced", mode, first, count,
-                             instance_count, true);
+  gpu_timing_end(timing_query);
+  const int32_t event_index = record_draw_arrays_guarded(
+      "glDrawArraysInstanced", mode, first, count, instance_count, true);
+  gpu_timing_attach(timing_query, event_index);
 }
 
 void Wrapper_glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type,
@@ -1012,11 +1451,633 @@ void Wrapper_glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type,
                                      GLsizei instance_count) {
   PFN_glDrawElementsInstanced next =
       g_next_glDrawElementsInstanced.load(std::memory_order_acquire);
+  const GLuint timing_query = gpu_timing_begin();
   if (next != nullptr) {
     next(mode, count, type, indices, instance_count);
   }
-  record_draw_elements_guarded("glDrawElementsInstanced", mode, count, type,
-                               indices, instance_count, true);
+  gpu_timing_end(timing_query);
+  const int32_t event_index = record_draw_elements_guarded(
+      "glDrawElementsInstanced", mode, count, type, indices, instance_count,
+      true);
+  gpu_timing_attach(timing_query, event_index);
+}
+
+void Wrapper_glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type,
+                                      const void* indices, GLint base_vertex) {
+  PFN_glDrawElementsBaseVertex next =
+      g_next_glDrawElementsBaseVertex.load(std::memory_order_acquire);
+  const GLuint timing_query = gpu_timing_begin();
+  if (next != nullptr) {
+    next(mode, count, type, indices, base_vertex);
+  }
+  gpu_timing_end(timing_query);
+  const int32_t event_index = record_draw_elements_guarded(
+      "glDrawElementsBaseVertex", mode, count, type, indices, 1, false,
+      base_vertex);
+  gpu_timing_attach(timing_query, event_index);
+}
+
+void Wrapper_glDrawElementsBaseVertexEXT(GLenum mode, GLsizei count,
+                                         GLenum type, const void* indices,
+                                         GLint base_vertex) {
+  PFN_glDrawElementsBaseVertex next =
+      g_next_glDrawElementsBaseVertexEXT.load(std::memory_order_acquire);
+  const GLuint timing_query = gpu_timing_begin();
+  if (next != nullptr) {
+    next(mode, count, type, indices, base_vertex);
+  }
+  gpu_timing_end(timing_query);
+  const int32_t event_index = record_draw_elements_guarded(
+      "glDrawElementsBaseVertexEXT", mode, count, type, indices, 1, false,
+      base_vertex);
+  gpu_timing_attach(timing_query, event_index);
+}
+
+void Wrapper_glDrawElementsBaseVertexOES(GLenum mode, GLsizei count,
+                                         GLenum type, const void* indices,
+                                         GLint base_vertex) {
+  PFN_glDrawElementsBaseVertex next =
+      g_next_glDrawElementsBaseVertexOES.load(std::memory_order_acquire);
+  const GLuint timing_query = gpu_timing_begin();
+  if (next != nullptr) {
+    next(mode, count, type, indices, base_vertex);
+  }
+  gpu_timing_end(timing_query);
+  const int32_t event_index = record_draw_elements_guarded(
+      "glDrawElementsBaseVertexOES", mode, count, type, indices, 1, false,
+      base_vertex);
+  gpu_timing_attach(timing_query, event_index);
+}
+
+void Wrapper_glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count,
+                                               GLenum type,
+                                               const void* indices,
+                                               GLsizei instance_count,
+                                               GLint base_vertex) {
+  PFN_glDrawElementsInstancedBaseVertex next =
+      g_next_glDrawElementsInstancedBaseVertex.load(std::memory_order_acquire);
+  const GLuint timing_query = gpu_timing_begin();
+  if (next != nullptr) {
+    next(mode, count, type, indices, instance_count, base_vertex);
+  }
+  gpu_timing_end(timing_query);
+  const int32_t event_index = record_draw_elements_guarded(
+      "glDrawElementsInstancedBaseVertex", mode, count, type, indices,
+      instance_count, true, base_vertex);
+  gpu_timing_attach(timing_query, event_index);
+}
+
+void Wrapper_glDrawElementsInstancedBaseVertexEXT(GLenum mode, GLsizei count,
+                                                  GLenum type,
+                                                  const void* indices,
+                                                  GLsizei instance_count,
+                                                  GLint base_vertex) {
+  PFN_glDrawElementsInstancedBaseVertex next =
+      g_next_glDrawElementsInstancedBaseVertexEXT.load(
+          std::memory_order_acquire);
+  const GLuint timing_query = gpu_timing_begin();
+  if (next != nullptr) {
+    next(mode, count, type, indices, instance_count, base_vertex);
+  }
+  gpu_timing_end(timing_query);
+  const int32_t event_index = record_draw_elements_guarded(
+      "glDrawElementsInstancedBaseVertexEXT", mode, count, type, indices,
+      instance_count, true, base_vertex);
+  gpu_timing_attach(timing_query, event_index);
+}
+
+void Wrapper_glDrawElementsInstancedBaseVertexOES(GLenum mode, GLsizei count,
+                                                  GLenum type,
+                                                  const void* indices,
+                                                  GLsizei instance_count,
+                                                  GLint base_vertex) {
+  PFN_glDrawElementsInstancedBaseVertex next =
+      g_next_glDrawElementsInstancedBaseVertexOES.load(
+          std::memory_order_acquire);
+  const GLuint timing_query = gpu_timing_begin();
+  if (next != nullptr) {
+    next(mode, count, type, indices, instance_count, base_vertex);
+  }
+  gpu_timing_end(timing_query);
+  const int32_t event_index = record_draw_elements_guarded(
+      "glDrawElementsInstancedBaseVertexOES", mode, count, type, indices,
+      instance_count, true, base_vertex);
+  gpu_timing_attach(timing_query, event_index);
+}
+
+void Wrapper_glEnable(GLenum capability) {
+  PFN_glEnable next = g_next_glEnable.load(std::memory_order_acquire);
+  if (next != nullptr) next(capability);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().set_capability(static_cast<uint32_t>(capability), true);
+    }
+  } catch (...) { log_error("glEnable recording failed"); }
+}
+
+void Wrapper_glDisable(GLenum capability) {
+  PFN_glDisable next = g_next_glDisable.load(std::memory_order_acquire);
+  if (next != nullptr) next(capability);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().set_capability(static_cast<uint32_t>(capability), false);
+    }
+  } catch (...) { log_error("glDisable recording failed"); }
+}
+
+void Wrapper_glBlendFunc(GLenum source, GLenum destination) {
+  PFN_glBlendFunc next = g_next_glBlendFunc.load(std::memory_order_acquire);
+  if (next != nullptr) next(source, destination);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().set_blend_func(static_cast<uint32_t>(source),
+                             static_cast<uint32_t>(destination),
+                             static_cast<uint32_t>(source),
+                             static_cast<uint32_t>(destination));
+    }
+  } catch (...) { log_error("glBlendFunc recording failed"); }
+}
+
+void Wrapper_glBlendFuncSeparate(GLenum src_rgb, GLenum dst_rgb,
+                                 GLenum src_alpha, GLenum dst_alpha) {
+  PFN_glBlendFuncSeparate next =
+      g_next_glBlendFuncSeparate.load(std::memory_order_acquire);
+  if (next != nullptr) next(src_rgb, dst_rgb, src_alpha, dst_alpha);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().set_blend_func(static_cast<uint32_t>(src_rgb),
+                             static_cast<uint32_t>(dst_rgb),
+                             static_cast<uint32_t>(src_alpha),
+                             static_cast<uint32_t>(dst_alpha));
+    }
+  } catch (...) { log_error("glBlendFuncSeparate recording failed"); }
+}
+
+void Wrapper_glBlendEquation(GLenum mode) {
+  PFN_glBlendEquation next =
+      g_next_glBlendEquation.load(std::memory_order_acquire);
+  if (next != nullptr) next(mode);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().set_blend_equation(static_cast<uint32_t>(mode),
+                                 static_cast<uint32_t>(mode));
+    }
+  } catch (...) { log_error("glBlendEquation recording failed"); }
+}
+
+void Wrapper_glBlendEquationSeparate(GLenum mode_rgb, GLenum mode_alpha) {
+  PFN_glBlendEquationSeparate next =
+      g_next_glBlendEquationSeparate.load(std::memory_order_acquire);
+  if (next != nullptr) next(mode_rgb, mode_alpha);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().set_blend_equation(static_cast<uint32_t>(mode_rgb),
+                                 static_cast<uint32_t>(mode_alpha));
+    }
+  } catch (...) { log_error("glBlendEquationSeparate recording failed"); }
+}
+
+void Wrapper_glDepthMask(GLboolean flag) {
+  PFN_glDepthMask next = g_next_glDepthMask.load(std::memory_order_acquire);
+  if (next != nullptr) next(flag);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) state().set_depth_mask(flag != 0);
+  } catch (...) { log_error("glDepthMask recording failed"); }
+}
+
+void Wrapper_glDepthFunc(GLenum func) {
+  PFN_glDepthFunc next = g_next_glDepthFunc.load(std::memory_order_acquire);
+  if (next != nullptr) next(func);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) state().set_depth_func(static_cast<uint32_t>(func));
+  } catch (...) { log_error("glDepthFunc recording failed"); }
+}
+
+void Wrapper_glCullFace(GLenum mode) {
+  PFN_glCullFace next = g_next_glCullFace.load(std::memory_order_acquire);
+  if (next != nullptr) next(mode);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) state().set_cull_face(static_cast<uint32_t>(mode));
+  } catch (...) { log_error("glCullFace recording failed"); }
+}
+
+void Wrapper_glFrontFace(GLenum mode) {
+  PFN_glFrontFace next = g_next_glFrontFace.load(std::memory_order_acquire);
+  if (next != nullptr) next(mode);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) state().set_front_face(static_cast<uint32_t>(mode));
+  } catch (...) { log_error("glFrontFace recording failed"); }
+}
+
+void Wrapper_glColorMask(GLboolean red, GLboolean green, GLboolean blue,
+                         GLboolean alpha) {
+  PFN_glColorMask next = g_next_glColorMask.load(std::memory_order_acquire);
+  if (next != nullptr) next(red, green, blue, alpha);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) state().set_color_mask(red != 0, green != 0, blue != 0, alpha != 0);
+  } catch (...) { log_error("glColorMask recording failed"); }
+}
+
+void Wrapper_glStencilFunc(GLenum func, GLint ref, GLuint mask) {
+  PFN_glStencilFunc next = g_next_glStencilFunc.load(std::memory_order_acquire);
+  if (next != nullptr) next(func, ref, mask);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().set_stencil_func(0x0408u, static_cast<uint32_t>(func),
+                               static_cast<int32_t>(ref), static_cast<uint32_t>(mask));
+    }
+  } catch (...) { log_error("glStencilFunc recording failed"); }
+}
+
+void Wrapper_glStencilFuncSeparate(GLenum face, GLenum func, GLint ref,
+                                   GLuint mask) {
+  PFN_glStencilFuncSeparate next =
+      g_next_glStencilFuncSeparate.load(std::memory_order_acquire);
+  if (next != nullptr) next(face, func, ref, mask);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().set_stencil_func(static_cast<uint32_t>(face), static_cast<uint32_t>(func),
+                               static_cast<int32_t>(ref), static_cast<uint32_t>(mask));
+    }
+  } catch (...) { log_error("glStencilFuncSeparate recording failed"); }
+}
+
+void Wrapper_glStencilOp(GLenum fail, GLenum zfail, GLenum zpass) {
+  PFN_glStencilOp next = g_next_glStencilOp.load(std::memory_order_acquire);
+  if (next != nullptr) next(fail, zfail, zpass);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().set_stencil_op(0x0408u, static_cast<uint32_t>(fail),
+                             static_cast<uint32_t>(zfail), static_cast<uint32_t>(zpass));
+    }
+  } catch (...) { log_error("glStencilOp recording failed"); }
+}
+
+void Wrapper_glStencilOpSeparate(GLenum face, GLenum fail, GLenum zfail,
+                                 GLenum zpass) {
+  PFN_glStencilOpSeparate next =
+      g_next_glStencilOpSeparate.load(std::memory_order_acquire);
+  if (next != nullptr) next(face, fail, zfail, zpass);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().set_stencil_op(static_cast<uint32_t>(face), static_cast<uint32_t>(fail),
+                             static_cast<uint32_t>(zfail), static_cast<uint32_t>(zpass));
+    }
+  } catch (...) { log_error("glStencilOpSeparate recording failed"); }
+}
+
+void Wrapper_glStencilMask(GLuint mask) {
+  PFN_glStencilMask next = g_next_glStencilMask.load(std::memory_order_acquire);
+  if (next != nullptr) next(mask);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) state().set_stencil_mask(0x0408u, static_cast<uint32_t>(mask));
+  } catch (...) { log_error("glStencilMask recording failed"); }
+}
+
+void Wrapper_glStencilMaskSeparate(GLenum face, GLuint mask) {
+  PFN_glStencilMaskSeparate next =
+      g_next_glStencilMaskSeparate.load(std::memory_order_acquire);
+  if (next != nullptr) next(face, mask);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().set_stencil_mask(static_cast<uint32_t>(face), static_cast<uint32_t>(mask));
+    }
+  } catch (...) { log_error("glStencilMaskSeparate recording failed"); }
+}
+
+void Wrapper_glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
+  PFN_glScissor next = g_next_glScissor.load(std::memory_order_acquire);
+  if (next != nullptr) next(x, y, width, height);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) {
+      state().set_scissor(static_cast<int32_t>(x), static_cast<int32_t>(y),
+                          static_cast<int32_t>(width), static_cast<int32_t>(height));
+    }
+  } catch (...) { log_error("glScissor recording failed"); }
+}
+
+void Wrapper_glPolygonOffset(GLfloat factor, GLfloat units) {
+  PFN_glPolygonOffset next = g_next_glPolygonOffset.load(std::memory_order_acquire);
+  if (next != nullptr) next(factor, units);
+  try {
+    ensure_capture_started(true);
+    if (tracking_enabled()) state().set_polygon_offset(factor, units);
+  } catch (...) { log_error("glPolygonOffset recording failed"); }
+}
+
+void ensure_indirect_buffer_snapshot() {
+  try {
+    if (!tracking_enabled() || !state().capture_active()) return;
+    if (state().has_indirect_buffer_snapshot()) return;
+    if (g_mapped_buffers.find(kGlDrawIndirectBuffer) != g_mapped_buffers.end()) return;
+    static std::atomic<PFN_glGetBufferParameteriv> get_param{nullptr};
+    PFN_glGetBufferParameteriv param_fn = get_param.load(std::memory_order_acquire);
+    if (param_fn == nullptr) {
+      param_fn = reinterpret_cast<PFN_glGetBufferParameteriv>(
+          const_cast<void*>(resolve_next_proc("glGetBufferParameteriv")));
+      if (param_fn != nullptr) get_param.store(param_fn, std::memory_order_release);
+    }
+    PFN_glMapBufferRange map_fn = g_next_glMapBufferRange.load(std::memory_order_acquire);
+    if (map_fn == nullptr) {
+      map_fn = reinterpret_cast<PFN_glMapBufferRange>(
+          const_cast<void*>(resolve_next_proc("glMapBufferRange")));
+      if (map_fn != nullptr) g_next_glMapBufferRange.store(map_fn, std::memory_order_release);
+    }
+    PFN_glUnmapBuffer unmap_fn = g_next_glUnmapBuffer.load(std::memory_order_acquire);
+    if (unmap_fn == nullptr) {
+      unmap_fn = reinterpret_cast<PFN_glUnmapBuffer>(
+          const_cast<void*>(resolve_next_proc("glUnmapBuffer")));
+      if (unmap_fn != nullptr) g_next_glUnmapBuffer.store(unmap_fn, std::memory_order_release);
+    }
+    if (param_fn == nullptr || map_fn == nullptr || unmap_fn == nullptr) return;
+    GLint buffer_size = 0;
+    param_fn(kGlDrawIndirectBuffer, 0x8764u, &buffer_size);
+    if (buffer_size <= 0 || buffer_size > 262144) return;
+    void* pointer = map_fn(kGlDrawIndirectBuffer, 0, buffer_size, 0x0001u);
+    if (pointer == nullptr) return;
+    state().record_buffer_data(kGlDrawIndirectBuffer, pointer,
+                               static_cast<size_t>(buffer_size), 0u, true);
+    unmap_fn(kGlDrawIndirectBuffer);
+  } catch (...) {
+    log_error("indirect buffer snapshot failed");
+  }
+}
+
+void Wrapper_glDrawArraysIndirect(GLenum mode, const void* indirect) {
+  PFN_glDrawArraysIndirect next =
+      g_next_glDrawArraysIndirect.load(std::memory_order_acquire);
+  const GLuint timing_query = gpu_timing_begin();
+  if (next != nullptr) next(mode, indirect);
+  gpu_timing_end(timing_query);
+  int32_t event_index = -1;
+  try {
+    ensure_capture_started(true);
+    ensure_indirect_buffer_snapshot();
+    if (tracking_enabled()) {
+      event_index = state().record_draw_arrays_indirect(
+          "glDrawArraysIndirect", static_cast<uint32_t>(mode),
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(indirect)));
+    }
+  } catch (...) { log_error("glDrawArraysIndirect recording failed"); }
+  gpu_timing_attach(timing_query, event_index);
+}
+
+void Wrapper_glDrawElementsIndirect(GLenum mode, GLenum type,
+                                    const void* indirect) {
+  PFN_glDrawElementsIndirect next =
+      g_next_glDrawElementsIndirect.load(std::memory_order_acquire);
+  const GLuint timing_query = gpu_timing_begin();
+  if (next != nullptr) next(mode, type, indirect);
+  gpu_timing_end(timing_query);
+  int32_t event_index = -1;
+  try {
+    ensure_capture_started(true);
+    ensure_indirect_buffer_snapshot();
+    if (tracking_enabled()) {
+      event_index = state().record_draw_elements_indirect(
+          "glDrawElementsIndirect", static_cast<uint32_t>(mode),
+          static_cast<uint32_t>(type),
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(indirect)));
+    }
+  } catch (...) { log_error("glDrawElementsIndirect recording failed"); }
+  gpu_timing_attach(timing_query, event_index);
+}
+
+bool buffer_upload_target_recordable(uint32_t target, size_t size) {
+  if (!tracking_enabled()) return false;
+  if (target == kGlDrawIndirectBuffer) return true;
+  if ((target == 0x8F37u || target == 0x8892u) && state().capture_active()) {
+    return size > 0u && size <= 65536u;
+  }
+  return false;
+}
+
+
+void Wrapper_glBufferData(GLenum target, GLsizeiptr size, const void* data,
+                          GLenum usage) {
+  PFN_glBufferData next = g_next_glBufferData.load(std::memory_order_acquire);
+  if (next != nullptr) next(target, size, data, usage);
+  try {
+    const uint32_t target_value = static_cast<uint32_t>(target);
+    if (data != nullptr && size > 0 &&
+        buffer_upload_target_recordable(target_value, static_cast<size_t>(size))) {
+      state().record_buffer_data(target_value, data,
+                                 static_cast<size_t>(size), 0u, true);
+    }
+  } catch (...) { log_error("glBufferData recording failed"); }
+}
+
+void Wrapper_glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size,
+                             const void* data) {
+  PFN_glBufferSubData next =
+      g_next_glBufferSubData.load(std::memory_order_acquire);
+  if (next != nullptr) next(target, offset, size, data);
+  try {
+    const uint32_t target_value = static_cast<uint32_t>(target);
+    if (data != nullptr && size > 0 && offset >= 0 &&
+        buffer_upload_target_recordable(target_value, static_cast<size_t>(size))) {
+      state().record_buffer_data(
+          target_value, data, static_cast<size_t>(size),
+          static_cast<uint64_t>(offset), false);
+    }
+  } catch (...) { log_error("glBufferSubData recording failed"); }
+}
+
+void Wrapper_glCopyBufferSubData(GLenum read_target, GLenum write_target,
+                                  GLintptr read_offset, GLintptr write_offset,
+                                  GLsizeiptr size) {
+  PFN_glCopyBufferSubData next =
+      g_next_glCopyBufferSubData.load(std::memory_order_acquire);
+  if (next != nullptr) {
+    next(read_target, write_target, read_offset, write_offset, size);
+  }
+  try {
+    if (tracking_enabled() && state().capture_active() &&
+        read_offset >= 0 && write_offset >= 0 && size > 0 &&
+        static_cast<size_t>(size) <= 262144u) {
+      state().copy_buffer_data(
+          static_cast<uint32_t>(read_target),
+          static_cast<uint32_t>(write_target),
+          static_cast<uint64_t>(read_offset),
+          static_cast<uint64_t>(write_offset), static_cast<size_t>(size));
+    }
+  } catch (...) { log_error("glCopyBufferSubData recording failed"); }
+}
+
+GLuint Wrapper_glCreateShader(GLenum type) {
+  PFN_glCreateShader next = g_next_glCreateShader.load(std::memory_order_acquire);
+  GLuint shader = next != nullptr ? next(type) : 0u;
+  try {
+    if (shader != 0u && tracking_enabled()) {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      g_shader_types[shader] = type;
+    }
+  } catch (...) { log_error("glCreateShader recording failed"); }
+  return shader;
+}
+
+void Wrapper_glShaderSource(GLuint shader, GLsizei count,
+                            const GLchar* const* strings,
+                            const GLint* lengths) {
+  PFN_glShaderSource next =
+      g_next_glShaderSource.load(std::memory_order_acquire);
+  if (next != nullptr) next(shader, count, strings, lengths);
+  try {
+    if (!tracking_enabled() || shader == 0u || strings == nullptr || count <= 0) {
+      return;
+    }
+    std::string source;
+    size_t full_bytes = 0;
+    bool truncated = false;
+    for (GLsizei i = 0; i < count; ++i) {
+      if (strings[i] == nullptr) continue;
+      size_t length = 0;
+      if (lengths != nullptr && lengths[i] >= 0) {
+        length = static_cast<size_t>(lengths[i]);
+      } else {
+        length = std::strlen(strings[i]);
+      }
+      full_bytes += length;
+      if (source.size() < kMaxShaderSourceBytes) {
+        const size_t remaining = kMaxShaderSourceBytes - source.size();
+        const size_t take = length < remaining ? length : remaining;
+        source.append(strings[i], take);
+        if (take < length) truncated = true;
+      } else if (length > 0) {
+        truncated = true;
+      }
+    }
+    register_shader_source(shader, source, full_bytes, truncated);
+  } catch (...) { log_error("glShaderSource recording failed"); }
+}
+
+void Wrapper_glAttachShader(GLuint program, GLuint shader) {
+  PFN_glAttachShader next = g_next_glAttachShader.load(std::memory_order_acquire);
+  if (next != nullptr) next(program, shader);
+  try {
+    if (tracking_enabled() && program != 0u && shader != 0u) {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      g_program_shaders[program].insert(shader);
+    }
+  } catch (...) { log_error("glAttachShader recording failed"); }
+}
+
+void Wrapper_glDetachShader(GLuint program, GLuint shader) {
+  PFN_glDetachShader next = g_next_glDetachShader.load(std::memory_order_acquire);
+  if (next != nullptr) next(program, shader);
+  try {
+    if (program != 0u && shader != 0u) {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      auto it = g_program_shaders.find(program);
+      if (it != g_program_shaders.end()) {
+        it->second.erase(shader);
+        if (it->second.empty()) g_program_shaders.erase(it);
+      }
+    }
+  } catch (...) { log_error("glDetachShader recording failed"); }
+}
+
+void record_program_binary_resource(GLuint program, GLenum binary_format,
+                                    GLint length);
+
+void Wrapper_glProgramBinaryOES(GLuint program, GLenum binary_format,
+                               const void* binary, GLint length) {
+  PFN_glProgramBinaryOES next =
+      g_next_glProgramBinaryOES.load(std::memory_order_acquire);
+  if (next != nullptr) next(program, binary_format, binary, length);
+  try {
+    record_program_binary_resource(program, binary_format, length);
+  } catch (...) { log_error("glProgramBinaryOES recording failed"); }
+}
+
+void record_program_binary_resource(GLuint program, GLenum binary_format,
+                                    GLint length) {
+  if (program == 0u || !tracking_enabled()) return;
+  perfcattle::ResourceRecord record;
+  record.kind = "program";
+  record.name = "program_" + std::to_string(program);
+  record.length = length > 0 ? static_cast<uint64_t>(length) : 0u;
+  record.details = {{"gl_name", program},
+                    {"binary_format", binary_format},
+                    {"binary_bytes", length > 0 ? length : 0},
+                    {"binary_cached", true}};
+  const uint64_t key = kTagProgram | static_cast<uint64_t>(program);
+  (void)state().register_or_update_resource(key, record);
+}
+
+void Wrapper_glProgramBinary(GLuint program, GLenum binary_format,
+                             const void* binary, GLsizei length) {
+  PFN_glProgramBinary next =
+      g_next_glProgramBinary.load(std::memory_order_acquire);
+  if (next != nullptr) next(program, binary_format, binary, length);
+  try {
+    record_program_binary_resource(
+        program, binary_format, static_cast<GLint>(length));
+  } catch (...) { log_error("glProgramBinary recording failed"); }
+}
+
+void* Wrapper_glMapBufferRange(GLenum target, GLintptr offset,
+                               GLsizeiptr length, GLbitfield access) {
+  PFN_glMapBufferRange next =
+      g_next_glMapBufferRange.load(std::memory_order_acquire);
+  void* pointer = next != nullptr ? next(target, offset, length, access) : nullptr;
+  try {
+    if (pointer != nullptr && offset >= 0 && length > 0) {
+      const uint32_t target_value = static_cast<uint32_t>(target);
+      if (buffer_upload_target_recordable(
+              target_value, static_cast<size_t>(length))) {
+        g_mapped_buffers[target] = MappedBufferRange{pointer, offset, length};
+      }
+    }
+  } catch (...) { log_error("glMapBufferRange recording failed"); }
+  return pointer;
+}
+
+GLboolean Wrapper_glUnmapBuffer(GLenum target) {
+  PFN_glUnmapBuffer next =
+      g_next_glUnmapBuffer.load(std::memory_order_acquire);
+  try {
+    const auto mapped = g_mapped_buffers.find(target);
+    if (mapped != g_mapped_buffers.end()) {
+      const MappedBufferRange info = mapped->second;
+      g_mapped_buffers.erase(mapped);
+      if (tracking_enabled() && info.pointer != nullptr && info.length > 0) {
+        state().record_buffer_data(
+            static_cast<uint32_t>(target), info.pointer,
+            static_cast<size_t>(info.length),
+            static_cast<uint64_t>(info.offset), false);
+      }
+    }
+  } catch (...) { log_error("glUnmapBuffer recording failed"); }
+  return next != nullptr ? next(target) : static_cast<GLboolean>(0);
+}
+
+void Wrapper_glLinkProgram(GLuint program) {
+  PFN_glLinkProgram next = g_next_glLinkProgram.load(std::memory_order_acquire);
+  if (next != nullptr) next(program);
+  try {
+    if (program != 0u && tracking_enabled()) {
+      (void)register_program_linked(program);
+    }
+  } catch (...) { log_error("glLinkProgram recording failed"); }
 }
 
 EGLSurface Wrapper_eglCreateWindowSurface(EGLDisplay display, EGLConfig config,
@@ -1457,6 +2518,17 @@ EGLBoolean Wrapper_eglSwapBuffers(EGLDisplay display, EGLSurface surface) {
   EGLBoolean result =
       next != nullptr ? next(display, surface) : static_cast<EGLBoolean>(0);
   if (next != nullptr && result == EGL_TRUE) {
+    int timing_wait_ms = 0;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      if (g_gpu_timing_enabled && state().capture_active() &&
+          state().remaining_frames() == 1u) {
+        // Completing swap: briefly wait so the final frame's GPU times land
+        // in the capture instead of being lost when the writer finalizes.
+        timing_wait_ms = 200;
+      }
+    }
+    poll_gpu_timings(timing_wait_ms);
     // The Present boundary handles wait_trigger start and cancel. When the
     // capture starts here (or a cancel was observed), this Present is not
     // recorded and any pre-swap thumbnail attempt is dropped.
@@ -1482,6 +2554,15 @@ EGLBoolean Wrapper_eglSwapBuffersWithDamageKHR(EGLDisplay display,
       next != nullptr ? next(display, surface, rects, n_rects)
                       : static_cast<EGLBoolean>(0);
   if (next != nullptr && result == EGL_TRUE) {
+    int timing_wait_ms = 0;
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      if (g_gpu_timing_enabled && state().capture_active() &&
+          state().remaining_frames() == 1u) {
+        timing_wait_ms = 200;
+      }
+    }
+    poll_gpu_timings(timing_wait_ms);
     if (handle_present_boundary() == BoundaryAction::kContinue) {
       commit_thumbnail_attempt(std::move(attempt));
       const uint32_t rect_count =
@@ -1585,6 +2666,31 @@ extern "C" PERFCATTLE_GLES_EXPORT void* AndroidGLESLayer_GetProcAddress(
                                  std::memory_order_release);
       return next;
     }
+    if (std::strcmp(name, "glGenQueries") == 0) {
+      if (next == nullptr) {
+        return nullptr;
+      }
+      g_next_glGenQueries.store(reinterpret_cast<PFN_glGenQueries>(next),
+                                std::memory_order_release);
+      return next;
+    }
+    if (std::strcmp(name, "glDeleteQueries") == 0) {
+      if (next == nullptr) {
+        return nullptr;
+      }
+      g_next_glDeleteQueries.store(reinterpret_cast<PFN_glDeleteQueries>(next),
+                                   std::memory_order_release);
+      return next;
+    }
+    if (std::strcmp(name, "glGetQueryObjectuiv") == 0) {
+      if (next == nullptr) {
+        return nullptr;
+      }
+      g_next_glGetQueryObjectuiv.store(
+          reinterpret_cast<PFN_glGetQueryObjectuiv>(next),
+          std::memory_order_release);
+      return next;
+    }
 #define PERFCATTLE_GLES_INTERCEPT(NAME, TYPE, SLOT, WRAPPER)              \
   if (std::strcmp(name, #NAME) == 0) {                                   \
     if (next == nullptr) {                                               \
@@ -1614,6 +2720,9 @@ extern "C" PERFCATTLE_GLES_EXPORT void* AndroidGLESLayer_GetProcAddress(
                               g_next_glDrawArrays, Wrapper_glDrawArrays)
     PERFCATTLE_GLES_INTERCEPT(glDrawElements, PFN_glDrawElements,
                               g_next_glDrawElements, Wrapper_glDrawElements)
+    PERFCATTLE_GLES_INTERCEPT(glDrawRangeElements, PFN_glDrawRangeElements,
+                              g_next_glDrawRangeElements,
+                              Wrapper_glDrawRangeElements)
     PERFCATTLE_GLES_INTERCEPT(glDrawArraysInstanced, PFN_glDrawArraysInstanced,
                               g_next_glDrawArraysInstanced,
                               Wrapper_glDrawArraysInstanced)
@@ -1621,6 +2730,128 @@ extern "C" PERFCATTLE_GLES_EXPORT void* AndroidGLESLayer_GetProcAddress(
                               PFN_glDrawElementsInstanced,
                               g_next_glDrawElementsInstanced,
                               Wrapper_glDrawElementsInstanced)
+    PERFCATTLE_GLES_INTERCEPT(glDrawElementsBaseVertex,
+                              PFN_glDrawElementsBaseVertex,
+                              g_next_glDrawElementsBaseVertex,
+                              Wrapper_glDrawElementsBaseVertex)
+    PERFCATTLE_GLES_INTERCEPT(glDrawElementsBaseVertexEXT,
+                              PFN_glDrawElementsBaseVertex,
+                              g_next_glDrawElementsBaseVertexEXT,
+                              Wrapper_glDrawElementsBaseVertexEXT)
+    PERFCATTLE_GLES_INTERCEPT(glDrawElementsBaseVertexOES,
+                              PFN_glDrawElementsBaseVertex,
+                              g_next_glDrawElementsBaseVertexOES,
+                              Wrapper_glDrawElementsBaseVertexOES)
+    PERFCATTLE_GLES_INTERCEPT(glDrawElementsInstancedBaseVertex,
+                              PFN_glDrawElementsInstancedBaseVertex,
+                              g_next_glDrawElementsInstancedBaseVertex,
+                              Wrapper_glDrawElementsInstancedBaseVertex)
+    PERFCATTLE_GLES_INTERCEPT(glDrawElementsInstancedBaseVertexEXT,
+                              PFN_glDrawElementsInstancedBaseVertex,
+                              g_next_glDrawElementsInstancedBaseVertexEXT,
+                              Wrapper_glDrawElementsInstancedBaseVertexEXT)
+    PERFCATTLE_GLES_INTERCEPT(glDrawElementsInstancedBaseVertexOES,
+                              PFN_glDrawElementsInstancedBaseVertex,
+                              g_next_glDrawElementsInstancedBaseVertexOES,
+                              Wrapper_glDrawElementsInstancedBaseVertexOES)
+    PERFCATTLE_GLES_INTERCEPT(glDrawArraysIndirect,
+                              PFN_glDrawArraysIndirect,
+                              g_next_glDrawArraysIndirect,
+                              Wrapper_glDrawArraysIndirect)
+    PERFCATTLE_GLES_INTERCEPT(glDrawElementsIndirect,
+                              PFN_glDrawElementsIndirect,
+                              g_next_glDrawElementsIndirect,
+                              Wrapper_glDrawElementsIndirect)
+    PERFCATTLE_GLES_INTERCEPT(glEnable, PFN_glEnable, g_next_glEnable,
+                              Wrapper_glEnable)
+    PERFCATTLE_GLES_INTERCEPT(glDisable, PFN_glDisable, g_next_glDisable,
+                              Wrapper_glDisable)
+    PERFCATTLE_GLES_INTERCEPT(glBlendFunc, PFN_glBlendFunc,
+                              g_next_glBlendFunc, Wrapper_glBlendFunc)
+    PERFCATTLE_GLES_INTERCEPT(glBlendFuncSeparate, PFN_glBlendFuncSeparate,
+                              g_next_glBlendFuncSeparate,
+                              Wrapper_glBlendFuncSeparate)
+    PERFCATTLE_GLES_INTERCEPT(glBlendEquation, PFN_glBlendEquation,
+                              g_next_glBlendEquation,
+                              Wrapper_glBlendEquation)
+    PERFCATTLE_GLES_INTERCEPT(glBlendEquationSeparate,
+                              PFN_glBlendEquationSeparate,
+                              g_next_glBlendEquationSeparate,
+                              Wrapper_glBlendEquationSeparate)
+    PERFCATTLE_GLES_INTERCEPT(glDepthMask, PFN_glDepthMask,
+                              g_next_glDepthMask, Wrapper_glDepthMask)
+    PERFCATTLE_GLES_INTERCEPT(glDepthFunc, PFN_glDepthFunc,
+                              g_next_glDepthFunc, Wrapper_glDepthFunc)
+    PERFCATTLE_GLES_INTERCEPT(glCullFace, PFN_glCullFace,
+                              g_next_glCullFace, Wrapper_glCullFace)
+    PERFCATTLE_GLES_INTERCEPT(glFrontFace, PFN_glFrontFace,
+                              g_next_glFrontFace, Wrapper_glFrontFace)
+    PERFCATTLE_GLES_INTERCEPT(glColorMask, PFN_glColorMask,
+                              g_next_glColorMask, Wrapper_glColorMask)
+    PERFCATTLE_GLES_INTERCEPT(glStencilFunc, PFN_glStencilFunc,
+                              g_next_glStencilFunc, Wrapper_glStencilFunc)
+    PERFCATTLE_GLES_INTERCEPT(glStencilFuncSeparate,
+                              PFN_glStencilFuncSeparate,
+                              g_next_glStencilFuncSeparate,
+                              Wrapper_glStencilFuncSeparate)
+    PERFCATTLE_GLES_INTERCEPT(glStencilOp, PFN_glStencilOp,
+                              g_next_glStencilOp, Wrapper_glStencilOp)
+    PERFCATTLE_GLES_INTERCEPT(glStencilOpSeparate,
+                              PFN_glStencilOpSeparate,
+                              g_next_glStencilOpSeparate,
+                              Wrapper_glStencilOpSeparate)
+    PERFCATTLE_GLES_INTERCEPT(glStencilMask, PFN_glStencilMask,
+                              g_next_glStencilMask, Wrapper_glStencilMask)
+    PERFCATTLE_GLES_INTERCEPT(glStencilMaskSeparate,
+                              PFN_glStencilMaskSeparate,
+                              g_next_glStencilMaskSeparate,
+                              Wrapper_glStencilMaskSeparate)
+    PERFCATTLE_GLES_INTERCEPT(glScissor, PFN_glScissor, g_next_glScissor,
+                              Wrapper_glScissor)
+    PERFCATTLE_GLES_INTERCEPT(glPolygonOffset, PFN_glPolygonOffset,
+                              g_next_glPolygonOffset,
+                              Wrapper_glPolygonOffset)
+    PERFCATTLE_GLES_INTERCEPT(glCreateShader, PFN_glCreateShader,
+                              g_next_glCreateShader,
+                              Wrapper_glCreateShader)
+    PERFCATTLE_GLES_INTERCEPT(glShaderSource, PFN_glShaderSource,
+                              g_next_glShaderSource,
+                              Wrapper_glShaderSource)
+    PERFCATTLE_GLES_INTERCEPT(glAttachShader, PFN_glAttachShader,
+                              g_next_glAttachShader,
+                              Wrapper_glAttachShader)
+    PERFCATTLE_GLES_INTERCEPT(glDetachShader, PFN_glDetachShader,
+                              g_next_glDetachShader,
+                              Wrapper_glDetachShader)
+    PERFCATTLE_GLES_INTERCEPT(glLinkProgram, PFN_glLinkProgram,
+                              g_next_glLinkProgram,
+                              Wrapper_glLinkProgram)
+    PERFCATTLE_GLES_INTERCEPT(glProgramBinaryOES, PFN_glProgramBinaryOES,
+                              g_next_glProgramBinaryOES,
+                              Wrapper_glProgramBinaryOES)
+    PERFCATTLE_GLES_INTERCEPT(glProgramBinary, PFN_glProgramBinary,
+                              g_next_glProgramBinary,
+                              Wrapper_glProgramBinary)
+    PERFCATTLE_GLES_INTERCEPT(glMapBufferRange, PFN_glMapBufferRange,
+                              g_next_glMapBufferRange,
+                              Wrapper_glMapBufferRange)
+    PERFCATTLE_GLES_INTERCEPT(glUnmapBuffer, PFN_glUnmapBuffer,
+                              g_next_glUnmapBuffer,
+                              Wrapper_glUnmapBuffer)
+    PERFCATTLE_GLES_INTERCEPT(glBeginQuery, PFN_glBeginQuery,
+                              g_next_glBeginQuery,
+                              Wrapper_glBeginQuery)
+    PERFCATTLE_GLES_INTERCEPT(glEndQuery, PFN_glEndQuery,
+                              g_next_glEndQuery,
+                              Wrapper_glEndQuery)
+    PERFCATTLE_GLES_INTERCEPT(glBufferData, PFN_glBufferData,
+                              g_next_glBufferData, Wrapper_glBufferData)
+    PERFCATTLE_GLES_INTERCEPT(glBufferSubData, PFN_glBufferSubData,
+                              g_next_glBufferSubData,
+                              Wrapper_glBufferSubData)
+    PERFCATTLE_GLES_INTERCEPT(glCopyBufferSubData, PFN_glCopyBufferSubData,
+                              g_next_glCopyBufferSubData,
+                              Wrapper_glCopyBufferSubData)
 #undef PERFCATTLE_GLES_INTERCEPT
     if (std::strcmp(name, "eglCreateWindowSurface") == 0) {
       if (next == nullptr) {
@@ -1723,8 +2954,62 @@ extern "C" void PerfCattleGlesLayer_ResetForTesting() {
   g_next_glBindFramebuffer.store(nullptr, std::memory_order_release);
   g_next_glDrawArrays.store(nullptr, std::memory_order_release);
   g_next_glDrawElements.store(nullptr, std::memory_order_release);
+  g_next_glDrawRangeElements.store(nullptr, std::memory_order_release);
   g_next_glDrawArraysInstanced.store(nullptr, std::memory_order_release);
   g_next_glDrawElementsInstanced.store(nullptr, std::memory_order_release);
+  g_next_glDrawElementsBaseVertex.store(nullptr, std::memory_order_release);
+  g_next_glDrawElementsBaseVertexEXT.store(nullptr,
+                                           std::memory_order_release);
+  g_next_glDrawElementsBaseVertexOES.store(nullptr,
+                                           std::memory_order_release);
+  g_next_glDrawElementsInstancedBaseVertex.store(
+      nullptr, std::memory_order_release);
+  g_next_glDrawElementsInstancedBaseVertexEXT.store(
+      nullptr, std::memory_order_release);
+  g_next_glDrawElementsInstancedBaseVertexOES.store(
+      nullptr, std::memory_order_release);
+  g_next_glDrawArraysIndirect.store(nullptr, std::memory_order_release);
+  g_next_glDrawElementsIndirect.store(nullptr, std::memory_order_release);
+  g_next_glEnable.store(nullptr, std::memory_order_release);
+  g_next_glDisable.store(nullptr, std::memory_order_release);
+  g_next_glBlendFunc.store(nullptr, std::memory_order_release);
+  g_next_glBlendFuncSeparate.store(nullptr, std::memory_order_release);
+  g_next_glBlendEquation.store(nullptr, std::memory_order_release);
+  g_next_glBlendEquationSeparate.store(nullptr, std::memory_order_release);
+  g_next_glDepthMask.store(nullptr, std::memory_order_release);
+  g_next_glDepthFunc.store(nullptr, std::memory_order_release);
+  g_next_glCullFace.store(nullptr, std::memory_order_release);
+  g_next_glFrontFace.store(nullptr, std::memory_order_release);
+  g_next_glColorMask.store(nullptr, std::memory_order_release);
+  g_next_glStencilFunc.store(nullptr, std::memory_order_release);
+  g_next_glStencilFuncSeparate.store(nullptr, std::memory_order_release);
+  g_next_glStencilOp.store(nullptr, std::memory_order_release);
+  g_next_glStencilOpSeparate.store(nullptr, std::memory_order_release);
+  g_next_glStencilMask.store(nullptr, std::memory_order_release);
+  g_next_glStencilMaskSeparate.store(nullptr, std::memory_order_release);
+  g_next_glScissor.store(nullptr, std::memory_order_release);
+  g_next_glPolygonOffset.store(nullptr, std::memory_order_release);
+  g_next_glCreateShader.store(nullptr, std::memory_order_release);
+  g_next_glShaderSource.store(nullptr, std::memory_order_release);
+  g_next_glAttachShader.store(nullptr, std::memory_order_release);
+  g_next_glDetachShader.store(nullptr, std::memory_order_release);
+  g_next_glLinkProgram.store(nullptr, std::memory_order_release);
+  g_next_glProgramBinaryOES.store(nullptr, std::memory_order_release);
+  g_next_glProgramBinary.store(nullptr, std::memory_order_release);
+  g_next_glMapBufferRange.store(nullptr, std::memory_order_release);
+  g_next_glUnmapBuffer.store(nullptr, std::memory_order_release);
+  g_mapped_buffers.clear();
+  g_gpu_timing_enabled = false;
+  g_timer_extension_ok = false;
+  g_app_timer_active = false;
+  g_timing_query_pool.clear();
+  g_timing_query_next = 0;
+  g_pending_timings.clear();
+  g_next_glBufferData.store(nullptr, std::memory_order_release);
+  g_next_glBufferSubData.store(nullptr, std::memory_order_release);
+  g_next_glCopyBufferSubData.store(nullptr, std::memory_order_release);
+  g_shader_types.clear();
+  g_program_shaders.clear();
   g_next_eglCreateWindowSurface.store(nullptr, std::memory_order_release);
   g_next_eglCreateContext.store(nullptr, std::memory_order_release);
   g_next_eglMakeCurrent.store(nullptr, std::memory_order_release);

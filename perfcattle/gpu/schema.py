@@ -40,6 +40,8 @@ import struct
 from pathlib import Path
 from typing import Any
 
+from perfcattle.gpu.analysis import capture_draw_analysis
+
 CAPTURE_FORMAT = "perfcattle-gpu-capture"
 CAPTURE_FORMAT_VERSION = 1
 SUPPORTED_APIS = ("d3d11", "vulkan", "gles", "d3d12")
@@ -441,6 +443,7 @@ def summarize_capture(document: Any) -> dict:
     event_counts = _count_by_kind(events)
     resource_counts = _count_by_kind(resources)
     thumbnail_info = capture_thumbnail_info(document)
+    draw_analysis = capture_draw_analysis(events, resources)
 
     frame = document.get("frame")
     frame_index: Any = None
@@ -475,6 +478,7 @@ def summarize_capture(document: Any) -> dict:
         "warning_count": len(warnings),
         "has_thumbnail": thumbnail_info is not None,
         "thumbnail": thumbnail_info,
+        **draw_analysis,
     }
 
 

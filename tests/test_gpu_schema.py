@@ -636,3 +636,104 @@ def test_native_generated_thumbnail_fixture_if_present():
     else:
         assert summary["has_thumbnail"] is False
         assert summary["thumbnail"] is None
+
+
+def test_summarize_capture_draw_analysis_and_shader_metadata():
+    doc = make_document()
+    doc["resources"].extend(
+        [
+            {
+                "id": 10,
+                "kind": "shader",
+                "name": "shader_7",
+                "details": {
+                    "gl_name": 7,
+                    "stage": "GL_FRAGMENT_SHADER",
+                    "source": "void main() {}",
+                },
+            },
+            {
+                "id": 11,
+                "kind": "program",
+                "name": "program_9",
+                "details": {
+                    "gl_name": 9,
+                    "shaders": [{"gl_name": 7, "resource": 10}],
+                },
+            },
+        ]
+    )
+    doc["events"] = [
+        {
+            "index": 0,
+            "kind": "draw",
+            "name": "glDrawElementsIndirect",
+            "timestamp_ns": 1000,
+            "details": {
+                "draw_kind": "elements_indirect",
+                "primitive_mode": 4,
+                "indexed": True,
+                "indirect": True,
+                "indirect_args_known": True,
+                "index_count": 6,
+                "instance_count": 3,
+                "instanced": True,
+                "program": 11,
+                "framebuffer": 5,
+                "viewport": [0, 0, 1724, 795],
+                "render_state": {
+                    "blend": True,
+                    "depth_test": True,
+                    "depth_mask": False,
+                    "cull_face": True,
+                    "stencil_test": False,
+                    "scissor_test": False,
+                    "polygon_offset_fill": False,
+                },
+            },
+        },
+        {
+            "index": 1,
+            "kind": "draw",
+            "name": "glDrawElements",
+            "timestamp_ns": 2000,
+            "details": {
+                "draw_kind": "elements",
+                "primitive_mode": 4,
+                "indexed": True,
+                "index_count": 3,
+                "instance_count": 1,
+                "program": 11,
+                "framebuffer": 5,
+                "viewport": [0, 0, 1724, 795],
+                "render_state": {
+                    "blend": False,
+                    "depth_test": True,
+                    "depth_mask": True,
+                },
+            },
+        },
+    ]
+
+    summary = summarize_capture(doc)
+
+    assert summary["draw_count"] == 2
+    assert summary["draw_kind_counts"] == {
+        "elements_indirect": 1,
+        "elements": 1,
+    }
+    assert summary["indirect_draw_count"] == 1
+    assert summary["indirect_unknown_args_count"] == 0
+    assert summary["instanced_draw_count"] == 1
+    assert summary["index_count_total"] == 9
+    assert summary["primitive_count"] == 7  # 6/3 triangles * 3 instances + 3/3
+    assert summary["render_state_draw_counts"]["blend"] == 1
+    assert summary["render_state_draw_counts"]["depth_no_write"] == 1
+    assert summary["program_count"] == 1
+    assert summary["program_linked_count"] == 1
+    assert summary["shader_count"] == 1
+    assert summary["shader_source_count"] == 1
+    assert summary["top_programs"][0]["name"] == "program_9"
+    assert summary["top_programs"][0]["draws"] == 2
+    assert summary["render_targets"][0]["width"] == 1724
+    assert summary["render_targets"][0]["draws"] == 2

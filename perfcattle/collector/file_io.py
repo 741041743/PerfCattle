@@ -505,6 +505,17 @@ class FileIO(ReusableCollector):
             "sample_epoch_ms": int((self.last_sample_time or time.time()) * 1000),
             "error": self.fallback_reason if status is not MetricStatus.OK else None,
         }
+        if noLog is False and status is MetricStatus.OK:
+            sample_time = self.last_sample_time or time.time()
+            if sample_time != self._last_logged_sample_time:
+                apm_time = self.format_log_time(sample_time)
+                _f.add_log(
+                    os.path.join(_f.report_dir, "file_read.log"), apm_time, read_kb
+                )
+                _f.add_log(
+                    os.path.join(_f.report_dir, "file_write.log"), apm_time, write_kb
+                )
+                self._last_logged_sample_time = sample_time
         if unified:
             return {
                 "read": MetricSample("file_read", read_kb, "KB", status.value, self.last_source, self.last_scope, sample_epoch_ms=self.last_sample["sample_epoch_ms"], error=self.last_sample["error"]).to_dict(),

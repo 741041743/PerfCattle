@@ -933,6 +933,26 @@ def archive_gpu_capture(
             raise ValueError(
                 "GPU capture directory has no capture files: {}".format(source)
             )
+        # Frame-scoped Adreno hardware counters (optional): stored next to the
+        # capture and mirrored into the manifest entry so reports keep the
+        # per-frame GPU data without re-parsing the event stream.
+        frame_counters = (
+            (extra or {}).get("frame_gpu_counters")
+            if isinstance(extra, dict)
+            else None
+        )
+        if isinstance(frame_counters, dict) and frame_counters:
+            try:
+                _atomic_write_text(
+                    dest_dir / "gpu_counters.json",
+                    json.dumps(frame_counters, ensure_ascii=False, indent=2)
+                    + "\n",
+                )
+            except Exception:
+                logger.debug(
+                    "failed to write gpu_counters.json for %s", dest_name,
+                    exc_info=True,
+                )
         validation_errors = validate_capture_files(dest_dir)
         archived_thumbnail = None
         if not validation_errors:
@@ -1061,6 +1081,8 @@ def archive_gpu_capture(
             entry["warnings"] = merged_warnings
         if isinstance(extra, dict):
             entry.update(extra)
+        if isinstance(frame_counters, dict) and frame_counters:
+            entry["has_frame_counters"] = True
         manifest = load_manifest(scene)
         manifest.setdefault("captures", []).append(entry)
         write_manifest(scene, manifest)

@@ -44,6 +44,7 @@ from perfcattle.desktop.theme import (
 )
 from perfcattle.desktop.widgets.capture_detail import CaptureDetail
 from perfcattle.desktop.widgets.gpu_capture_detail import GpuCaptureDetail
+from perfcattle.desktop.widgets.live_charts import LiveCharts
 from perfcattle.desktop.widgets.log_panel import LogPanel
 from perfcattle.desktop.widgets.logcat_panel import LogcatController, LogcatPanel
 from perfcattle.desktop.widgets.metric_grid import METRIC_TITLES, MetricGrid
@@ -103,6 +104,12 @@ DEFAULT_ENABLED_SETTING_KEYS = frozenset({
     "collectFps",
     "collectFpsSurfaceView",
     "collectGpu",
+    "collectGpuStats",
+    "collectBattery",
+    "collectMemoryDetail",
+    "collectThermal",
+    "collectCpuCore",
+    "collectDisk",
 })
 
 
@@ -183,8 +190,19 @@ class LivePage(QWidget):
         self._unity_terminal = False
         self._unity_failure_logged = False
         self._gpu_in_flight = False
+        self._gpu_armed = False
+        self._gpu_triggered = False
+        self._gpu_trigger_in_flight = False
+        self._gpu_detected_api = ""
         self._gpu_failure_logged = False
         self._gpu_cancel_event = None
+        self._unified_in_flight = False
+        self._unified_armed = False
+        self._unified_triggered = False
+        self._unified_trigger_in_flight = False
+        self._unified_failure_logged = False
+        self._unified_cancel_event = None
+        self._unified_mode = "strict_single_step"
         self._unity_connected = False
         self._unity_target_key = None
         self._unity_recording = False
@@ -230,6 +248,8 @@ class LivePage(QWidget):
         self._update_unity_controls()
         self._update_ios_deps_controls()
         self._update_logcat_controls()
+        self._reset_gpu_mode_for_platform()
+        self._update_gpu_controls()
         self._set_running(False)
         self._set_status("就绪")
 
@@ -441,6 +461,16 @@ class LivePage(QWidget):
         self.metric_grid = MetricGrid(content)
         root.addWidget(self.metric_grid)
 
+        charts_head = section_header(
+            "实时曲线",
+            "CPU / 内存 / FPS / GPU / 频率 / 带宽 / 温度等指标随时间变化",
+            parent=content,
+        )
+        root.addWidget(charts_head)
+        self.live_charts = LiveCharts(content)
+        self.live_charts.setObjectName("liveCharts")
+        root.addWidget(self.live_charts)
+
         # --- Unity Profiler / MemoryProfiler / FrameDebugger -----------------
         self.unity_card = Card(content)
         self.unity_card.setObjectName("liveUnityPanel")
@@ -594,7 +624,7 @@ class LivePage(QWidget):
         unity_layout.addWidget(self.unity_captures_container)
         root.addWidget(self.unity_card)
 
-        # --- desktop GPU capture card ---------------------------------------
+        # --- GPU capture card -----------------------------------------------
         gpu_panel = Card(content)
         gpu_panel.setObjectName("liveGpuPanel")
         gpu_layout = gpu_panel.layout()
@@ -609,22 +639,112 @@ class LivePage(QWidget):
         gpu_layout.addWidget(
             section_header(
                 "GPU 抓帧",
-                "捕获本地 D3D11 / D3D12 程序帧数据",
+                "抓取 Android Vulkan / GLES 或本地 D3D11 / D3D12 帧数据",
                 right_widget=self.gpu_attach_last_check,
                 parent=gpu_panel,
             )
         )
 
-        self.gpu_exe_edit = QLineEdit(gpu_panel)
+        self.gpu_hint_label = QLabel("", gpu_panel)
+        self.gpu_hint_label.setObjectName("gpuHintLabel")
+        self.gpu_hint_label.setProperty("role", "fieldLabel")
+        self.gpu_hint_label.setWordWrap(True)
+        gpu_layout.addWidget(self.gpu_hint_label)
+
+        def gpu_label(text):
+            label = QLabel(text, gpu_panel)
+            label.setProperty("role", "fieldLabel")
+            return label
+
+        self.gpu_mode_combo = QComboBox(gpu_panel)
+        self.gpu_mode_combo.setObjectName("gpuModeCombo")
+        self.gpu_mode_combo.addItem("当前 Android 应用", "android")
+        self.gpu_mode_combo.addItem("Windows 本地程序", "desktop")
+        self.gpu_mode_combo.setToolTip(
+            "当前 Android 应用沿用上方选择的设备与包名，自动解析 Activity 并重启应用抓帧；Windows 程序抓取本地 D3D11 / D3D12 进程"
+        )
+        gpu_row0 = QHBoxLayout()
+        gpu_row0.setContentsMargins(0, 0, 0, 0)
+        gpu_row0.setSpacing(8)
+        gpu_row0.addWidget(gpu_label("抓帧目标"))
+        gpu_row0.addWidget(self.gpu_mode_combo)
+        gpu_row0.addStretch(1)
+        gpu_layout.addLayout(gpu_row0)
+
+        # Android target row (reuses device/package selected above).
+        self.gpu_android_row_widget = QWidget(gpu_panel)
+        self.gpu_android_row_widget.setObjectName("gpuAndroidRow")
+        android_layout = QVBoxLayout(self.gpu_android_row_widget)
+        android_layout.setContentsMargins(0, 0, 0, 0)
+        android_layout.setSpacing(8)
+        android_target_row = QHBoxLayout()
+        android_target_row.setContentsMargins(0, 0, 0, 0)
+        android_target_row.setSpacing(8)
+        android_target_row.addWidget(gpu_label("当前应用"))
+        self.gpu_android_target_label = QLabel(
+            "请先在上方选择 Android 设备与包名", self.gpu_android_row_widget
+        )
+        self.gpu_android_target_label.setObjectName("gpuAndroidTargetLabel")
+        self.gpu_android_target_label.setWordWrap(True)
+        android_target_row.addWidget(self.gpu_android_target_label, 1)
+        android_layout.addLayout(android_target_row)
+        android_options_row = QHBoxLayout()
+        android_options_row.setContentsMargins(0, 0, 0, 0)
+        android_options_row.setSpacing(8)
+        android_options_row.addWidget(gpu_label("API"))
+        self.gpu_api_combo = QComboBox(self.gpu_android_row_widget)
+        self.gpu_api_combo.setObjectName("gpuApiCombo")
+        self.gpu_api_combo.addItem("自动检测（推荐）", "auto")
+        self.gpu_api_combo.addItem("Vulkan", "vulkan")
+        self.gpu_api_combo.addItem("GLES / EGL", "gles")
+        self.gpu_api_combo.setToolTip(
+            "默认根据正在运行的游戏进程自动识别 Vulkan / GLES；也可以手动指定，需与游戏实际使用的图形 API 一致"
+        )
+        android_options_row.addWidget(self.gpu_api_combo)
+        android_options_row.addSpacing(8)
+        android_options_row.addWidget(gpu_label("状态"))
+        self.gpu_android_state_label = QLabel("未准备", self.gpu_android_row_widget)
+        self.gpu_android_state_label.setObjectName("gpuAndroidStateLabel")
+        self.gpu_android_state_label.setProperty("status", "idle")
+        android_options_row.addWidget(self.gpu_android_state_label)
+        android_options_row.addSpacing(8)
+        self.gpu_timing_check = QCheckBox("逐Draw GPU计时", self.gpu_android_row_widget)
+        self.gpu_timing_check.setObjectName("gpuTimingCheck")
+        self.gpu_timing_check.setToolTip(
+            "用 GL_EXT_disjoint_timer_query 记录每个 draw 的 GPU 执行时间（抓帧结果里出现 GPU 耗时列和最慢 draw 排名）。"
+            "需要应用使用 GLES 且驱动支持；每帧数百个 draw 时开销很小，默认关闭"
+        )
+        android_options_row.addWidget(self.gpu_timing_check)
+        android_options_row.addStretch(1)
+        android_layout.addLayout(android_options_row)
+        gpu_layout.addWidget(self.gpu_android_row_widget)
+
+        # Windows local executable row.
+        self.gpu_desktop_row_widget = QWidget(gpu_panel)
+        self.gpu_desktop_row_widget.setObjectName("gpuDesktopRow")
+        desktop_row = QHBoxLayout(self.gpu_desktop_row_widget)
+        desktop_row.setContentsMargins(0, 0, 0, 0)
+        desktop_row.setSpacing(8)
+        self.gpu_exe_edit = QLineEdit(self.gpu_desktop_row_widget)
         self.gpu_exe_edit.setObjectName("gpuExeEdit")
         self.gpu_exe_edit.setPlaceholderText("目标程序路径 (.exe)")
         self.gpu_browse_button = QPushButton(
-            icons.icon("folder", COLORS["text_secondary"], 15), "浏览", gpu_panel
+            icons.icon("folder", COLORS["text_secondary"], 15),
+            "浏览",
+            self.gpu_desktop_row_widget,
         )
         self.gpu_browse_button.setObjectName("gpuBrowseButton")
-        self.gpu_args_edit = QLineEdit(gpu_panel)
+        self.gpu_args_edit = QLineEdit(self.gpu_desktop_row_widget)
         self.gpu_args_edit.setObjectName("gpuArgsEdit")
         self.gpu_args_edit.setPlaceholderText("启动参数 (可选)")
+        desktop_row.addWidget(gpu_label("GPU 目标"))
+        desktop_row.addWidget(self.gpu_exe_edit, 2)
+        desktop_row.addWidget(self.gpu_browse_button)
+        desktop_row.addSpacing(8)
+        desktop_row.addWidget(gpu_label("参数"))
+        desktop_row.addWidget(self.gpu_args_edit, 1)
+        gpu_layout.addWidget(self.gpu_desktop_row_widget)
+
         self.gpu_frames_spin = QSpinBox(gpu_panel)
         self.gpu_frames_spin.setObjectName("gpuFramesSpin")
         self.gpu_frames_spin.setRange(1, 120)
@@ -634,47 +754,69 @@ class LivePage(QWidget):
         self.gpu_timeout_spin.setRange(0.1, 300.0)
         self.gpu_timeout_spin.setDecimals(1)
         self.gpu_timeout_spin.setSingleStep(0.5)
-        self.gpu_timeout_spin.setValue(10.0)
+        self.gpu_timeout_spin.setValue(15.0)
         self.gpu_timeout_spin.setSuffix(" s")
         self.gpu_capture_button = QPushButton(
             icons.icon("gpu", COLORS["text_secondary"], 15), "GPU 抓帧", gpu_panel
         )
         self.gpu_capture_button.setObjectName("gpuCaptureButton")
         self.gpu_capture_button.setMinimumHeight(32)
+        self.gpu_trigger_button = QPushButton("② 抓取当前帧", gpu_panel)
+        self.gpu_trigger_button.setObjectName("gpuTriggerButton")
+        self.gpu_trigger_button.setMinimumHeight(32)
+        self.gpu_trigger_button.setEnabled(False)
+        self.gpu_trigger_button.setToolTip(
+            "应用重启完成并进入目标画面后点击，抓取当前显示的这一帧"
+        )
         self.gpu_cancel_button = QPushButton("取消抓帧", gpu_panel)
         self.gpu_cancel_button.setObjectName("gpuCancelButton")
         set_variant(self.gpu_cancel_button, "danger")
         self.gpu_cancel_button.setEnabled(False)
 
-        def gpu_label(text):
-            label = QLabel(text, gpu_panel)
-            label.setProperty("role", "fieldLabel")
-            return label
+        self.unified_capture_button = QPushButton(
+            "① 重启应用并准备综合抓帧", gpu_panel
+        )
+        self.unified_capture_button.setObjectName("unifiedCaptureButton")
+        self.unified_capture_button.setMinimumHeight(32)
+        self.unified_capture_button.setToolTip(
+            "严格同帧综合抓帧（需要 Unity Helper）：在同一帧同时抓取 "
+            "FrameDebugger 与 GLES/Vulkan"
+        )
+        self.unified_trigger_button = QPushButton("② 综合抓取当前帧", gpu_panel)
+        self.unified_trigger_button.setObjectName("unifiedTriggerButton")
+        self.unified_trigger_button.setMinimumHeight(32)
+        self.unified_trigger_button.setEnabled(False)
+        self.unified_trigger_button.setToolTip(
+            "应用重启完成并进入目标画面后点击，仅抓取当前这一帧"
+        )
+        self.unified_hint_label = gpu_label(
+            "严格综合帧: 需要已接入 PerfCattle Helper 的应用；仅支持单帧"
+        )
 
-        gpu_row1 = QHBoxLayout()
-        gpu_row1.setContentsMargins(0, 0, 0, 0)
-        gpu_row1.setSpacing(8)
-        gpu_row1.addWidget(gpu_label("GPU 目标"))
-        gpu_row1.addWidget(self.gpu_exe_edit, 2)
-        gpu_row1.addWidget(self.gpu_browse_button)
-        gpu_row1.addSpacing(8)
-        gpu_row1.addWidget(gpu_label("参数"))
-        gpu_row1.addWidget(self.gpu_args_edit, 1)
-        gpu_layout.addLayout(gpu_row1)
-
+        self.gpu_timeout_label = gpu_label("超时")
+        self.gpu_frames_label = gpu_label("帧数")
         gpu_row2 = QHBoxLayout()
         gpu_row2.setContentsMargins(0, 0, 0, 0)
         gpu_row2.setSpacing(8)
-        gpu_row2.addWidget(gpu_label("帧数"))
+        gpu_row2.addWidget(self.gpu_frames_label)
         gpu_row2.addWidget(self.gpu_frames_spin)
         gpu_row2.addSpacing(8)
-        gpu_row2.addWidget(gpu_label("超时"))
+        gpu_row2.addWidget(self.gpu_timeout_label)
         gpu_row2.addWidget(self.gpu_timeout_spin)
         gpu_row2.addSpacing(8)
         gpu_row2.addWidget(self.gpu_capture_button)
+        gpu_row2.addWidget(self.gpu_trigger_button)
         gpu_row2.addWidget(self.gpu_cancel_button)
         gpu_row2.addStretch(1)
         gpu_layout.addLayout(gpu_row2)
+
+        unified_row = QHBoxLayout()
+        unified_row.setContentsMargins(0, 0, 0, 0)
+        unified_row.setSpacing(8)
+        unified_row.addWidget(self.unified_capture_button)
+        unified_row.addWidget(self.unified_trigger_button)
+        unified_row.addWidget(self.unified_hint_label, 1)
+        gpu_layout.addLayout(unified_row)
 
         self.gpu_detail = GpuCaptureDetail(gpu_panel)
         self.gpu_detail.setObjectName("liveGpuDetail")
@@ -711,9 +853,17 @@ class LivePage(QWidget):
         )
         self.logcat_panel.startRequested.connect(self._start_logcat)
         self.logcat_panel.stopRequested.connect(self._stop_logcat)
+        self.gpu_mode_combo.currentIndexChanged.connect(
+            self._on_gpu_mode_changed
+        )
         self.gpu_browse_button.clicked.connect(self.browse_gpu_exe)
         self.gpu_capture_button.clicked.connect(self.gpu_capture)
+        self.gpu_trigger_button.clicked.connect(self.gpu_trigger_capture)
         self.gpu_cancel_button.clicked.connect(self.cancel_gpu_capture)
+        self.unified_capture_button.clicked.connect(self.unified_capture)
+        self.unified_trigger_button.clicked.connect(
+            self.unified_trigger_capture
+        )
         self.device_combo.currentIndexChanged.connect(self._on_device_changed)
         self.platform_combo.currentTextChanged.connect(self._on_platform_changed)
         self.package_refresh_button.clicked.connect(self.refresh_packages)
@@ -844,6 +994,11 @@ class LivePage(QWidget):
                 areas = [str(item) for item in parsed if str(item).strip()]
         elif isinstance(raw_areas, list):
             areas = [str(item) for item in raw_areas if str(item).strip()]
+        if areas is None:
+            # Unconfigured settings mean "all default modules checked", matching
+            # the web UI. Sending None would leave the player's own category set
+            # (often missing profiler counters) and the live panel stays empty.
+            areas = list(unity_default_areas())
         self._unity_areas = areas
         enabled = _setting_enabled(settings, "collectUnity", False)
         blocked = self.unity_switch.blockSignals(True)
@@ -1120,6 +1275,7 @@ class LivePage(QWidget):
 
     def retranslate(self):
         self._update_metrics_summary(self._read_settings())
+        self._update_gpu_controls()
 
     def showEvent(self, event):  # noqa: N802 - Qt override
         super().showEvent(event)
@@ -1127,6 +1283,7 @@ class LivePage(QWidget):
             self._load_unity_settings()
             self._update_unity_controls()
             self._update_ios_deps_controls()
+            self._update_gpu_controls()
             if not self._devices_auto_refreshed and self.device_combo.count() == 0:
                 if self._service_supports("list_devices"):
                     self._devices_auto_refreshed = True
@@ -1402,6 +1559,7 @@ class LivePage(QWidget):
             self._set_process_status("")
             self._set_status("未发现设备")
             self._log("未发现设备")
+            self._update_gpu_controls()
             return
 
         preferred = previous
@@ -1430,10 +1588,12 @@ class LivePage(QWidget):
             self._start_device_flow(device, preserve_package=(device == previous))
             if self.current_platform() == "iOS":
                 self._maybe_check_ios_dependencies()
+        self._update_gpu_controls()
 
     def _on_devices_error(self, message):
         self._set_status("获取设备失败")
         self._log("[错误] 获取设备失败: {}".format(message))
+        self._update_gpu_controls()
 
     def _start_device_flow(self, device, *, preserve_package=False):
         self._cancel_process_poll()
@@ -1443,14 +1603,17 @@ class LivePage(QWidget):
         self._clear_process_ui()
         if not device:
             self._set_process_status("")
+            self._update_gpu_controls()
             return
         self._set_process_status("正在读取应用列表…")
+        self._update_gpu_controls()
         self._load_packages(device)
 
     def _on_device_changed(self, _index):
         if self._syncing or self._closed:
             return
         self._start_device_flow(self.current_device())
+        self._update_gpu_controls()
         if self.current_platform() == "iOS":
             self._maybe_check_ios_dependencies()
 
@@ -1494,6 +1657,8 @@ class LivePage(QWidget):
         if self.current_platform() != "Android" and self._logcat_controller.is_running:
             self._stop_logcat()
         self._update_logcat_controls()
+        self._reset_gpu_mode_for_platform()
+        self._update_gpu_controls()
         self.refresh_devices()
 
     def refresh_packages(self):
@@ -1590,6 +1755,7 @@ class LivePage(QWidget):
             self.refresh_processes()
         else:
             self._set_process_status("共 {} 个应用，搜索或选择包名".format(len(items)))
+        self._update_gpu_controls()
         self._log("发现 {} 个应用".format(len(items)))
 
     def _on_packages_error(self, message):
@@ -1598,6 +1764,7 @@ class LivePage(QWidget):
         self._active_package = ""
         self._set_process_status("应用列表获取失败")
         self._set_status("获取应用列表失败")
+        self._update_gpu_controls()
         self._log("[错误] 获取应用列表失败: {}".format(message))
 
     # ----------------------------------------------------- package/process UX
@@ -1638,6 +1805,7 @@ class LivePage(QWidget):
         self._active_package = package
         self._cancel_process_poll()
         self._clear_process_ui()
+        self._update_gpu_controls()
         if not package:
             self._set_process_status("请选择应用")
             return
@@ -1782,6 +1950,8 @@ class LivePage(QWidget):
             self.process_combo.blockSignals(blocked)
         self._active_process = selected
         self._remember_selection(package=package, process=selected)
+        if self._unity_connected:
+            self._unity_target_key = (device, package, selected)
         self._set_process_status("{} 个进程".format(len(items)))
         self._maybe_arm_unity()
 
@@ -1874,6 +2044,13 @@ class LivePage(QWidget):
             return
         self.refresh_processes()
 
+    def _refresh_processes_after_gpu_restart(self):
+        if self._closed or self._service_closed():
+            return
+        if not self.selected_package():
+            return
+        self.refresh_processes(silent=True)
+
     def _on_launch_app_error(self, message):
         if self._closed:
             return
@@ -1937,6 +2114,8 @@ class LivePage(QWidget):
         self._start_in_flight = True
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(False)
+        self.metric_grid.reset_history()
+        self.live_charts.reset()
         self._set_status("正在启动采集…")
         self._log(
             "开始采集: {} @ {} ({})".format(package, device, platform)
@@ -2060,6 +2239,15 @@ class LivePage(QWidget):
         if pid:
             detail += " (pid {})".format(pid)
         self._log("采集已开始: {}".format(detail))
+        session_process = str(self._field(session, "process", "") or "")
+        if session_process and session_process != self.selected_process():
+            blocked = self.process_combo.blockSignals(True)
+            try:
+                self.process_combo.setEditText(session_process)
+            finally:
+                self.process_combo.blockSignals(blocked)
+            self._active_process = session_process
+            self._remember_selection(package=package, process=session_process)
         if self._pending_unity_request:
             if isinstance(unity_result, dict) and unity_result.get("available"):
                 self._unity_connected = True
@@ -2092,7 +2280,6 @@ class LivePage(QWidget):
                     )
                 )
         self._pending_unity_request = False
-        self.metric_grid.reset_history()
         self._set_status("采集中")
         self._set_running(True)
         if self._active_duration_ms > 0:
@@ -3034,6 +3221,17 @@ class LivePage(QWidget):
                         entry = dict(row)
                         entry["kind"] = row.get("kind") or kind
                         items.append(entry)
+            unified_lister = getattr(service, "list_unified_captures", None)
+            if callable(unified_lister):
+                try:
+                    rows = unified_lister() or []
+                except Exception:
+                    rows = []
+                for row in rows:
+                    if isinstance(row, dict):
+                        entry = dict(row)
+                        entry["kind"] = "unified"
+                        items.append(entry)
             items.sort(
                 key=lambda entry: (
                     str(entry.get("captured_at") or ""),
@@ -3053,7 +3251,10 @@ class LivePage(QWidget):
             if not isinstance(row, dict):
                 continue
             kind = str(row.get("kind") or "")
-            kind_label = "内存" if kind == "memory" else "渲染帧"
+            kind_label = {
+                "memory": "内存",
+                "unified": "综合帧",
+            }.get(kind, "渲染帧")
             parts = [kind_label]
             captured_at = str(row.get("captured_at") or "").strip()
             if captured_at:
@@ -3078,10 +3279,12 @@ class LivePage(QWidget):
             return
         scene = str(row.get("scene") or "")
         name = str(row.get("name") or "")
-        loader = getattr(self._service, "load_unity_capture", None)
-        if not callable(loader) or not self._service_supports(
-            "load_unity_capture"
-        ):
+        kind = str(row.get("kind") or "")
+        loader_method = (
+            "load_unified_capture" if kind == "unified" else "load_unity_capture"
+        )
+        loader = getattr(self._service, loader_method, None)
+        if not callable(loader) or not self._service_supports(loader_method):
             self._log("[错误] 抓取详情不可用")
             return
         if not scene or not name:
@@ -3106,7 +3309,10 @@ class LivePage(QWidget):
         dialog = QDialog(self)
         dialog.setAttribute(Qt.WA_DeleteOnClose, True)
         kind = str(payload.get("kind") or "")
-        kind_label = "内存快照" if kind == "memory" else "渲染帧"
+        kind_label = {
+            "memory": "内存快照",
+            "unified": "严格综合帧",
+        }.get(kind, "渲染帧")
         dialog.setWindowTitle(
             "{} · {}".format(kind_label, payload.get("name") or "")
         )
@@ -3229,12 +3435,212 @@ class LivePage(QWidget):
             self.gpu_exe_edit.setText(str(path))
         return str(path or "")
 
+    def _gpu_supports(self, method):
+        """True when the bridge (or its core) exposes a GPU capture method."""
+        if callable(getattr(self._service, method, None)):
+            return True
+        core = getattr(self._service, "core", None)
+        return callable(getattr(core, method, None))
+
+    def _gpu_android_capable(self):
+        return self._gpu_supports("gpu_capture_android_frame")
+
+    def _unified_supported(self):
+        return self._gpu_supports(
+            "unified_android_frame_capture"
+        ) and self._gpu_supports("unified_trigger_android_capture")
+
+    def _gpu_desktop_capable(self):
+        return self._gpu_supports("gpu_capture_desktop_frame")
+
+    def _gpu_mode(self):
+        data = self.gpu_mode_combo.currentData()
+        return str(data or "desktop")
+
+    def _set_gpu_mode(self, mode):
+        index = self.gpu_mode_combo.findData(str(mode))
+        if index < 0 or index == self.gpu_mode_combo.currentIndex():
+            return
+        blocked = self.gpu_mode_combo.blockSignals(True)
+        try:
+            self.gpu_mode_combo.setCurrentIndex(index)
+        finally:
+            self.gpu_mode_combo.blockSignals(blocked)
+
+    def _reset_gpu_mode_for_platform(self):
+        if not hasattr(self, "gpu_mode_combo"):
+            return
+        if self.current_platform() == "Android" and self._gpu_android_capable():
+            self._set_gpu_mode("android")
+        else:
+            self._set_gpu_mode("desktop")
+
+    def _on_gpu_mode_changed(self, _index):
+        if self._closed:
+            return
+        self._update_gpu_controls()
+
+    def _update_gpu_controls(self):
+        if not hasattr(self, "gpu_mode_combo"):
+            return
+        android_capable = self._gpu_android_capable()
+        desktop_capable = self._gpu_desktop_capable()
+        platform_android = self.current_platform() == "Android"
+        mode = self._gpu_mode()
+        if mode == "android" and (not platform_android or not android_capable):
+            mode = "desktop"
+            self._set_gpu_mode("desktop")
+        elif (
+            mode == "desktop"
+            and not desktop_capable
+            and android_capable
+            and platform_android
+        ):
+            mode = "android"
+            self._set_gpu_mode("android")
+        android_mode = mode == "android"
+        self.gpu_android_row_widget.setVisible(android_mode)
+        self.gpu_desktop_row_widget.setVisible(not android_mode)
+        self.gpu_mode_combo.setEnabled(
+            not self._gpu_in_flight and android_capable and desktop_capable
+        )
+        device = self.current_device()
+        package = self.selected_package()
+        if android_mode:
+            if device and package:
+                self.gpu_android_target_label.setText(
+                    i18n.translate_text(
+                        "{} · {}（Activity 自动解析）".format(device, package)
+                    )
+                )
+            elif device:
+                self.gpu_android_target_label.setText(
+                    i18n.translate_text(
+                        "请在上方选择应用包名（设备: {}）".format(device)
+                    )
+                )
+            else:
+                self.gpu_android_target_label.setText(
+                    i18n.translate_text(
+                        "请先在上方选择 Android 设备与包名"
+                    )
+                )
+            if self._gpu_trigger_in_flight or self._gpu_triggered:
+                hint = "正在抓取当前画面并归档…"
+            elif self._gpu_armed:
+                hint = "第 2 步：在手机上进入目标画面，然后点击「② 抓取当前帧」"
+            elif self._gpu_in_flight:
+                hint = "正在重启应用并加载 GPU 抓帧层，请稍候…"
+            else:
+                hint = (
+                    "抓帧需要重启应用以加载 GPU 层：第 1 步点击"
+                    "「① 重启应用并准备抓帧」，进入目标画面后第 2 步"
+                    "点击「② 抓取当前帧」"
+                )
+            self.gpu_hint_label.setText(i18n.translate_text(hint))
+        else:
+            self.gpu_hint_label.setText(
+                i18n.translate_text("捕获本地 D3D11 / D3D12 程序帧数据")
+            )
+        self.gpu_timeout_label.setVisible(not android_mode)
+        self.gpu_timeout_spin.setVisible(not android_mode)
+        self.gpu_frames_label.setVisible(not android_mode)
+        self.gpu_frames_spin.setVisible(not android_mode)
+        self.gpu_trigger_button.setVisible(android_mode)
+        if android_mode:
+            self.gpu_capture_button.setText(
+                i18n.translate_text("① 重启应用并准备抓帧")
+            )
+            if self._gpu_trigger_in_flight or self._gpu_triggered:
+                state_text = i18n.tr("抓取中…", "Capturing…")
+                state = "busy"
+            elif self._gpu_armed:
+                api_text = str(self._gpu_detected_api or "").upper()
+                state_text = (
+                    i18n.tr("已重启 · {}，等待抓取", "Restarted · {} · Waiting").format(
+                        api_text
+                    )
+                    if api_text
+                    else i18n.tr("已重启，等待抓取", "Restarted · Waiting")
+                )
+                state = "success"
+            elif self._gpu_in_flight:
+                state_text = i18n.tr("正在重启…", "Restarting…")
+                state = "busy"
+            else:
+                state_text = i18n.tr("未准备", "Not Ready")
+                state = "idle"
+            set_status_pill(self.gpu_android_state_label, state_text, state)
+        else:
+            self.gpu_capture_button.setText(i18n.translate_text("GPU 抓帧"))
+            self.gpu_android_state_label.setText(i18n.translate_text("未准备"))
+        capable = android_capable if android_mode else desktop_capable
+        unified_capable = bool(android_mode and self._unified_supported())
+        self.unified_capture_button.setVisible(bool(android_mode))
+        self.unified_trigger_button.setVisible(bool(android_mode))
+        self.unified_hint_label.setVisible(bool(android_mode))
+        if not self._gpu_in_flight and not self._unified_in_flight:
+            self.gpu_capture_button.setEnabled(bool(capable))
+            self.gpu_cancel_button.setEnabled(False)
+            self.gpu_trigger_button.setEnabled(False)
+            self.unified_capture_button.setEnabled(unified_capable)
+            self.unified_trigger_button.setEnabled(False)
+        elif self._unified_in_flight:
+            self.gpu_capture_button.setEnabled(False)
+            self.gpu_cancel_button.setEnabled(True)
+            self.gpu_trigger_button.setEnabled(False)
+            self.unified_capture_button.setEnabled(False)
+            self.unified_trigger_button.setEnabled(
+                bool(
+                    self._unified_armed
+                    and not self._unified_trigger_in_flight
+                )
+            )
+        else:
+            self.gpu_capture_button.setEnabled(False)
+            self.gpu_cancel_button.setEnabled(True)
+            self.gpu_trigger_button.setEnabled(
+                bool(
+                    android_mode
+                    and self._gpu_armed
+                    and not self._gpu_trigger_in_flight
+                )
+            )
+            self.unified_capture_button.setEnabled(False)
+            self.unified_trigger_button.setEnabled(False)
+        # Lock the target selection while an Android GPU session is armed so
+        # the displayed device/package cannot diverge from the running capture.
+        target_locked = bool(
+            (self._gpu_in_flight or self._unified_in_flight) and android_mode
+        )
+        for widget in (
+            self.platform_combo,
+            self.device_combo,
+            self.package_combo,
+            self.package_refresh_button,
+            self.process_combo,
+            self.process_refresh_button,
+            self.launch_app_button,
+            self.refresh_button,
+        ):
+            try:
+                widget.setEnabled(not target_locked)
+            except Exception:
+                pass
+
     def gpu_capture(self):
-        """Run the desktop GPU capture flow in a worker thread."""
+        """Run the selected GPU capture flow (Android app or Windows exe)."""
         if self._reject_if_closed():
             return
         if self._gpu_in_flight:
             return
+        if self._gpu_mode() == "android":
+            self._gpu_capture_android()
+        else:
+            self._gpu_capture_desktop()
+
+    def _gpu_capture_desktop(self):
+        """Run the desktop GPU capture flow in a worker thread."""
         exe = self.gpu_exe_edit.text().strip()
         if not exe:
             self._log("请选择 GPU 目标程序")
@@ -3247,8 +3653,7 @@ class LivePage(QWidget):
         self._gpu_failure_logged = False
         cancel_event = threading.Event()
         self._gpu_cancel_event = cancel_event
-        self.gpu_capture_button.setEnabled(False)
-        self.gpu_cancel_button.setEnabled(True)
+        self._update_gpu_controls()
         self._set_status("正在执行 GPU 抓帧…")
         self._log("GPU 抓帧开始: {}".format(exe))
         service = self._service
@@ -3290,9 +3695,160 @@ class LivePage(QWidget):
         if worker is None:
             self._finish_gpu_capture()
 
-    def cancel_gpu_capture(self):
-        """Request cooperative cancellation of the in-flight GPU capture."""
+    def _gpu_capture_android(self):
+        """Restart the selected Android app under the GPU layer and arm capture."""
+        platform = self.current_platform()
+        if platform != "Android":
+            self._log("GPU 抓帧仅支持 Android 应用或 Windows 本地程序")
+            self._set_status("当前平台不支持 Android GPU 抓帧")
+            return
+        if not self._gpu_android_capable():
+            self._log("[错误] 当前服务不支持 Android GPU 抓帧")
+            self._set_status("Android GPU 抓帧不可用")
+            return
+        device = self.current_device()
+        package = self.selected_package()
+        if not device:
+            self._log("请先选择 Android 设备")
+            self._set_status("请先选择 Android 设备")
+            return
+        if not package:
+            self._log("请先选择应用包名")
+            self._set_status("请先选择应用包名")
+            return
+        api = str(self.gpu_api_combo.currentData() or "auto")
+        api_label = "自动检测" if api == "auto" else api.upper()
+        frames = int(self.gpu_frames_spin.value())
+        self._gpu_in_flight = True
+        self._gpu_armed = False
+        self._gpu_triggered = False
+        self._gpu_trigger_in_flight = False
+        self._gpu_detected_api = ""
+        self._gpu_failure_logged = False
+        cancel_event = threading.Event()
+        self._gpu_cancel_event = cancel_event
+        self._update_gpu_controls()
+        self._set_status("正在重启应用并准备抓帧…")
+        if self._service_is_active():
+            self._log("提示: Android GPU 抓帧会重启所选应用，Unity 将自动重连")
+        self._log(
+            "GPU 抓帧准备: {} · {} · {}（将重启应用以加载 GPU 层）".format(
+                package, device, api_label
+            )
+        )
+        service = self._service
+        gpu_timing = bool(self.gpu_timing_check.isChecked())
+        gpu_options = {
+            "attach_last_report": bool(self.gpu_attach_last_check.isChecked()),
+            "gpu_timing": gpu_timing,
+        }
+        if gpu_timing:
+            self._log("已开启逐Draw GPU计时：抓帧结果将包含每个 draw 的 GPU 执行时间")
+
+        def task():
+            if self._closed or getattr(service, "is_closed", False):
+                raise RuntimeError("DesktopService is closed")
+            kwargs = {
+                "api": api,
+                "frames": frames,
+                "timeout": 300.0,
+                "wait_trigger": True,
+                "trigger_delay_ms": -1,
+                "manual_trigger": True,
+                "options": dict(gpu_options),
+                "cancel_event": cancel_event,
+            }
+            call = getattr(service, "gpu_capture_android_frame", None)
+            if callable(call):
+                return call(platform, device, package, **kwargs)
+            core = getattr(service, "core", None)
+            core_call = getattr(core, "gpu_capture_android_frame", None)
+            if not callable(core_call):
+                raise RuntimeError("Android GPU capture is unavailable")
+            return core_call(platform, device, package, **kwargs)
+
+        worker = self._run_worker(
+            task,
+            on_result=self._on_gpu_capture_result,
+            on_error=self._on_gpu_capture_error,
+        )
+        if worker is None:
+            self._finish_gpu_capture()
+
+    def gpu_trigger_capture(self):
+        """Trigger the armed Android GPU capture for the current screen."""
         if self._reject_if_closed():
+            return
+        if (
+            not self._gpu_in_flight
+            or not self._gpu_armed
+            or self._gpu_trigger_in_flight
+        ):
+            return
+        self._gpu_trigger_in_flight = True
+        self._update_gpu_controls()
+        self._log("正在抓取当前帧…")
+        self._set_status("正在抓取当前帧…")
+        service = self._service
+
+        def task():
+            if self._closed or getattr(service, "is_closed", False):
+                raise RuntimeError("DesktopService is closed")
+            call = getattr(service, "gpu_trigger_android_capture", None)
+            if callable(call):
+                return call()
+            core = getattr(service, "core", None)
+            core_call = getattr(core, "gpu_trigger_android_capture", None)
+            if not callable(core_call):
+                raise RuntimeError("Android GPU trigger is unavailable")
+            return core_call()
+
+        worker = self._run_worker(
+            task,
+            on_result=self._on_gpu_trigger_result,
+            on_error=self._on_gpu_trigger_error,
+        )
+        if worker is None:
+            self._gpu_trigger_in_flight = False
+            self._update_gpu_controls()
+
+    def _on_gpu_trigger_result(self, _result):
+        if self._closed:
+            return
+        self._gpu_trigger_in_flight = False
+        self._log("已触发抓取当前帧")
+        if not self._gpu_in_flight:
+            # The capture may already have completed on another worker thread;
+            # never overwrite its final status with a stale "capturing" state.
+            self._update_gpu_controls()
+            return
+        self._gpu_triggered = True
+        self._set_status("正在抓取当前帧…")
+        self._update_gpu_controls()
+
+    def _on_gpu_trigger_error(self, message):
+        if self._closed:
+            return
+        self._gpu_trigger_in_flight = False
+        if not self._gpu_in_flight:
+            self._update_gpu_controls()
+            return
+        self._log("[错误] 触发抓取失败: {}".format(message))
+        self._set_status("触发抓取失败")
+        self._update_gpu_controls()
+
+    def cancel_gpu_capture(self):
+        """Request cooperative cancellation of the in-flight capture."""
+        if self._reject_if_closed():
+            return
+        if self._unified_in_flight:
+            event = self._unified_cancel_event
+            if event is None or event.is_set():
+                return
+            event.set()
+            self.gpu_cancel_button.setEnabled(False)
+            self._log("正在取消严格综合抓帧…")
+            self._set_status("正在取消严格综合抓帧…")
             return
         event = self._gpu_cancel_event
         if not self._gpu_in_flight or event is None or event.is_set():
@@ -3304,9 +3860,12 @@ class LivePage(QWidget):
 
     def _finish_gpu_capture(self):
         self._gpu_in_flight = False
+        self._gpu_armed = False
+        self._gpu_triggered = False
+        self._gpu_trigger_in_flight = False
+        self._gpu_detected_api = ""
         self._gpu_cancel_event = None
-        self.gpu_capture_button.setEnabled(True)
-        self.gpu_cancel_button.setEnabled(False)
+        self._update_gpu_controls()
 
     def _on_gpu_capture_result(self, capture):
         if self._closed:
@@ -3323,6 +3882,11 @@ class LivePage(QWidget):
         scene = self._field(capture, "scene", "")
         archive_dir = self._field(capture, "archive_dir", "")
         parts = ["GPU 抓帧完成"]
+        exe = self._field(capture, "exe", "")
+        args = self._field(capture, "args", "")
+        if api in ("vulkan", "gles") and exe:
+            target = "{}/{}".format(exe, args) if args else str(exe)
+            parts.append("目标: {}".format(target))
         if capture_dir:
             parts.append("目录: {}".format(capture_dir))
         if scene:
@@ -3358,6 +3922,204 @@ class LivePage(QWidget):
         except Exception:
             logger.exception("failed to display GPU capture error")
 
+    # ------------------------------------------------ strict unified capture
+
+    def unified_capture(self):
+        """Arm the strict unified capture (restarts the app under GPU layer)."""
+        if self._reject_if_closed():
+            return
+        if self._gpu_in_flight or self._unified_in_flight:
+            return
+        if self.current_platform() != "Android":
+            self._log("严格综合抓帧仅支持 Android 应用")
+            self._set_status("当前平台不支持严格综合抓帧")
+            return
+        if not self._unified_supported():
+            self._log("[错误] 当前服务不支持严格综合抓帧")
+            self._set_status("严格综合抓帧不可用")
+            return
+        if not self._unity_capable() or not self.unity_switch.isChecked():
+            self._log(
+                "严格综合抓帧需要先启用 Unity Profiler 并连接 PerfCattle Helper"
+            )
+            self._set_status("需要 Unity Helper")
+            return
+        device = self.current_device()
+        package = self.selected_package()
+        if not device or not package:
+            self._log("请先选择 Android 设备与应用包名")
+            self._set_status("请先选择设备和应用")
+            return
+        api = str(self.gpu_api_combo.currentData() or "auto")
+        api_label = "自动检测" if api == "auto" else api.upper()
+        self._unified_in_flight = True
+        self._unified_armed = False
+        self._unified_triggered = False
+        self._unified_trigger_in_flight = False
+        self._unified_failure_logged = False
+        self._unified_mode = "strict_single_step"
+        cancel_event = threading.Event()
+        self._unified_cancel_event = cancel_event
+        self._update_gpu_controls()
+        self._set_status("正在重启应用并准备综合抓帧…")
+        if self._service_is_active():
+            self._log("提示: 综合抓帧会重启所选应用，Unity 将自动重连")
+        self._log(
+            "综合抓帧准备: {} · {} · {}（需要 Unity Helper 才执行严格同帧校验；仅单帧）".format(
+                package, device, api_label
+            )
+        )
+        service = self._service
+        gpu_options = {
+            "attach_last_report": bool(self.gpu_attach_last_check.isChecked()),
+            "gpu_timing": bool(self.gpu_timing_check.isChecked()),
+        }
+
+        def task():
+            if self._closed or getattr(service, "is_closed", False):
+                raise RuntimeError("DesktopService is closed")
+            kwargs = {
+                "api": api,
+                "timeout": 30.0,
+                "options": dict(gpu_options),
+                "cancel_event": cancel_event,
+            }
+            call = getattr(service, "unified_android_frame_capture", None)
+            if callable(call):
+                return call("Android", device, package, **kwargs)
+            core = getattr(service, "core", None)
+            core_call = getattr(core, "unified_android_frame_capture", None)
+            if not callable(core_call):
+                raise RuntimeError("Android unified capture is unavailable")
+            return core_call("Android", device, package, **kwargs)
+
+        worker = self._run_worker(
+            task,
+            on_result=self._on_unified_capture_result,
+            on_error=self._on_unified_capture_error,
+        )
+        if worker is None:
+            self._finish_unified()
+
+    def unified_trigger_capture(self):
+        """Trigger the armed strict unified capture for the current frame."""
+        if self._reject_if_closed():
+            return
+        if (
+            not self._unified_in_flight
+            or not self._unified_armed
+            or self._unified_trigger_in_flight
+        ):
+            return
+        self._unified_trigger_in_flight = True
+        self._update_gpu_controls()
+        self._log("正在执行严格综合抓帧…")
+        self._set_status("正在执行严格综合抓帧…")
+        service = self._service
+
+        def task():
+            if self._closed or getattr(service, "is_closed", False):
+                raise RuntimeError("DesktopService is closed")
+            call = getattr(service, "unified_trigger_android_capture", None)
+            if callable(call):
+                return call()
+            core = getattr(service, "core", None)
+            core_call = getattr(core, "unified_trigger_android_capture", None)
+            if not callable(core_call):
+                raise RuntimeError("Android unified trigger is unavailable")
+            return core_call()
+
+        worker = self._run_worker(
+            task,
+            on_result=self._on_unified_trigger_result,
+            on_error=self._on_unified_trigger_error,
+        )
+        if worker is None:
+            self._unified_trigger_in_flight = False
+            self._update_gpu_controls()
+
+    def _on_unified_trigger_result(self, _result):
+        if self._closed:
+            return
+        self._unified_trigger_in_flight = False
+        if not self._unified_in_flight:
+            self._update_gpu_controls()
+            return
+        self._unified_triggered = True
+        self._set_status("正在执行{}…".format(self._unified_mode_label()))
+        self._update_gpu_controls()
+
+    def _on_unified_trigger_error(self, message):
+        if self._closed:
+            return
+        self._unified_trigger_in_flight = False
+        if not self._unified_failure_logged:
+            self._unified_failure_logged = True
+            self._log("[错误] 严格综合抓帧触发失败: {}".format(message))
+        self._set_status("严格综合抓帧失败")
+        self._update_gpu_controls()
+
+    def _finish_unified(self):
+        self._unified_in_flight = False
+        self._unified_armed = False
+        self._unified_triggered = False
+        self._unified_trigger_in_flight = False
+        self._unified_cancel_event = None
+        self._unified_mode = "strict_single_step"
+        self._update_gpu_controls()
+
+    def _unified_mode_label(self):
+        return (
+            "普通综合抓帧"
+            if self._unified_mode == "normal_trigger_window"
+            else "严格综合抓帧"
+        )
+
+    def _on_unified_capture_result(self, result):
+        if self._closed:
+            return
+        self._finish_unified()
+        if not isinstance(result, dict) or result.get("status") != 1:
+            message = (
+                result.get("msg") if isinstance(result, dict) else str(result)
+            ) or "未知错误"
+            if not self._unified_failure_logged:
+                self._unified_failure_logged = True
+                self._log("[错误] 严格综合抓帧失败: {}".format(message))
+            self._set_status("严格综合抓帧失败")
+            return
+        sync = result.get("sync") if isinstance(result.get("sync"), dict) else {}
+        unity_sync = sync.get("unity") if isinstance(sync.get("unity"), dict) else {}
+        gpu_sync = sync.get("gpu") if isinstance(sync.get("gpu"), dict) else {}
+        is_exact = sync.get("status") == "exact"
+        title = "严格综合抓帧完成" if is_exact else "普通综合抓帧完成（未严格同帧校验）"
+        parts = [title]
+        if result.get("scene"):
+            parts.append("报告: {}".format(result.get("scene")))
+        if result.get("name"):
+            parts.append("综合帧: {}".format(result.get("name")))
+        if unity_sync.get("frame_hash") is not None:
+            parts.append("Unity frame_hash: {}".format(unity_sync.get("frame_hash")))
+        if gpu_sync.get("frame_index") is not None:
+            parts.append("GPU frame: #{}".format(gpu_sync.get("frame_index")))
+        if result.get("api"):
+            parts.append("API: {}".format(result.get("api")))
+        self._log(" · ".join(parts))
+        if not is_exact and sync.get("reason"):
+            self._log("说明: {}".format(sync.get("reason")))
+        self._set_status(title)
+        self._refresh_unity_captures()
+
+    def _on_unified_capture_error(self, message):
+        if self._closed:
+            return
+        self._finish_unified()
+        message = str(message or "").strip() or "未知错误"
+        if not self._unified_failure_logged:
+            self._unified_failure_logged = True
+            self._log("[错误] 严格综合抓帧失败: {}".format(message))
+        self._set_status("严格综合抓帧失败")
+
     # ----------------------------------------------------------------- events
 
     @staticmethod
@@ -3392,6 +4154,7 @@ class LivePage(QWidget):
             name = payload.get("metric")
             if name:
                 self.metric_grid.update_metric(name, payload)
+                self.live_charts.update_metric(name, payload)
                 self._apply_metric_threshold(name, payload)
         elif kind == "error":
             if (
@@ -3406,6 +4169,12 @@ class LivePage(QWidget):
                 and self._gpu_in_flight
             ):
                 return
+            if (
+                payload.get("scope") == "unified"
+                and self._unified_failure_logged
+                and self._unified_in_flight
+            ):
+                return
             scope = payload.get("scope")
             message = (
                 payload.get("message")
@@ -3415,8 +4184,11 @@ class LivePage(QWidget):
             prefix = "[错误]" if not scope else "[错误:{}]".format(scope)
             self._log("{} {}".format(prefix, message))
         elif kind == "capture_progress":
-            if payload.get("scope") == "gpu":
+            scope = payload.get("scope")
+            if scope == "gpu":
                 self._on_gpu_capture_progress(payload)
+            elif scope == "unified":
+                self._on_unified_capture_progress(payload)
             else:
                 self._on_capture_progress(payload)
         elif kind == "unity_status":
@@ -3435,13 +4207,100 @@ class LivePage(QWidget):
         else:
             self._log("事件 {}: {}".format(kind, self._format_payload(payload)))
 
+    def _rearm_unity_after_gpu_capture(self):
+        """Reconnect Unity after Android GPU capture restarted the app."""
+        if self._closed or not self.unity_switch.isChecked():
+            return
+        if self.current_platform() != "Android" or not self._unity_capable():
+            return
+        self._unity_connected = False
+        self._unity_recording = False
+        self._unity_target_key = None
+        self._set_unity_status("正在连接…", "busy")
+        self._log("Android GPU 抓帧已重启应用，正在重新连接 Unity…")
+        service = self._service
+        active = self._service_is_active()
+        self._unity_arm_in_flight = True
+
+        def task():
+            disarm = getattr(service, "unity_disarm", None)
+            if callable(disarm):
+                try:
+                    disarm(stop=True, discard=not active)
+                except Exception:
+                    logger.debug(
+                        "failed to release Unity after GPU capture",
+                        exc_info=True,
+                    )
+            return True
+
+        def on_disarmed(_result):
+            self._unity_arm_in_flight = False
+            if (
+                not self._closed
+                and self.unity_switch.isChecked()
+                and self.current_platform() == "Android"
+            ):
+                self._maybe_arm_unity(fresh=True, allow_active=True)
+
+        def on_error(_message):
+            self._unity_arm_in_flight = False
+            if not self._closed:
+                self._set_unity_status("连接失败", "error")
+                self._log("[错误] Unity 重连失败")
+
+        worker = self._run_worker(
+            task,
+            on_result=on_disarmed,
+            on_error=on_error,
+        )
+        if worker is None:
+            self._unity_arm_in_flight = False
+
     def _on_gpu_capture_progress(self, payload):
         phase = str(payload.get("phase") or "")
         label = payload.get("action") or "gpu_capture"
         if phase == "started":
-            self._set_status("GPU 抓帧中…")
+            if payload.get("manual_trigger"):
+                self._set_status("正在重启应用…")
+            else:
+                self._set_status("GPU 抓帧中…")
+        elif phase == "armed":
+            self._gpu_armed = True
+            detected_api = str(payload.get("api") or "").strip().lower()
+            api_source = str(payload.get("api_source") or "").strip().lower()
+            correction = str(payload.get("api_correction_from") or "").strip().lower()
+            if detected_api in ("vulkan", "gles"):
+                self._gpu_detected_api = detected_api
+                if correction and correction != detected_api:
+                    self._log(
+                        "检测到应用实际使用 {}，已自动改用 {}（原选择 {}）".format(
+                            detected_api.upper(),
+                            detected_api.upper(),
+                            correction.upper(),
+                        )
+                    )
+                    index = self.gpu_api_combo.findData(detected_api)
+                    if index >= 0:
+                        self.gpu_api_combo.setCurrentIndex(index)
+                elif api_source in ("detected", "remembered"):
+                    self._log("已识别图形 API: {}".format(detected_api.upper()))
+                else:
+                    self._log("图形 API: {}".format(detected_api.upper()))
+            self._update_gpu_controls()
+            self._log("应用已重启，等待抓帧：请进入目标画面后点击「② 抓取当前帧」")
+            self._set_status("等待抓帧")
+            self._rearm_unity_after_gpu_capture()
+            QTimer.singleShot(1500, self._refresh_processes_after_gpu_restart)
+        elif phase == "triggering":
+            self._gpu_triggered = True
+            self._gpu_armed = False
+            self._update_gpu_controls()
+            self._set_status("正在抓取当前帧…")
         elif phase == "triggered":
             frames = payload.get("frames", 1)
+            self._gpu_triggered = True
+            self._update_gpu_controls()
             self._log("GPU 抓帧已触发 (frames={})".format(frames))
             self._set_status("GPU 抓帧中…")
         elif phase == "completed":
@@ -3461,9 +4320,89 @@ class LivePage(QWidget):
                 self._gpu_failure_logged = True
                 self._log("[错误] GPU 抓帧失败: {}".format(error))
             self._set_status("GPU 抓帧失败")
+        elif phase == "relaunched":
+            self._log("GPU 抓帧完成后已重新启动应用")
+            self._rearm_unity_after_gpu_capture()
+            QTimer.singleShot(1500, self._refresh_processes_after_gpu_restart)
         else:
             self._log("{}: {}".format(label, self._format_payload(payload)))
             self._set_status("GPU 抓帧")
+
+    def _on_unified_capture_progress(self, payload):
+        phase = str(payload.get("phase") or "")
+        if phase == "started":
+            self._unified_mode = "strict_single_step"
+            self._set_status("正在重启应用并准备综合抓帧…")
+        elif phase == "armed":
+            self._unified_armed = True
+            helper_available = payload.get("helper_available")
+            helper_reason = str(payload.get("helper_reason") or "")
+            if helper_available is False:
+                self._log(
+                    "提示: 触发时将检查 PerfCattle Helper；不可用时自动切换为"
+                    "普通综合抓帧（不保证严格同帧）"
+                )
+            self._update_gpu_controls()
+            self._log(
+                "应用已重启，等待综合抓帧：进入目标画面后点击"
+                "「② 综合抓取当前帧」"
+            )
+            self._set_status("等待综合抓帧")
+            self._rearm_unity_after_gpu_capture()
+            QTimer.singleShot(1500, self._refresh_processes_after_gpu_restart)
+        elif phase == "triggering":
+            self._unified_armed = False
+            self._unified_triggered = True
+            self._update_gpu_controls()
+            self._set_status("正在执行严格综合抓帧…")
+        elif phase == "fallback_normal":
+            self._unified_mode = "normal_trigger_window"
+            reason = str(
+                payload.get("reason")
+                or payload.get("helper_reason")
+                or "PerfCattle Helper 不可用"
+            )
+            self._log(
+                "未检测到可用的 PerfCattle Helper，已切换为普通综合抓帧"
+                "（不保证严格同帧）: {}".format(reason)
+            )
+            self._set_status("正在执行普通综合抓帧…")
+        elif phase in (
+            "unity_paused",
+            "frame_step_started",
+            "frame_step_confirmed",
+            "gpu_captured",
+            "frame_debugger_captured",
+            "validating_exact_match",
+            "validating_normal_match",
+        ):
+            self._set_status("{}中…".format(self._unified_mode_label()))
+        elif phase == "archived":
+            scene = payload.get("scene")
+            name = payload.get("name")
+            detail = " / ".join(
+                str(value) for value in (scene, name) if value
+            )
+            self._log("综合抓帧已归档: {}".format(detail or "完成"))
+            if scene:
+                self._set_status(
+                    "{}完成 · {}".format(self._unified_mode_label(), scene)
+                )
+        elif phase == "failed":
+            error = (
+                payload.get("error")
+                or payload.get("message")
+                or payload.get("code")
+                or "未知错误"
+            )
+            if not self._unified_failure_logged:
+                self._unified_failure_logged = True
+                self._log("[错误] 严格综合抓帧失败: {}".format(error))
+            self._set_status("严格综合抓帧失败")
+        elif phase == "relaunched":
+            self._log("综合抓帧后已重新启动应用")
+            self._rearm_unity_after_gpu_capture()
+            QTimer.singleShot(1500, self._refresh_processes_after_gpu_restart)
 
     def _on_capture_progress(self, payload):
         phase = str(payload.get("phase") or "")

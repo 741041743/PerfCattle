@@ -760,6 +760,7 @@ def status_state(text: str) -> str:
         or "中…" in message
         or "采集中" in message
         or "抓帧中" in message
+        or "等待" in message
     ):
         return "busy"
     if "未发现" not in message and any(

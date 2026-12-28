@@ -95,6 +95,9 @@ class FakeAdb:
         fail=None,
         install_output="Success",
         install_rc=0,
+        install_failures=None,
+        uninstall_rc=0,
+        uninstall_output="Success",
         setting_delete_ignores=(),
         setting_put_ignores=(),
         prop_clear_ignores=(),
@@ -125,6 +128,12 @@ class FakeAdb:
         self.fail = fail or (lambda args, command: None)
         self.install_output = install_output
         self.install_rc = install_rc
+        self.install_failures = list(install_failures or [])
+        self.running_pid = ""
+        self.process_maps = ""
+        self.uninstall_rc = uninstall_rc
+        self.uninstall_output = uninstall_output
+        self.uninstalled = []
         self.setting_delete_ignores = set(setting_delete_ignores)
         self.setting_put_ignores = set(setting_put_ignores)
         self.prop_clear_ignores = set(prop_clear_ignores)
@@ -196,9 +205,18 @@ class FakeAdb:
         if verb == "install":
             path = rest[-1]
             self.installed.append(path)
+            if self.install_failures:
+                rc, out, err = self.install_failures.pop(0)
+                return Result(rc, out, err)
             if self.install_rc != 0:
                 return Result(self.install_rc, "", "Failure [INSTALL_FAILED_INVALID_APK]")
             return Result(0, self.install_output, "")
+        if verb == "uninstall":
+            package = rest[1] if len(rest) > 1 else ""
+            self.uninstalled.append(package)
+            if self.uninstall_rc != 0:
+                return Result(self.uninstall_rc, "", "Failure [DELETE_FAILED_INTERNAL_ERROR]")
+            return Result(0, self.uninstall_output, "")
         if verb == "exec-out":
             command = rest[1] if len(rest) > 1 else ""
             if "run-as" in command and "cat" in command:
@@ -219,6 +237,8 @@ class FakeAdb:
         parts = command.split()
         if not parts:
             return Result(1, "", "empty shell command")
+        if parts[0] == "pidof":
+            return Result(0, (self.running_pid + "\n") if self.running_pid else "", "")
         if parts[0] == "getprop":
             name = parts[1] if len(parts) > 1 else ""
             if name in self.custom_props:
@@ -266,6 +286,8 @@ class FakeAdb:
                 return Result(0, "", "")
             if sub == "cat":
                 target = remainder[1] if len(remainder) > 1 else ""
+                if target.startswith("/proc/") and target.endswith("/maps"):
+                    return Result(0, self.process_maps, "")
                 if target.endswith("capture.json"):
                     self.json_poll_count += 1
                     if self.json_poll_count < self.json_ready_after:
@@ -302,12 +324,15 @@ def make_controller(fake, **kwargs):
     return AndroidGpuController(runner=fake, **kwargs)
 
 
-def _assert_cleanup_ran(fake):
+def _assert_cleanup_ran(fake, *, expect_force_stop=True):
     for key in ANDROID_GPU_DEBUG_SETTINGS:
         assert key not in fake.settings, key
     for prop in ANDROID_CAPTURE_PROPS:
         assert fake.custom_props.get(prop, "") == "", prop
-    assert PACKAGE in fake.force_stops
+    if expect_force_stop:
+        assert PACKAGE in fake.force_stops
+    else:
+        assert PACKAGE not in fake.force_stops
 
 
 # --------------------------------------------------------------- probe
@@ -375,7 +400,9 @@ def test_deploy_layer_installs_and_checks_success(tmp_path):
     layer.write_bytes(b"apk")
     result = make_controller(fake).deploy_layer(SERIAL, layer)
     assert result["installed"] is True
-    assert ["adb", "-s", SERIAL, "install", "-r", "-t", str(layer)] in fake.calls
+    assert [
+        "adb", "-s", SERIAL, "install", "-r", "-t", "--force-queryable", str(layer)
+    ] in fake.calls
 
 
 def test_deploy_layer_rejects_missing_file_and_install_failure(tmp_path):
@@ -397,6 +424,105 @@ def test_deploy_layer_rejects_missing_file_and_install_failure(tmp_path):
 
 
 # --------------------------------------------------------------- capture
+
+
+def test_deploy_layer_and_app_install_flags(tmp_path):
+    layer = tmp_path / "perfcattle-gpulayer.apk"
+    app = tmp_path / "perfcattle-vulkantest.apk"
+    layer.write_bytes(b"layer-apk")
+    app.write_bytes(b"app-apk")
+    fake = FakeAdb()
+    controller = make_controller(fake)
+    controller.deploy_layer(SERIAL, layer)
+    controller.install_app(SERIAL, app)
+    installs = [call for call in fake.calls if "install" in call]
+    assert installs[0][3:8] == ["install", "-r", "-t", "--force-queryable", str(layer)]
+    assert installs[1][3:7] == ["install", "-r", "-t", str(app)]
+    assert "--force-queryable" not in installs[1]
+
+
+def test_deploy_layer_falls_back_when_adb_rejects_force_queryable(tmp_path):
+    layer = tmp_path / "perfcattle-gpulayer.apk"
+    layer.write_bytes(b"layer-apk")
+    fake = FakeAdb(
+        install_failures=[(1, "", "adb: unknown option --force-queryable")]
+    )
+    result = make_controller(fake).deploy_layer(SERIAL, layer)
+    assert result["installed"] is True
+    installs = [call for call in fake.calls if "install" in call]
+    assert len(installs) == 2
+    assert "--force-queryable" in installs[0]
+    assert "--force-queryable" not in installs[1]
+
+
+def test_detect_api_from_running_process_maps(tmp_path):
+    fake = FakeAdb()
+    fake.running_pid = "4321"
+    fake.process_maps = "\n".join(
+        [
+            "/data/app/com.demo/lib/arm64/libunity.so",
+            "/vendor/lib64/egl/libGLESv2_adreno.so",
+            "/system/lib64/libEGL.so",
+        ]
+    )
+    controller = make_controller(fake)
+    assert controller.detect_api(SERIAL, PACKAGE) == "gles"
+
+    fake.process_maps = "\n".join(
+        [
+            "/data/app/com.demo/lib/arm64/libunity.so",
+            "/system/lib64/libvulkan.so",
+        ]
+    )
+    assert controller.detect_api(SERIAL, PACKAGE) == "vulkan"
+
+    fake.process_maps = "/data/app/com.demo/lib/arm64/libunity.so\n"
+    assert controller.detect_api(SERIAL, PACKAGE) == ""
+    fake.running_pid = ""
+    assert controller.detect_api(SERIAL, PACKAGE) == ""
+    with pytest.raises(ValueError, match="package"):
+        controller.detect_api(SERIAL, "bad package; rm")
+
+
+def test_capture_replaces_layer_apk_on_debug_signature_mismatch(tmp_path, apks):
+    layer, _app = apks
+    failure = (
+        1,
+        "",
+        "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package "
+        "com.perfcattle.gpulayer signatures do not match newer version; ignoring!]",
+    )
+    fake = FakeAdb(install_failures=[failure])
+    result = make_controller(fake).capture(
+        SERIAL, PACKAGE, layer, tmp_path / "out", timeout=5.0
+    )
+    assert result.complete is True
+    assert fake.uninstalled == ["com.perfcattle.gpulayer"]
+    install_indices = [
+        i for i, call in enumerate(fake.calls) if "install" in call
+    ]
+    uninstall_index = next(
+        i for i, call in enumerate(fake.calls) if "uninstall" in call
+    )
+    assert len(install_indices) == 2
+    assert install_indices[0] < uninstall_index < install_indices[1]
+    assert result.cleanup["force_stopped"] is True
+
+
+def test_capture_deploy_failure_leaves_running_app_untouched(tmp_path, apks):
+    layer, _app = apks
+    fake = FakeAdb(install_rc=1)
+    with pytest.raises(AndroidGpuError, match="install failed") as excinfo:
+        make_controller(fake).capture(
+            SERIAL, PACKAGE, layer, tmp_path / "out", timeout=5.0
+        )
+    assert fake.force_stops == []
+    assert excinfo.value.cleanup["force_stopped"] is False
+    # Settings/properties were never changed and remain clean.
+    for key in ANDROID_GPU_DEBUG_SETTINGS:
+        assert key not in fake.settings
+    for prop in ANDROID_CAPTURE_PROPS:
+        assert fake.custom_props.get(prop, "") == ""
 
 
 def test_capture_end_to_end_builds_commands_validates_and_cleans_up(tmp_path, apks):
@@ -465,6 +591,29 @@ def test_capture_auto_detects_single_device_and_validates_frames(tmp_path, apks)
         controller.capture(SERIAL, PACKAGE, layer, tmp_path / "bad", timeout=0)
 
 
+def test_capture_post_trigger_timeout_fails_fast_after_manual_trigger(tmp_path, apks):
+    layer, _app = apks
+    fake = FakeAdb(json_ready_after=10_000)
+    fake.fail = lambda args, text: (
+        Result(1, b"", b"No such file or directory")
+        if "capture.json" in text
+        else None
+    )
+    trigger_event = threading.Event()
+    trigger_event.set()
+    controller = AndroidGpuController(
+        runner=fake, sleep=lambda _s: None, poll_interval=0.005
+    )
+    with pytest.raises(AndroidGpuError, match="after trigger") as excinfo:
+        controller.capture(
+            SERIAL, PACKAGE, layer, tmp_path / "out",
+            timeout=5.0, wait_trigger=True, trigger_delay_ms=-1,
+            trigger_event=trigger_event, post_trigger_timeout=0.05,
+        )
+    assert excinfo.value.stage == "capture"
+    _assert_cleanup_ran(fake)
+
+
 def test_capture_timeout_raises_and_cleans_up(tmp_path, apks):
     layer, _app = apks
     fake = FakeAdb(json_ready_after=10_000)
@@ -521,8 +670,9 @@ def test_capture_adb_failure_cleans_up_partial_settings(tmp_path, apks):
         controller.capture(SERIAL, PACKAGE, layer, tmp_path / "out", timeout=5.0)
     assert excinfo.value.stage == "settings"
     assert excinfo.value.cleanup["ok"] is True
-    # Settings set before the failure are still cleaned up.
-    _assert_cleanup_ran(fake)
+    # Settings set before the failure are restored, but the running app was
+    # never stopped by the failed capture and must be left untouched.
+    _assert_cleanup_ran(fake, expect_force_stop=False)
     assert "enable_gpu_debug_layers" not in fake.settings
     assert "gpu_debug_app" not in fake.settings
 
@@ -1140,6 +1290,7 @@ GLES_PRIOR_PROPS = {
     "debug.perfcattle.wait_trigger": "0",
     "debug.perfcattle.trigger": "0",
     "debug.perfcattle.cancel": "0",
+    "debug.perfcattle.gpu_timing": "0",
 }
 
 
@@ -1775,3 +1926,40 @@ def test_capture_surfaces_cancel_warning_and_incomplete_sidecar_fast(
     assert "capture stopped" in str(excinfo.value)
     assert excinfo.value.cleanup["ok"] is True
     _assert_cleanup_ran(incomplete_fake)
+
+
+def test_capture_defer_cleanup_keeps_device_state_until_caller_cleanup(
+    tmp_path, apks
+):
+    layer, _app = apks
+    fake = FakeAdb(capture_document=_document(), pccap=PCCAP_BYTES)
+    out = tmp_path / "out"
+    controller = make_controller(fake)
+
+    result = controller.capture(
+        SERIAL, PACKAGE, layer, out, frames=1, defer_cleanup=True
+    )
+
+    assert result.complete is True
+    assert result.cleanup["deferred"] is True
+    assert result.cleanup["force_stopped"] is False
+    for key in ANDROID_GPU_DEBUG_SETTINGS:
+        assert key in fake.settings, key
+    for prop in (
+        "debug.perfcattle.capture_dir",
+        "debug.perfcattle.frames",
+        "debug.perfcattle.wait_trigger",
+    ):
+        assert fake.custom_props.get(prop, "") != "", prop
+    # Only the launch force-stop happened; cleanup has not force-stopped yet.
+    assert fake.force_stops.count(PACKAGE) == 1
+
+    cleanup = controller.cleanup(
+        SERIAL,
+        PACKAGE,
+        snapshot=result.snapshot,
+        api=result.api,
+        force_stop=True,
+    )
+    assert cleanup["ok"] is True
+    _assert_cleanup_ran(fake)

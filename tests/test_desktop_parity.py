@@ -452,6 +452,8 @@ def test_live_page_settings_drive_capture_options_duration_and_thresholds(
             }
         )
         assert card.warning is False
+        assert page.live_charts.chart("cpu") is not None
+        assert page.live_charts.chart("cpu").has_data()
         page._on_event(
             {
                 "kind": "metric",
@@ -534,6 +536,12 @@ def test_live_page_unity_connect_start_snapshot_frame_and_stop(tmp_path, monkeyp
             and page._unity_connected
         )
         assert "已连接" in page.unity_status_label.text()
+        # Unconfigured unityAreas must send the default module set so the
+        # player enables profiler counter categories; otherwise the protocol
+        # connects but live counter tiles stay empty.
+        arm_call = next(c for c in core.unity_calls if c[0] == "arm")
+        assert isinstance(arm_call[6], list)
+        assert {"CPU", "GPU", "Rendering", "Memory"}.issubset(set(arm_call[6]))
 
         page.start_capture()
         assert _wait_until(

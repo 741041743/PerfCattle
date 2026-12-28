@@ -328,6 +328,14 @@ def test_analyze_handles_incomplete_details_without_fabricating_data():
     assert analyzed["events"][1]["shader"] is None
 
 
+def test_capture_data_rejects_non_capture_files(tmp_path):
+    path = tmp_path / "meta.json"
+    path.write_text(json.dumps({"app": "com.example"}), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="unsupported capture file"):
+        captures.capture_data(path)
+
+
 def test_capture_data_enriches_old_frame_debugger_json_and_view_renders(tmp_path):
     folder = tmp_path / "unity_20261224_100000"
     folder.mkdir()

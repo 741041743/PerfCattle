@@ -26,6 +26,9 @@ PerfCattle/
     assets/                        # extra copies matching the legacy layout
       adb/
       unity/
+      android/gpu/                 # Android Vulkan + GLES capture layer APKs
+        perfcattle-gpulayer.apk
+        perfcattle-gleslayer.apk
     PySide6/...                    # Qt libraries + plugins/platforms/qwindows.dll
 ```
 
@@ -87,7 +90,7 @@ Optional switches:
 | --- | --- |
 | `-SkipNativeBuild` | reuse existing `native/build/*.dll` / `*.exe` |
 | `-SkipSmoke` | do not launch the packaged `--self-test` |
-| `-BuildAndroidLayer` | also build Android Vulkan + GLES/EGL layer/test APKs + layer `.so`s (requires NDK + SDK) and copy them to `dist/android/` |
+| `-BuildAndroidLayer` | force rebuilding Android Vulkan + GLES/EGL layer/test APKs + layer `.so`s (requires NDK + SDK); without this flag existing `native/build/android/*.apk` are reused and the script builds them automatically when missing |
 | `-Configuration <type>` | CMake build type (default `Release`) |
 
 Environment overrides used by the script: `PC_PYTHON`, `PC_CMAKE`, `PC_NINJA`,
@@ -105,24 +108,24 @@ The script:
 3. verifies `dist/PerfCattle/PerfCattle.exe`, the five native engine artifacts
    under `_internal/native/gpu_engine` (`perfcattle_gpu.dll`,
    `perfcattle_gpu_hook.dll`, `gpu_capture.exe`, `gpu_replay.exe`,
-   `gpu_android.exe`), bundled assets/templates/config and the Qt
+   `gpu_android.exe`), the Android GPU layer APKs under
+   `_internal/assets/android/gpu/` (`perfcattle-gpulayer.apk`,
+   `perfcattle-gleslayer.apk`), bundled assets/templates/config and the Qt
    `qwindows.dll` platform plugin;
 4. runs `dist/PerfCattle/PerfCattle.exe --self-test --self-test-output
    packaging/windows/build/smoke-result.json` and checks `ok: true`;
 5. creates `dist/PerfCattle-<version>-windows-x64.zip` (portable zip containing
    the `PerfCattle/` directory).
 
-With `-BuildAndroidLayer`, the script additionally runs
-`native/gpu_engine/android/build_android.ps1` and copies
-`perfcattle-gpulayer.apk`, `perfcattle-vulkantest.apk`,
-`VkLayer_perfcattle_capture.so`, `perfcattle-gleslayer.apk`,
-`perfcattle-gltest.apk` and `libGLESLayer_perfcattle_capture.so` into
-`dist/android/`. The APKs are multi-ABI (`arm64-v8a` + `armeabi-v7a` native
-libraries); the copied layer `.so` files are the `arm64-v8a` builds. Android
-artifacts are not bundled inside the Windows zip; they are debug-signed,
-adb-deployed artifacts for the Android Vulkan and GLES/EGL capture backends
-(see `native/README.md`). A normal Windows build never requires the Android
-NDK/SDK.
+The Android layer APKs are bundled in the Windows zip at
+`_internal/assets/android/gpu/` so the desktop “GPU 抓帧 → 当前 Android 应用”
+flow works out of the box with the bundled adb. If the APKs are missing from
+`native/build/android`, the script runs
+`native/gpu_engine/android/build_android.ps1` automatically (requires NDK +
+SDK); pass `-BuildAndroidLayer` to force a rebuild and additionally copy the
+APKs, test APKs and layer `.so` files to `dist/android/`. The APKs are
+multi-ABI (`arm64-v8a` + `armeabi-v7a` native libraries) and debug-signed for
+adb deployment (see `native/README.md`).
 
 The script exits non-zero on any failure and prints the final artifact paths.
 
