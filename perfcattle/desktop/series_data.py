@@ -424,6 +424,58 @@ def _safe_read_json(path):
         return {}
 
 
+def _within_root(path, root):
+    """Return True only when ``path`` resolves inside ``root``."""
+    if not path or not root:
+        return False
+    try:
+        root_real = os.path.realpath(str(root))
+        path_real = os.path.realpath(str(path))
+        return os.path.commonpath([root_real, path_real]) == root_real
+    except (OSError, ValueError):
+        return False
+
+
+def format_measurement(value, unit="", decimals=4):
+    """Format a numeric KPI value with unit-aware rules.
+
+    ``ratio`` units become percentages, ``B`` values use readable byte units,
+    and missing/invalid values return ``None`` so callers show 未采集.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    unit = str(unit or "").strip()
+    number = _finite_number(value)
+    if unit == "ratio" and number is not None:
+        percent = number * 100.0
+        if abs(percent - round(percent)) < 1e-9:
+            return "{}%".format(int(round(percent)))
+        return "{}%".format(format_number(percent, 1))
+    if unit == "B" and number is not None:
+        magnitude = abs(number)
+        if magnitude >= 1024 * 1024 * 1024:
+            return "{:.2f} GB".format(number / (1024 ** 3))
+        if magnitude >= 1024 * 1024:
+            return "{:.2f} MB".format(number / (1024 ** 2))
+        if magnitude >= 1024:
+            return "{:.2f} KB".format(number / 1024.0)
+        return "{:.0f} B".format(number)
+    if number is not None:
+        if abs(number - round(number)) < 1e-9:
+            text = str(int(round(number)))
+        else:
+            text = format_number(number, decimals)
+    else:
+        text = str(value).strip()
+    if not text:
+        return None
+    if not unit:
+        return text
+    if unit in ("%", "°C", "x"):
+        return "{}{}".format(text, unit)
+    return "{} {}".format(text, unit)
+
+
 def _memory_log_values(logs):
     detail = _mapping_of(
         _mapping_of(_mapping_of(logs).get("mem_detail")).get("memory_detail")
@@ -443,13 +495,10 @@ def memory_metrics(report, documents=None):
     logs = _mapping_of(_field_of(report, "logs", {}))
 
     snapshots = []
-    latest_doc = {}
     for entry in entries:
         name = str(_field_of(entry, "name", "") or "")
         summary = _entry_summary(entry)
         doc = _document_for(name, docs)
-        if doc and not latest_doc:
-            latest_doc = doc
         stats = _mapping_of(doc.get("memory_stats"))
         pss = _mapping_of(doc.get("pss"))
         alloc = _mapping_of(doc.get("native_allocations"))
@@ -488,7 +537,9 @@ def memory_metrics(report, documents=None):
 
     latest = snapshots[-1] if snapshots else {}
     latest_summary = _mapping_of(latest.get("summary"))
-    doc = _mapping_of(latest.get("document")) or latest_doc
+    # Only use the latest snapshot's own document; falling back to an older
+    # snapshot would present stale values as the newest KPI/composition.
+    doc = _mapping_of(latest.get("document"))
     stats = _mapping_of(doc.get("memory_stats"))
     pss = _mapping_of(doc.get("pss"))
     parts = _mapping_of(pss.get("parts_kb"))
@@ -648,8 +699,12 @@ def memory_metrics(report, documents=None):
                 {
                     "type": "memory_growth",
                     "label": "内存增长",
-                    "instance": row.get("label"),
-                    "time": max(0, len(snapshots) - 1),
+                    "instance": "{} (snapshot #{})".format(
+                        row.get("label") or "Memory",
+                        len(snapshots),
+                    ),
+                    "snapshot_index": len(snapshots) - 1,
+                    "time": None,
                     "value": delta,
                     "unit": row.get("unit", ""),
                     "risk": "warning" if delta > 0 else "info",
@@ -684,8 +739,9 @@ def memory_metrics(report, documents=None):
 
 def _event_time_ms(event):
     event = _mapping_of(event)
+    detail = _mapping_of(event.get("detail"))
     details = _mapping_of(event.get("details"))
-    for source in (event, details):
+    for source in (event, details, detail):
         for key, scale in (
             ("gpu_time_ms", 1.0),
             ("duration_ms", 1.0),
@@ -1009,17 +1065,18 @@ def gpu_capture_metrics(report, documents=None, scene_dir="", capture_paths=None
                 _safe_read_json(os.path.join(directory, "gpu_counters.json"))
             )
     if not counters and scene_dir and name:
-        counters = _mapping_of(
-            _safe_read_json(
-                os.path.join(str(scene_dir), "gpu", name, "gpu_counters.json")
-            )
+        counter_path = os.path.join(
+            str(scene_dir), "gpu", name, "gpu_counters.json"
         )
+        if _within_root(counter_path, str(scene_dir)):
+            counters = _mapping_of(_safe_read_json(counter_path))
 
     def _from_summary(*keys):
         for key in keys:
-            value = summary.get(key)
-            if value is not None and value != "":
-                return value
+            for source in (summary, doc):
+                value = source.get(key) if isinstance(source, dict) else None
+                if value is not None and value != "":
+                    return value
         return None
 
     def _from_counters(*keys):
@@ -1036,15 +1093,21 @@ def gpu_capture_metrics(report, documents=None, scene_dir="", capture_paths=None
     ]
     vertex_sum = None
     if draw_events:
-        vertex_sum = sum(
-            _int_number(_mapping_of(event.get("details")).get("vertex_count")) or 0
+        counts = [
+            _int_number(
+                _mapping_of(event.get("details")).get("vertex_count")
+            )
             for event in draw_events
-        )
-    vertex_total = _int_number(
-        _first_not_none(
-            _from_summary("vertex_count_total", "vertices"), vertex_sum
-        )
+        ]
+        if all(value is not None for value in counts):
+            vertex_sum = sum(counts)
+    summary_vertex = _int_number(
+        _from_summary("vertex_count_total", "vertices")
     )
+    if draw_events and vertex_sum is None and summary_vertex in (None, 0):
+        vertex_total = None
+    else:
+        vertex_total = _first_not_none(summary_vertex, vertex_sum)
     frame_ns = _finite_number(_from_summary("frame_duration_ns"))
     if frame_ns is None and doc:
         frame = _mapping_of(doc.get("frame"))
@@ -1094,14 +1157,25 @@ def gpu_capture_metrics(report, documents=None, scene_dir="", capture_paths=None
     if read_mb is not None or write_mb is not None:
         bandwidth = round(sum(v for v in (read_mb, write_mb) if v is not None), 3)
         bandwidth_detail = {"read_mb": read_mb, "write_mb": write_mb}
-    vram_raw = _first_not_none(
-        _from_summary("vram_mb", "vram_bytes", "gpu_mem_mb", "gpu_mem_bytes"),
-        _from_counters("vram_mb", "gpu_mem_mb"),
+    vram_mb = _finite_number(
+        _first_not_none(
+            _from_summary("vram_mb", "gpu_mem_mb"),
+            _from_counters("vram_mb", "gpu_mem_mb"),
+        )
     )
-    vram = _finite_number(vram_raw)
+    vram_bytes = _finite_number(
+        _first_not_none(
+            _from_summary("vram_bytes", "gpu_mem_bytes"),
+            _from_counters("vram_bytes", "gpu_mem_bytes"),
+        )
+    )
     vram_unit = "MB"
-    if vram is not None and _from_summary("vram_mb", "gpu_mem_mb") is None:
-        vram = vram / 1048576.0
+    if vram_mb is not None:
+        vram = vram_mb
+    elif vram_bytes is not None:
+        vram = vram_bytes / 1048576.0
+    else:
+        vram = None
     overdraw = _finite_number(
         _first_not_none(
             _from_counters("gpu_overdraw", "overdraw"),
@@ -1193,7 +1267,12 @@ def unified_capture_metrics(report, documents=None, scene_dir=""):
     if not doc and scene_dir and name:
         relative = str(_field_of(entry, "path", "") or "")
         candidate = relative or os.path.join("unified", name)
-        doc = _safe_read_json(os.path.join(str(scene_dir), candidate))
+        if os.path.isabs(candidate):
+            candidate_path = candidate
+        else:
+            candidate_path = os.path.join(str(scene_dir), candidate)
+        if _within_root(candidate_path, str(scene_dir)):
+            doc = _safe_read_json(candidate_path)
     if not doc:
         for candidate_entry in entries:
             candidate_name = str(_field_of(candidate_entry, "name", "") or "")

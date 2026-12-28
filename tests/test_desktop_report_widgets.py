@@ -733,7 +733,7 @@ def test_report_evidence_panel_resolves_relative_paths_against_scene_dir(tmp_pat
     assert button2.isEnabled() is True
     assert button2.property("evidencePath") == str(frame2)
 
-    # Absolute paths stay unchanged even when another base_dir is supplied.
+    # Absolute paths outside base_dir are rejected (directory sandboxing).
     absolute_entry = {
         "kind": "log",
         "label": "frame.json",
@@ -741,8 +741,26 @@ def test_report_evidence_panel_resolves_relative_paths_against_scene_dir(tmp_pat
         "available": True,
     }
     panel2.set_evidence([absolute_entry], base_dir=str(scene2))
-    assert panel2.buttons()[0].isEnabled() is True
+    assert panel2.buttons()[0].isEnabled() is False
     assert panel2.buttons()[0].property("evidencePath") == str(frame)
+    assert "路径超出报告目录" in panel2.buttons()[0].toolTip()
+
+    # Traversal with .. is also rejected; a path inside base_dir stays enabled.
+    traversal = {
+        "kind": "log",
+        "label": "escape.json",
+        "path": "../scene/unified_frames/frame.json",
+        "available": True,
+    }
+    inside = {
+        "kind": "log",
+        "label": "inside.json",
+        "path": str(scene2 / "gpu_frames" / "capture.json"),
+        "available": True,
+    }
+    panel2.set_evidence([traversal, inside], base_dir=str(scene2))
+    assert [button.isEnabled() for button in panel2.buttons()] == [False, True]
+    assert "路径超出报告目录" in panel2.buttons()[0].toolTip()
 
 
 def test_i18n_capture_roundtrip_and_widget_retranslate():

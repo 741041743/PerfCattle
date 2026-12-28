@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import os
+import re
 
 from logzero import logger
-from PySide6.QtCore import QThreadPool, Qt, Signal, QUrl
+from PySide6.QtCore import QThreadPool, Qt, QTimer, Signal, QUrl
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -30,6 +31,7 @@ from perfcattle.desktop.model_utils import field as _field, format_size as _fmt_
 from perfcattle.desktop.file_actions import open_in_file_manager
 from perfcattle.desktop.series_data import (
     capture_entries,
+    format_measurement,
     format_number,
     gpu_capture_metrics,
     log_point_counts,
@@ -90,21 +92,48 @@ _HEALTH_LABELS = {
 
 _LOG_KEY_FILES = {
     "cpu": ("cpu_app.log", "cpu_sys.log"),
-    "cpu_core": ("cpu_core.log",),
+    "cpu_core": (),
     "mem": ("mem_total.log", "mem_swap.log"),
-    "mem_detail": ("mem_detail.json", "mem_detail.log"),
+    "mem_detail": (
+        "mem_java_heap.log",
+        "mem_native_heap.log",
+        "mem_code_pss.log",
+        "mem_stack_pss.log",
+        "mem_graphics_pss.log",
+        "mem_private_pss.log",
+        "mem_system_pss.log",
+    ),
     "fps": ("fps.log", "jank.log"),
     "jank": ("jank.log", "fps.log"),
     "gpu": ("gpu.log",),
-    "gpu_stats": ("gpu_stats.json", "gpu_stats.log"),
-    "flow": ("upflow.log", "downflow.log"),
-    "network": ("upflow.log", "downflow.log"),
+    "gpu_stats": ("gpu_stats.log",),
+    "flow": ("upflow.log", "downflow.log", "pre_net.json", "end_net.json"),
+    "network": ("upflow.log", "downflow.log", "pre_net.json", "end_net.json"),
     "file_io": ("file_read.log", "file_write.log"),
-    "thermal": ("thermal_cpu.log",),
-    "battery": ("battery_level.log", "battery_tem.log"),
-    "disk": ("disk_used.log", "disk_free.log"),
-    "unity_stats": ("unity_stats.json", "unity_stats.log"),
-    "unity_correlation": ("unity_correlation.json",),
+    "thermal": (
+        "thermal_cpu.log",
+        "thermal_gpu.log",
+        "thermal_memory.log",
+        "thermal_battery.log",
+        "init_thermal_temp.json",
+        "current_thermal_temp.json",
+    ),
+    "battery": (
+        "battery_level.log",
+        "battery_tem.log",
+        "battery_current.log",
+        "battery_voltage.log",
+        "battery_power.log",
+    ),
+    "disk": (
+        "disk_used.log",
+        "disk_free.log",
+        "initail_disk.log",
+        "current_disk.log",
+    ),
+    "unity_stats": ("unity_stats.log",),
+    # Derived from unity_stats.log; there is no standalone report file.
+    "unity_correlation": (),
 }
 
 
@@ -187,6 +216,8 @@ class ReportDetailPage(QWidget):
         self._capture_documents = {}
         self._capture_paths = {}
         self._capture_kinds = {}
+        self._prefetch_seq = 0
+        self._pending_capture_seek = None
         self._presentation = None
         self._section_widgets = []
         self._section_context = {}
@@ -427,6 +458,8 @@ class ReportDetailPage(QWidget):
         self.current_category = None
         self._capture_seq += 1
         self._capture_token = None
+        self._prefetch_seq += 1
+        self._pending_capture_seek = None
         if report is None:
             self.title_label.setText("未加载报告")
             self.meta_label.setText("")
@@ -484,6 +517,8 @@ class ReportDetailPage(QWidget):
 
         self._populate_logs(_field(report, "logs", {}) or {})
         self._populate_captures(_field(report, "captures", []) or [])
+        if presentation.report_type == "memory":
+            self._prefetch_memory_captures()
         self._set_status("已加载报告: {}".format(scene))
 
     # -------------------------------------------------------- presentation
@@ -638,6 +673,9 @@ class ReportDetailPage(QWidget):
             self.presentation_scroll.setVisible(False)
             return []
         self._presentation = parsed
+        scroll_bar = self.presentation_scroll.verticalScrollBar()
+        scroll_value = scroll_bar.value()
+        selected_hotspot = self.current_hotspot
         self._clear_sections()
         report_type = parsed.report_type or "incomplete"
         self._build_overview_section(parsed)
@@ -656,10 +694,42 @@ class ReportDetailPage(QWidget):
         self._build_evidence_section(
             parsed, self._section_context.get("extra_evidence") or []
         )
+        self._restore_hotspot_selection(selected_hotspot)
         if self.current_time is not None:
             self._update_time_position()
         self.presentation_scroll.setVisible(True)
+        self._restore_presentation_scroll(scroll_value)
+        QTimer.singleShot(
+            0, lambda value=scroll_value: self._restore_presentation_scroll(value)
+        )
         return list(self._section_widgets)
+
+    def _restore_presentation_scroll(self, value):
+        if self._closed:
+            return
+        bar = self.presentation_scroll.verticalScrollBar()
+        bar.setValue(min(max(0, int(value)), bar.maximum()))
+
+    def _restore_hotspot_selection(self, hotspot):
+        table = self.hotspot_table
+        if table is None or not isinstance(hotspot, dict):
+            return
+        for row in range(table.rowCount()):
+            item = table.hotspot_at(row)
+            if not isinstance(item, dict):
+                continue
+            if item == hotspot:
+                table.selectRow(row)
+                table.setCurrentCell(row, 0)
+                return
+            if (
+                hotspot.get("event_index") is not None
+                and item.get("event_index") == hotspot.get("event_index")
+                and item.get("type") == hotspot.get("type")
+            ):
+                table.selectRow(row)
+                table.setCurrentCell(row, 0)
+                return
 
     def _completeness_text(self, completeness):
         completeness = completeness if isinstance(completeness, dict) else {}
@@ -701,7 +771,10 @@ class ReportDetailPage(QWidget):
             presentation.report_type, presentation.report_type or "不完整"
         )
         type_label.setText(
-            i18n.translate_text("报告类型: {}".format(type_name))
+            "{}: {}".format(
+                i18n.translate_text("报告类型"),
+                i18n.translate_text(type_name),
+            )
         )
         health_label = QLabel(card)
         health_label.setObjectName("reportHealthBadge")
@@ -709,7 +782,10 @@ class ReportDetailPage(QWidget):
             presentation.health, presentation.health or "未采集"
         )
         health_label.setText(
-            i18n.translate_text("健康度: {}".format(health_name))
+            "{}: {}".format(
+                i18n.translate_text("健康度"),
+                i18n.translate_text(health_name),
+            )
         )
         health_colors = {
             "good": COLORS["success"],
@@ -750,9 +826,14 @@ class ReportDetailPage(QWidget):
         recommendations_label.setObjectName("reportRecommendationsLabel")
         recommendations_label.setWordWrap(True)
         if presentation.recommendations:
+            separator = i18n.tr("；", "; ")
             recommendations_label.setText(
-                i18n.translate_text(
-                    "建议: " + "；".join(presentation.recommendations)
+                "{}: {}".format(
+                    i18n.translate_text("建议"),
+                    separator.join(
+                        i18n.translate_text(str(item))
+                        for item in presentation.recommendations
+                    ),
                 )
             )
         else:
@@ -792,27 +873,16 @@ class ReportDetailPage(QWidget):
     def _format_value_text(self, value, unit="", decimals=4):
         if value is None or value == "":
             return i18n.translate_text("未采集")
+        unit = str(unit or "").strip()
+        if unit == "个":
+            unit = i18n.translate_text("个")
         if isinstance(value, bool):
             text = i18n.translate_text("是" if value else "否")
-        else:
-            number = self._finite_value(value)
-            if number is not None:
-                if abs(number - round(number)) < 1e-9:
-                    text = str(int(round(number)))
-                else:
-                    text = format_number(number, decimals)
-            else:
-                text = str(value).strip()
-        if not text:
+            return "{} {}".format(text, unit) if unit else text
+        text = format_measurement(value, unit, decimals)
+        if text is None or text == "":
             return i18n.translate_text("未采集")
-        if text in ("未采集", "Not collected"):
-            return i18n.translate_text(text)
-        unit = str(unit or "").strip()
-        if not unit:
-            return text
-        if unit in ("%", "°C", "x"):
-            return "{}{}".format(text, unit)
-        return "{} {}".format(text, unit)
+        return i18n.translate_text(text)
 
     def _format_kpi_detail(self, detail):
         if not isinstance(detail, dict) or not detail:
@@ -832,9 +902,7 @@ class ReportDetailPage(QWidget):
             if key in ("raw_value", "slow_ratio_raw") or value is None:
                 continue
             if key == "slow_ratio":
-                number = self._finite_value(value)
-                if number is not None:
-                    value = "{}%".format(round(number * 100.0, 1))
+                value = self._format_value_text(value, "ratio")
             parts.append("{}: {}".format(i18n.translate_text(label), value))
         return i18n.translate_text(" · ".join(parts))
 
@@ -985,10 +1053,12 @@ class ReportDetailPage(QWidget):
         thermal_payload = charts.get("thermal") if isinstance(charts, dict) else {}
 
         frame_series = self._chart_series(frame_payload)
+        frame_fallback = False
         if not frame_series and isinstance(charts, dict):
             frame_series = self._chart_series(charts.get("cpu")) + self._chart_series(
                 charts.get("gpu")
             )
+            frame_fallback = bool(frame_series)
         frame_refs = self._chart_references(frame_payload) or self._chart_references(
             charts.get("cpu") if isinstance(charts, dict) else {}
         )
@@ -1016,7 +1086,9 @@ class ReportDetailPage(QWidget):
             ),
             (
                 "frame_time",
-                "CPU / GPU / Render 帧耗时",
+                "CPU / GPU 使用率 (%)"
+                if frame_fallback
+                else "CPU / GPU / Render 帧耗时",
                 frame_series,
                 frame_refs,
                 frame_annotations,
@@ -1154,6 +1226,28 @@ class ReportDetailPage(QWidget):
                 return candidate
         return path
 
+    def _safe_scene_path(self, value):
+        """Resolve ``value`` inside the report scene directory, or return ""."""
+        scene_dir = self._scene_dir()
+        if not scene_dir or value is None:
+            return ""
+        text = str(value).strip()
+        if not text:
+            return ""
+        expanded = os.path.expanduser(text)
+        if os.path.isabs(expanded):
+            candidate = os.path.abspath(expanded)
+        else:
+            candidate = os.path.abspath(os.path.join(scene_dir, expanded))
+        try:
+            scene_real = os.path.realpath(scene_dir)
+            candidate_real = os.path.realpath(candidate)
+            if os.path.commonpath([scene_real, candidate_real]) != scene_real:
+                return ""
+        except (OSError, ValueError):
+            return ""
+        return candidate
+
     def _guess_evidence_path(self, entry):
         scene_dir = self._scene_dir()
         kind = str(entry.get("kind") or "").strip().lower()
@@ -1164,11 +1258,8 @@ class ReportDetailPage(QWidget):
             return ""
 
         def exists(relative):
-            if not relative:
-                return False
-            if not scene_dir:
-                return False
-            return os.path.exists(os.path.join(scene_dir, relative))
+            safe = self._safe_scene_path(relative)
+            return bool(safe and os.path.exists(safe))
 
         def first_existing(candidates):
             for candidate in candidates:
@@ -1185,7 +1276,7 @@ class ReportDetailPage(QWidget):
             if not cap_name or cap_name != name:
                 continue
             rel = str(capture.get("path") or "").strip()
-            if rel:
+            if rel and self._safe_scene_path(rel):
                 return rel
             candidates = []
             if kind in ("unified", "unified_frame") or cap_name.startswith(
@@ -1213,21 +1304,39 @@ class ReportDetailPage(QWidget):
             found = first_existing(candidates)
             if found:
                 return found
-            return candidates[0] if candidates else ""
+            if candidates and self._safe_scene_path(candidates[0]):
+                return candidates[0]
+            return ""
 
         if kind in ("log", "logs"):
-            mapped = _LOG_KEY_FILES.get(name.lower())
-            if mapped:
+            lower_name = name.lower()
+            if lower_name == "cpu_core" and scene_dir:
+                try:
+                    cpu_files = sorted(
+                        filename
+                        for filename in os.listdir(scene_dir)
+                        if re.fullmatch(r"cpu\d+\.log", filename, re.IGNORECASE)
+                    )
+                except OSError:
+                    cpu_files = []
+                found = first_existing(cpu_files)
+                return found
+            if lower_name in _LOG_KEY_FILES:
+                mapped = _LOG_KEY_FILES.get(lower_name) or ()
                 found = first_existing(mapped)
                 if found:
                     return found
-                if name.lower() in ("thermal",) and scene_dir:
+                if lower_name == "thermal" and scene_dir:
                     try:
-                        for filename in sorted(os.listdir(scene_dir)):
-                            if filename.lower().startswith("thermal") and filename.lower().endswith(".log"):
-                                return filename
+                        thermal_files = sorted(
+                            filename
+                            for filename in os.listdir(scene_dir)
+                            if filename.lower().startswith("thermal")
+                            and filename.lower().endswith(".log")
+                        )
                     except OSError:
-                        pass
+                        thermal_files = []
+                    return first_existing(thermal_files)
                 return ""
             if "." in name:
                 if exists(name):
@@ -1258,10 +1367,18 @@ class ReportDetailPage(QWidget):
                 continue
             entry = dict(item)
             path = str(entry.get("path") or "").strip()
+            if path and not self._safe_scene_path(path):
+                # Reject absolute paths or ../ traversal outside the scene.
+                path = ""
+                entry["path"] = ""
             if not path:
                 guessed = self._guess_evidence_path(entry)
-                if guessed:
+                if guessed and self._safe_scene_path(guessed):
                     entry["path"] = guessed
+            if not entry.get("path"):
+                entry["available"] = False
+                if not entry.get("status"):
+                    entry["status"] = "unavailable"
             if not entry.get("label"):
                 label = (
                     entry.get("name")
@@ -1300,31 +1417,38 @@ class ReportDetailPage(QWidget):
             path = self._guess_evidence_path(entry)
         if not path:
             return ""
-        expanded = os.path.expanduser(path)
-        if os.path.isabs(expanded):
-            return os.path.abspath(expanded)
-        scene_dir = self._scene_dir()
-        if scene_dir:
-            return os.path.abspath(os.path.join(scene_dir, expanded))
-        return os.path.abspath(expanded)
+        return self._safe_scene_path(path)
 
     def _open_evidence_file(self, path):
         opener = self._path_opener
         if opener is not None:
             try:
                 result = opener(path)
-                return True if result is None else bool(result)
+                if result is not False:
+                    return True
             except Exception:
                 logger.exception("evidence opener failed")
-                return False
         try:
             opened = bool(QDesktopServices.openUrl(QUrl.fromLocalFile(path)))
         except Exception:
             logger.exception("open evidence failed")
             opened = False
-        if not opened and self._folder_opener is not None:
+        if opened:
+            return True
+        return open_in_file_manager(path, opener=self._folder_opener)
+
+    def _open_evidence_target(self, path):
+        if os.path.isdir(path):
+            opener = self._path_opener
+            if opener is not None:
+                try:
+                    result = opener(path)
+                    if result is not False:
+                        return True
+                except Exception:
+                    logger.exception("evidence directory opener failed")
             return open_in_file_manager(path, opener=self._folder_opener)
-        return opened
+        return self._open_evidence_file(path)
 
     def _on_evidence_activated(self, entry):
         if not isinstance(entry, dict):
@@ -1341,10 +1465,7 @@ class ReportDetailPage(QWidget):
             self._set_status("证据文件不存在")
             self._log("[错误] 证据文件不存在: {}".format(path))
             return
-        if os.path.isdir(path):
-            opened = open_in_file_manager(path, opener=self._folder_opener)
-        else:
-            opened = self._open_evidence_file(path)
+        opened = self._open_evidence_target(path)
         if opened:
             self._set_status("已打开证据: {}".format(os.path.basename(path)))
             self._log("打开证据: {}".format(path))
@@ -1437,20 +1558,23 @@ class ReportDetailPage(QWidget):
             if delta is None:
                 value_text = i18n.translate_text("未采集")
             else:
-                before = self._format_value_text(row.get("before"), row.get("unit"))
-                after = self._format_value_text(row.get("after"), row.get("unit"))
-                sign = "+" if delta > 0 else ""
-                delta_text = self._format_value_text(delta, row.get("unit"))
+                unit = row.get("unit")
+                before = self._format_value_text(row.get("before"), unit)
+                after = self._format_value_text(row.get("after"), unit)
                 if delta > 0:
-                    delta_text = "{} {}".format(
-                        i18n.translate_text("增长"), delta_text
+                    delta_text = "{} +{}".format(
+                        i18n.translate_text("增长"),
+                        self._format_value_text(abs(delta), unit),
                     )
                 elif delta < 0:
-                    delta_text = "{} {}".format(
-                        i18n.translate_text("下降"), delta_text
+                    delta_text = "{} -{}".format(
+                        i18n.translate_text("下降"),
+                        self._format_value_text(abs(delta), unit),
                     )
-                value_text = "{} → {} ({}{})".format(
-                    before, after, sign if delta != 0 else "", delta_text
+                else:
+                    delta_text = "0"
+                value_text = "{} → {} ({})".format(
+                    before, after, delta_text
                 )
             value_label = QLabel(value_text, diff_card)
             value_label.setObjectName(
@@ -1566,12 +1690,12 @@ class ReportDetailPage(QWidget):
         screenshot = data.get("screenshot")
         pixmap = QPixmap()
         if isinstance(screenshot, dict) and screenshot.get("file"):
-            scene_dir = self._scene_dir()
             candidates = [
-                os.path.join(scene_dir, "unity", screenshot["file"]),
-                os.path.join(scene_dir, screenshot["file"]),
+                os.path.join("unity", screenshot["file"]),
+                screenshot["file"],
             ]
-            for candidate in candidates:
+            for relative in candidates:
+                candidate = self._safe_scene_path(relative)
                 if candidate and os.path.isfile(candidate):
                     pixmap = QPixmap(candidate)
                     if not pixmap.isNull():
@@ -1663,13 +1787,19 @@ class ReportDetailPage(QWidget):
         status_label = QLabel(sync_card)
         status_label.setObjectName("unifiedSyncStatusLabel")
         status_label.setText(
-            "{}: {}".format(i18n.translate_text("校验状态"), status_text)
+            "{}: {}".format(
+                i18n.translate_text("校验状态"),
+                i18n.translate_text(status_text),
+            )
         )
         mode = str(sync.get("mode") or "")
         mode_label = QLabel(sync_card)
         mode_label.setObjectName("unifiedSyncModeLabel")
         mode_label.setText(
-            "{}: {}".format(i18n.translate_text("模式"), mode or i18n.translate_text("未采集"))
+            "{}: {}".format(
+                i18n.translate_text("模式"),
+                mode or i18n.translate_text("未采集"),
+            )
         )
         frame_hash = sync.get("frame_hash")
         gpu_frame_index = sync.get("gpu_frame_index")
@@ -1698,14 +1828,22 @@ class ReportDetailPage(QWidget):
         helper = sync.get("helper") if isinstance(sync.get("helper"), dict) else {}
         helper_label = QLabel(sync_card)
         helper_label.setObjectName("unifiedSyncHelperLabel")
+        if "available" not in helper or helper.get("available") is None:
+            available_text = i18n.translate_text("未采集")
+        elif helper.get("available"):
+            available_text = i18n.translate_text("可用")
+        else:
+            available_text = i18n.translate_text("不适用")
+        if "paused" not in helper or helper.get("paused") is None:
+            paused_text = i18n.translate_text("未采集")
+        elif helper.get("paused"):
+            paused_text = i18n.translate_text("已暂停")
+        else:
+            paused_text = i18n.translate_text("不适用")
         helper_label.setText(
             "Helper: {} · {} · step={}".format(
-                i18n.translate_text("可用")
-                if helper.get("available")
-                else i18n.translate_text("未采集"),
-                i18n.translate_text("已暂停")
-                if helper.get("paused")
-                else i18n.translate_text("不适用"),
+                available_text,
+                paused_text,
                 helper.get("step_count")
                 if helper.get("step_count") is not None
                 else i18n.translate_text("未采集"),
@@ -1763,23 +1901,34 @@ class ReportDetailPage(QWidget):
             )
         recommendations = list(presentation.recommendations or [])
         if recommendations:
-            parts.append("；".join(str(item) for item in recommendations))
+            separator = i18n.tr("；", "; ")
+            parts.append(
+                separator.join(
+                    i18n.translate_text(str(item)) for item in recommendations
+                )
+            )
         if not parts:
-            parts.append("报告缺少可读数据，请确认采集是否完整完成")
-        label = QLabel("不完整 · " + " · ".join(parts), card)
+            parts.append(
+                i18n.translate_text("报告缺少可读数据，请确认采集是否完整完成")
+            )
+        reason_text = "{} · {}".format(
+            i18n.translate_text("不完整"), " · ".join(parts)
+        )
+        label = QLabel(reason_text, card)
         label.setObjectName("incompleteReasonLabel")
         label.setWordWrap(True)
         card.layout().addWidget(label)
         missing_label = QLabel(card)
         missing_label.setObjectName("incompleteMissingLabel")
         coverage = completeness.get("coverage")
+        coverage_text = i18n.translate_text("未采集")
+        if coverage is not None:
+            try:
+                coverage_text = "{}%".format(int(round(float(coverage) * 100)))
+            except (TypeError, ValueError, OverflowError):
+                coverage_text = i18n.translate_text("未采集")
         missing_label.setText(
-            "{}: {}".format(
-                i18n.translate_text("覆盖率"),
-                "{}%".format(int(round(float(coverage) * 100)))
-                if coverage is not None
-                else i18n.translate_text("未采集"),
-            )
+            "{}: {}".format(i18n.translate_text("覆盖率"), coverage_text)
         )
         card.layout().addWidget(missing_label)
         self._add_section(card)
@@ -1848,6 +1997,21 @@ class ReportDetailPage(QWidget):
         message = " · ".join(parts)
         self._set_status(message)
         self._log("定位图表: {}".format(message))
+        capture_name = str(
+            point.get("capture")
+            or point.get("capture_name")
+            or point.get("name")
+            or ""
+        ).strip()
+        if capture_name and point.get("event_index") is not None:
+            self._select_capture(capture_name)
+        event_index = point.get("event_index")
+        if event_index is not None:
+            try:
+                event_index = int(event_index)
+            except (TypeError, ValueError):
+                event_index = None
+        self._seek_capture(event_index=event_index, time=time_value)
 
     def _on_hotspot_activated(self, hotspot):
         if not isinstance(hotspot, dict):
@@ -1887,6 +2051,51 @@ class ReportDetailPage(QWidget):
         ).strip()
         if capture_name:
             self._select_capture(capture_name)
+        event_index = hotspot.get("event_index")
+        if event_index is not None:
+            try:
+                event_index = int(event_index)
+            except (TypeError, ValueError):
+                event_index = None
+        self._seek_capture(event_index=event_index, time=time_value)
+
+    def _seek_capture(self, event_index=None, time=None):
+        if event_index is None and time is None:
+            return False
+        detail = self.capture_detail
+        seek = getattr(detail, "seek_event", None)
+        if not callable(seek):
+            seek = getattr(detail, "select_event", None)
+        if not callable(seek):
+            return False
+        if getattr(detail, "kind", None) is None:
+            self._pending_capture_seek = {
+                "event_index": event_index,
+                "time": time,
+            }
+            return False
+        try:
+            return bool(seek(event_index=event_index, time=time))
+        except Exception:
+            logger.exception("capture seek failed")
+            return False
+
+    def _apply_pending_capture_seek(self):
+        pending = self._pending_capture_seek
+        if not pending:
+            return False
+        self._pending_capture_seek = None
+        detail = self.capture_detail
+        seek = getattr(detail, "seek_event", None)
+        if not callable(seek):
+            seek = getattr(detail, "select_event", None)
+        if not callable(seek) or getattr(detail, "kind", None) is None:
+            return False
+        try:
+            return bool(seek(**pending))
+        except Exception:
+            logger.exception("pending capture seek failed")
+            return False
 
     def _select_capture(self, name):
         for row in range(self.capture_list.count()):
@@ -1974,6 +2183,56 @@ class ReportDetailPage(QWidget):
         else:
             self.capture_detail.clear()
 
+    def _prefetch_memory_captures(self):
+        """Load every memory snapshot in the background for multi-snapshot diff."""
+        if self.report is None or self._closed or self._service_closed():
+            return
+        entries = capture_entries(self.report, "memory")
+        if not entries:
+            return
+        token = self._prefetch_seq
+        report = self.report
+        loader = self._capture_loader
+        for entry in entries:
+            name = str(_field(entry, "name", "") or "").strip()
+            if not name:
+                continue
+            if name == self.current_capture_name:
+                # The selected capture already has its own async load task.
+                continue
+
+            def task(capture_name=name):
+                try:
+                    kind, data, path = load_capture(
+                        report, capture_name, loader=loader
+                    )
+                    return token, capture_name, True, (kind, data, path)
+                except Exception as exc:
+                    return token, capture_name, False, str(exc)
+
+            worker = self._run_worker(task, on_result=self._on_memory_prefetch_result)
+            if worker is None:
+                return
+
+    def _on_memory_prefetch_result(self, outcome):
+        if self._closed:
+            return
+        token, name, ok, payload = outcome
+        if token != self._prefetch_seq:
+            return
+        if not ok:
+            logger.debug("memory snapshot prefetch failed for %s: %s", name, payload)
+            return
+        kind, data, path = payload
+        self._capture_documents[name] = data
+        self._capture_paths[name] = path
+        self._capture_kinds[name] = kind
+        if self._presentation is not None and self._presentation.report_type == "memory":
+            try:
+                self._build_presentation_sections(self._presentation)
+            except Exception:
+                logger.exception("failed to refresh memory presentation sections")
+
     def _on_capture_selected(self, row):
         if row < 0 or self.report is None:
             return
@@ -2039,6 +2298,7 @@ class ReportDetailPage(QWidget):
                 self._build_presentation_sections(self._presentation)
             except Exception:
                 logger.exception("failed to refresh presentation sections")
+        self._apply_pending_capture_seek()
 
     def _report_dir(self):
         service = self._service

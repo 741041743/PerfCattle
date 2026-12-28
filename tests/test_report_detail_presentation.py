@@ -19,6 +19,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
 from perfcattle.application.models import ReportData
 from perfcattle.desktop.pages.report_detail_page import ReportDetailPage
+from perfcattle.desktop.widgets.capture_detail import CaptureDetail
 from perfcattle.desktop.widgets.charts import LineChartWidget
 from perfcattle.desktop.widgets.hotspot_table import HotspotTable
 from perfcattle.desktop.widgets.pie_chart import PieChartWidget
@@ -688,4 +689,475 @@ def test_presentation_sections_follow_runtime_language_switch(tmp_path, qtbot, p
         assert "关键指标" in _labels_text(
             page.findChild(QWidget, "performanceKpiSection")
         )
+
+# ------------------------------------------------ task 4 review fix round 1
+
+
+def _real_memory_report(tmp_path):
+    from tests.snapshot_fixture import build_snapshot, make_snapshot_entries
+
+    scene = "scene_mem_real"
+    scene_dir = tmp_path / scene
+    unity_dir = scene_dir / "unity"
+    unity_dir.mkdir(parents=True)
+    captures = []
+    for name, total_kb in (("mem_1.snap", 1000), ("mem_2.snap", 1300)):
+        snapshot = unity_dir / name
+        build_snapshot(str(snapshot), make_snapshot_entries())
+        Path(str(snapshot) + ".pss.json").write_text(
+            json.dumps(
+                {
+                    "total_kb": total_kb,
+                    "parts_kb": {
+                        "Java Heap": 100,
+                        "Native Heap": 50,
+                        "Graphics": 20,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Real load_report() entries only carry name/size/kind.
+        captures.append(
+            {
+                "name": name,
+                "size": snapshot.stat().st_size,
+                "kind": "memory",
+            }
+        )
+    return ReportData(
+        scene=scene,
+        path=str(scene_dir),
+        metadata={"app": "demo", "platform": "Android"},
+        result={"model": "memory", "app": "demo", "platform": "Android"},
+        logs={},
+        captures=captures,
+        time_range={},
+    )
+
+
+def test_real_memory_report_shape_prefetches_multi_snapshot_diff(tmp_path, qtbot):
+    report = _real_memory_report(tmp_path)
+    service = FakeReportService(tmp_path)
+    page = ReportDetailPage(service)
+    try:
+        page.set_report(report)
+        assert page.findChild(QWidget, "snapshotDiffSection") is not None
+        assert qtbot.wait_until(
+            lambda: "300" in _labels_text(
+                page.findChild(QWidget, "snapshotDiffSection")
+            )
+        )
+        diff_text = _labels_text(page.findChild(QWidget, "snapshotDiffSection"))
+        assert "1300" in diff_text
+        assert "未采集" not in diff_text
+        assert page.kpi_values["pss_total"].text() == "1300 KB"
+        hotspots = page.hotspot_table.hotspots()
+        growth = next(
+            item for item in hotspots if item.get("type") == "memory_growth"
+        )
+        assert growth.get("time") is None
+        assert "snapshot #2" in growth.get("instance", "")
+    finally:
+        page.close()
+
+
+def test_memory_metrics_uses_only_latest_snapshot_document():
+    from perfcattle.desktop.series_data import memory_metrics
+
+    report = {
+        "captures": [
+            {"kind": "memory", "name": "first.snap"},
+            {"kind": "memory", "name": "second.snap"},
+        ],
+        "logs": {},
+    }
+    first_doc = {
+        "pss": {"total_kb": 111, "parts_kb": {"Java Heap": 10}},
+        "memory_stats": {"total_used_mb": 5},
+        "native_allocations": {"count": 2},
+    }
+    stale = memory_metrics(report, {"first.snap": first_doc})
+    stale_kpis = {item["key"]: item for item in stale["kpis"]}
+    assert stale_kpis["pss_total"]["value"] is None
+    assert stale_kpis["pss_total"]["status"] == "not_collected"
+    assert stale_kpis["java"]["value"] is None
+    assert stale["composition"] == []
+    assert stale["diff"]["status"] == "not_collected"
+
+    second_doc = {
+        "pss": {"total_kb": 222, "parts_kb": {"Java Heap": 20}},
+        "memory_stats": {"total_used_mb": 8},
+        "native_allocations": {"count": 3},
+    }
+    fresh = memory_metrics(
+        report, {"first.snap": first_doc, "second.snap": second_doc}
+    )
+    kpis = {item["key"]: item for item in fresh["kpis"]}
+    assert kpis["pss_total"]["value"] == pytest.approx(222)
+    assert kpis["unity_used"]["value"] == pytest.approx(8.0)
+    assert kpis["java"]["value"] == pytest.approx(20)
+    assert fresh["composition"] == [{"label": "Java Heap", "value": 20.0}]
+    assert fresh["diff"]["status"] == "ok"
+
+
+def test_evidence_log_mappings_and_path_sandbox(tmp_path, page):
+    scene_dir = tmp_path / "scene_perf"
+    scene_dir.mkdir(parents=True, exist_ok=True)
+    for name in (
+        "cpu0.log",
+        "mem_java_heap.log",
+        "thermal_gpu.log",
+        "gpu_stats.log",
+        "unity_stats.log",
+        "initail_disk.log",
+    ):
+        (scene_dir / name).write_text("x", encoding="utf-8")
+    report = performance_report(tmp_path)
+    from perfcattle.report.presentation import ReportPresentation
+
+    page.set_report(report)
+    expected = {
+        "cpu_core": "cpu0.log",
+        "mem_detail": "mem_java_heap.log",
+        "thermal": "thermal_gpu.log",
+        "gpu_stats": "gpu_stats.log",
+        "unity_stats": "unity_stats.log",
+        "disk": "initail_disk.log",
+    }
+    for key, expected_path in expected.items():
+        assert page._guess_evidence_path({"kind": "log", "name": key}) == expected_path
+    assert page._guess_evidence_path({"kind": "log", "name": "unity_correlation"}) == ""
+
+    presentation = ReportPresentation(
+        report_type="performance",
+        health="good",
+        completeness={},
+        kpis=[],
+        charts={},
+        compositions={},
+        hotspots=[],
+        evidence=[
+            {"kind": "log", "name": "cpu_core", "status": "available"},
+            {"kind": "log", "name": "mem_detail", "status": "available"},
+            {"kind": "log", "name": "thermal", "status": "available"},
+            {"kind": "log", "name": "disk", "status": "available"},
+            {"kind": "log", "name": "unity_correlation", "status": "available"},
+            {"kind": "log", "name": "unknown_stream", "status": "available"},
+            {
+                "kind": "log",
+                "name": "escape",
+                "path": "../../outside.log",
+                "status": "available",
+            },
+        ],
+        recommendations=[],
+        summary="",
+    )
+    entries = {entry.get("name"): entry for entry in page._collect_evidence(presentation)}
+    assert entries["cpu_core"]["path"] == "cpu0.log"
+    assert entries["mem_detail"]["path"] == "mem_java_heap.log"
+    assert entries["thermal"]["path"] == "thermal_gpu.log"
+    assert entries["disk"]["path"] == "initail_disk.log"
+    assert entries["unity_correlation"].get("available") is False
+    assert not entries["unity_correlation"].get("path")
+    assert entries["unknown_stream"].get("available") is False
+    assert entries["escape"].get("available") is False
+    assert not entries["escape"].get("path")
+
+    # Rebuild evidence panel from the same presentation: unmapped entries are
+    # disabled instead of remaining clickable without a path.
+    page._build_presentation_sections(presentation)
+    buttons = {button.text(): button for button in page.evidence_panel.buttons()}
+    assert buttons["cpu_core"].isEnabled() is True
+    assert buttons["mem_detail"].isEnabled() is True
+    assert buttons["unity_correlation"].isEnabled() is False
+    assert buttons["unknown_stream"].isEnabled() is False
+    assert buttons["escape"].isEnabled() is False
+
+
+def test_evidence_directory_uses_path_opener_and_file_fallback(tmp_path, monkeypatch):
+    from perfcattle.desktop.pages import report_detail_page as detail_module
+
+    scene_dir = tmp_path / "scene_perf"
+    evidence_dir = scene_dir / "evidence_dir"
+    evidence_dir.mkdir(parents=True)
+    report = performance_report(tmp_path)
+    opened = []
+    service = FakeReportService(tmp_path)
+    page = ReportDetailPage(service, path_opener=lambda path: opened.append(path) or None)
+    try:
+        page.set_report(report)
+        page._on_evidence_activated(
+            {"kind": "dir", "label": "dir", "path": "evidence_dir", "available": True}
+        )
+        assert opened == [str(evidence_dir)]
+        assert "已打开证据" in page.status_label.text()
+
+        # File opener returns False -> QDesktopServices false -> file_actions fallback
+        # even when no folder_opener was injected.
+        fallback_calls = []
+        monkeypatch.setattr(
+            detail_module,
+            "open_in_file_manager",
+            lambda path, opener=None: fallback_calls.append((path, opener)) or True,
+        )
+        monkeypatch.setattr(
+            detail_module.QDesktopServices, "openUrl", lambda url: False
+        )
+        file_page = ReportDetailPage(
+            FakeReportService(tmp_path), path_opener=lambda path: False
+        )
+        try:
+            file_page.set_report(report)
+            file_path = scene_dir / "cpu_app.log"
+            file_path.write_text("x", encoding="utf-8")
+            assert file_page._open_evidence_file(str(file_path)) is True
+            assert fallback_calls == [(str(file_path), None)]
+            # Outside paths cannot be opened through evidence activation.
+            file_page._on_evidence_activated(
+                {
+                    "kind": "log",
+                    "label": "outside",
+                    "path": "../outside.log",
+                    "available": True,
+                }
+            )
+            assert "找不到证据文件" in file_page.status_label.text()
+        finally:
+            file_page.close()
+    finally:
+        page.close()
+
+
+def test_format_value_units_snapshot_diff_and_incomplete_coverage(tmp_path, page):
+    from perfcattle.desktop import i18n
+
+    page.set_report(performance_report(tmp_path))
+    assert page._format_value_text(0.8, "ratio") == "80%"
+    assert page._format_value_text(8192, "B") == "8.00 KB"
+    assert page._format_value_text(4, "个") == "4 个"
+    try:
+        i18n.set_language("en")
+        assert page._format_value_text(4, "个") == "4 items"
+        assert page._format_value_text(True) == "Yes"
+        assert page._format_value_text(False) == "No"
+    finally:
+        i18n.set_language("cn")
+
+    positive = memory_report(tmp_path)
+    page.set_report(positive)
+    text = _labels_text(page.findChild(QWidget, "snapshotDiffSection"))
+    assert "增长 +300 KB" in text
+    assert "+增长" not in text and "(+增长" not in text
+
+    negative = memory_report(tmp_path)
+    negative.captures[0]["summary"]["total_pss_kb"] = 1300
+    negative.captures[1]["summary"]["total_pss_kb"] = 1000
+    page.set_report(negative)
+    text = _labels_text(page.findChild(QWidget, "snapshotDiffSection"))
+    assert "下降 -300 KB" in text
+    assert "(-下降" not in text and "-下降" not in text
+
+    bad = ReportData(
+        scene="scene_bad_cov",
+        path=str(tmp_path / "scene_bad_cov"),
+        metadata={"app": "com.a", "platform": "Android"},
+        result={"model": "normal", "app": "com.a", "platform": "Android"},
+        logs={},
+        captures=[],
+        time_range={},
+        presentation={
+            "report_type": "incomplete",
+            "health": "incomplete",
+            "completeness": {"status": "incomplete", "coverage": "not-a-number"},
+            "kpis": [],
+            "charts": {},
+            "compositions": {},
+            "hotspots": [],
+            "evidence": [],
+            "recommendations": [],
+            "summary": "不完整 · 无可读报告数据",
+        },
+    )
+    page.set_report(bad)
+    assert "未采集" in page.findChild(QLabel, "incompleteMissingLabel").text()
+
+
+def test_english_mode_unified_incomplete_and_recommendations(tmp_path):
+    from perfcattle.desktop import i18n
+    from perfcattle.report.presentation import report_summary_text
+
+    try:
+        i18n.set_language("en")
+        assert (
+            i18n.translate_text(
+                report_summary_text(
+                    "performance", {"status": "incomplete"}, "incomplete"
+                )
+            )
+            == "Performance · Data incomplete · Health: Incomplete"
+        )
+        service = FakeReportService(tmp_path)
+        page = ReportDetailPage(service)
+        try:
+            page.set_report(unified_report(tmp_path, sync_status="exact"))
+            sync_text = _labels_text(page.findChild(QWidget, "unifiedSyncSection"))
+            assert "Verification Status: Strictly verified" in sync_text
+            assert "Mode: strict_single_step" in sync_text
+            assert (
+                "Helper: Not collected · Not collected · step=Not collected"
+                in sync_text
+            )
+            kpi_text = _labels_text(page.findChild(QWidget, "unifiedKpiSection"))
+            assert "Captures" in kpi_text
+            assert "Unity Events" in kpi_text
+            assert "Verification Status" in kpi_text
+            assert "Strictly verified" in kpi_text
+
+            page.set_report(
+                performance_report(tmp_path, _performance_logs(low_fps=True))
+            )
+            overview = _labels_text(page.findChild(QWidget, "reportOverviewSection"))
+            assert "Recommendations:" in overview
+            assert "Jank detected; use slow-frame hotspots to locate stalls" in overview
+            assert (
+                "Thermal peak reached 52.0°C, check cooling or reduce load"
+                in overview
+            )
+            assert "建议" not in overview and "温度峰值" not in overview
+
+            page.set_report(
+                ReportData(
+                    scene="broken",
+                    path=str(tmp_path / "broken"),
+                    metadata={},
+                    result={},
+                    logs={},
+                    captures=[],
+                    time_range={},
+                )
+            )
+            reason = _labels_text(page.findChild(QWidget, "incompleteSection"))
+            assert (
+                "Incomplete · Report has no readable data; check whether capture completed"
+                in reason
+            )
+            assert "缺失" not in reason
+        finally:
+            page.close()
+    finally:
+        i18n.set_language("cn")
+
+
+def test_capture_detail_seek_event_and_page_activation_linkage(tmp_path, qtbot):
+    doc = {
+        "format": "perfcattle-frame-debugger",
+        "format_version": 1,
+        "events": [
+            {
+                "index": 0,
+                "name": "Clear",
+                "type_name": "ClearAll",
+                "timestamp_ns": 1_000_000_000,
+                "detail": {},
+            },
+            {
+                "index": 1,
+                "name": "Draw",
+                "type_name": "Mesh",
+                "timestamp_ns": 3_000_000_000,
+                "detail": {"draw_call_count": 1},
+            },
+        ],
+    }
+    detail = CaptureDetail()
+    try:
+        detail.set_document(doc)
+        assert detail.seek_event(event_index=1) is True
+        assert detail.current_event_index == 1
+        assert detail.tables["events"].currentRow() == 1
+        assert "1" in detail.position_label.text()
+        assert detail.position_label.isHidden() is False
+
+        assert detail.seek_event(time=1.0) is True
+        assert detail.current_event_index == 0
+        assert detail.tables["events"].currentRow() == 0
+        assert detail.select_event(event_index=999) is False
+        assert detail.current_event_index == 999
+        assert "未匹配事件" in detail.position_label.text()
+
+        detail.clear()
+        assert detail.current_event_index is None
+        assert detail.current_time is None
+        assert detail.position_label.isHidden() is True
+    finally:
+        detail.close()
+
+    # Page activation before the capture finishes stores a pending seek and
+    # applies it when the async capture document arrives.
+    report = unity_report(tmp_path)
+    service = FakeReportService(tmp_path)
+    page = ReportDetailPage(service)
+    try:
+        page.set_report(report)
+        page._on_hotspot_activated(
+            {"event_index": 1, "label": "Render Opaques", "type": "event"}
+        )
+        assert qtbot.wait_until(lambda: page.capture_detail.kind == "frame")
+        qtbot.process()
+        assert page.capture_detail.current_event_index == 1
+        assert page.capture_detail.tables["events"].currentRow() == 1
+
+        page._on_chart_point_activated({"series": "FPS", "x": 0.5, "y": 60.0})
+        assert page.current_time == pytest.approx(0.5)
+        assert page.capture_detail.current_time == pytest.approx(0.5)
+    finally:
+        page.close()
+
+
+def test_frame_time_fallback_title_and_series_data_minor_fixes(tmp_path, page):
+    from perfcattle.desktop.series_data import _event_time_ms, gpu_capture_metrics
+
+    page.set_report(performance_report(tmp_path))
+    titles = [chart.title() for chart in page.findChildren(LineChartWidget)]
+    assert "CPU / GPU 使用率 (%)" in titles
+    assert not any("帧耗时" in title for title in titles)
+
+    assert _event_time_ms({"detail": {"duration_ms": 12.5}}) == pytest.approx(12.5)
+    assert _event_time_ms(
+        {"details": {"gpu_time_ns": 2_000_000}}
+    ) == pytest.approx(2.0)
+
+    report = {"captures": [{"kind": "gpu", "name": "cap"}], "logs": {}}
+    doc = {
+        "format": "perfcattle-gpu-capture",
+        "format_version": 1,
+        "api": "d3d11",
+        "frame": {"index": 0, "begin_ns": 0, "end_ns": 1000},
+        "resources": [],
+        "events": [
+            {
+                "index": 0,
+                "kind": "draw",
+                "name": "Draw",
+                "timestamp_ns": 1,
+                "details": {"index_count": 3},
+            }
+        ],
+        "warnings": [],
+        "complete": True,
+    }
+    data = gpu_capture_metrics(report, {"cap": doc})
+    kpis = {item["key"]: item for item in data["kpis"]}
+    assert kpis["vertex"]["value"] is None
+    assert kpis["vertex"]["status"] == "not_collected"
+
+    doc_bytes = dict(doc, gpu_mem_bytes=2 * 1024 * 1024)
+    kpis_bytes = {
+        item["key"]: item
+        for item in gpu_capture_metrics(report, {"cap": doc_bytes})["kpis"]
+    }
+    assert kpis_bytes["vram"]["value"] == pytest.approx(2.0)
+    assert kpis_bytes["vram"]["unit"] == "MB"
 

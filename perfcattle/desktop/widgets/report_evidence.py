@@ -139,6 +139,16 @@ class ReportEvidencePanel(QWidget):
             return os.path.abspath(expanded)
         return os.path.abspath(os.path.join(self._base_dir, expanded))
 
+    def _path_allowed(self, resolved_path):
+        if not self._base_dir or not resolved_path:
+            return True
+        try:
+            base_real = os.path.realpath(self._base_dir)
+            target_real = os.path.realpath(resolved_path)
+            return os.path.commonpath([base_real, target_real]) == base_real
+        except (OSError, ValueError):
+            return False
+
     def _render(self):
         self._clear_buttons()
         for entry in self._evidence:
@@ -214,7 +224,10 @@ class ReportEvidencePanel(QWidget):
             is_dir = os.path.isdir(resolved_path)
             exists = os.path.exists(resolved_path)
             expects_dir = _expects_directory(kind)
-            if not exists:
+            if not self._path_allowed(resolved_path):
+                available = False
+                unavailable_reason = "路径超出报告目录"
+            elif not exists:
                 available = False
                 unavailable_reason = (
                     "目录不存在" if expects_dir else "文件不存在"

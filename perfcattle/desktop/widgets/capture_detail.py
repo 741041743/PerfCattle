@@ -270,6 +270,9 @@ class CaptureDetail(QWidget):
         self.event_count = 0
         self.unified_unity_detail = None
         self.unified_gpu_detail = None
+        self.current_event_index = None
+        self.current_time = None
+        self._event_meta = []
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -279,6 +282,12 @@ class CaptureDetail(QWidget):
         self.status_label.setObjectName("captureStatus")
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
+
+        self.position_label = QLabel("", self)
+        self.position_label.setObjectName("capturePositionLabel")
+        self.position_label.setWordWrap(True)
+        self.position_label.setHidden(True)
+        layout.addWidget(self.position_label)
 
         self.summary_label = QLabel("", self)
         self.summary_label.setObjectName("captureSummary")
@@ -324,6 +333,11 @@ class CaptureDetail(QWidget):
         self.event_count = 0
         self.unified_unity_detail = None
         self.unified_gpu_detail = None
+        self.current_event_index = None
+        self.current_time = None
+        self._event_meta = []
+        self.position_label.setText("")
+        self.position_label.setHidden(True)
         self._report = None
         self._name = None
         self._root = None
@@ -356,6 +370,173 @@ class CaptureDetail(QWidget):
     def show_error(self, message):
         """Public error display for asynchronous load failures."""
         self._show_error(message)
+
+    @staticmethod
+    def _event_time_seconds(event):
+        if not isinstance(event, dict):
+            return None
+        timestamp_ns = event.get("timestamp_ns")
+        if isinstance(timestamp_ns, (int, float)) and not isinstance(timestamp_ns, bool):
+            try:
+                return float(timestamp_ns) / 1e9
+            except (TypeError, ValueError, OverflowError):
+                pass
+        for key in ("time_seconds", "time", "timestamp"):
+            value = event.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                try:
+                    return float(value)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+        return None
+
+    @staticmethod
+    def _as_event_index(value):
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return int(str(value).strip())
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _as_time(value):
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    def _event_table(self):
+        if self.kind == "gpu":
+            return getattr(self.gpu_detail, "events_table", None)
+        if self.kind == "frame":
+            return self.tables.get("events")
+        return None
+
+    def _find_event_row(self, event_index=None, time=None):
+        if event_index is not None:
+            for meta in self._event_meta:
+                if meta.get("index") == event_index:
+                    return meta.get("row")
+            table = self._event_table()
+            if table is not None:
+                for row in range(table.rowCount()):
+                    item = table.item(row, 0)
+                    if item is None:
+                        continue
+                    if self._as_event_index(item.text()) == event_index:
+                        return row
+        if time is not None:
+            best_row = None
+            best_time = None
+            best_diff = None
+            for meta in self._event_meta:
+                row_time = meta.get("time")
+                if row_time is None:
+                    continue
+                diff = abs(float(row_time) - time)
+                if best_diff is None or diff < best_diff:
+                    best_diff = diff
+                    best_row = meta.get("row")
+                    best_time = row_time
+            if best_row is not None and best_diff is not None and best_diff <= 0.5:
+                return best_row
+            if best_row is not None and best_diff is not None:
+                # Prefer the nearest timed row when no exact time exists.
+                return best_row
+        return None
+
+    def _select_event_row(self, row):
+        table = self._event_table()
+        if table is None or row is None or row < 0 or row >= table.rowCount():
+            return False
+        table.setCurrentCell(row, 0)
+        table.selectRow(row)
+        item = table.item(row, 0)
+        if item is not None:
+            table.scrollToItem(item, QAbstractItemView.PositionAtCenter)
+        index = self.tabs.indexOf(table)
+        if index >= 0:
+            self.tabs.setCurrentIndex(index)
+        return True
+
+    def _update_position_label(self, event_index=None, time=None, matched=True):
+        parts = []
+        if event_index is not None:
+            parts.append(
+                "{}: #{}".format(i18n.translate_text("事件"), event_index)
+            )
+        if time is not None:
+            parts.append(
+                "{}: {} {}".format(
+                    i18n.translate_text("当前定位"),
+                    "{:.3f}".format(float(time)).rstrip("0").rstrip("."),
+                    i18n.translate_text("秒"),
+                )
+            )
+        if not matched:
+            parts.append(i18n.translate_text("未匹配事件"))
+        text = " · ".join(parts)
+        self.position_label.setText(text)
+        self.position_label.setHidden(not bool(text))
+
+    def seek_event(self, event_index=None, time=None, *, time_seconds=None):
+        """Select the event row matching ``event_index`` or ``time``.
+
+        Updates ``current_event_index``/``current_time`` and the visible
+        position label even when no table row can be matched.
+        """
+        if time is None and time_seconds is not None:
+            time = time_seconds
+        index = self._as_event_index(event_index)
+        timestamp = self._as_time(time)
+        if self.kind == "unified":
+            found = False
+            for detail in (
+                self.unified_unity_detail,
+                self.unified_gpu_detail,
+            ):
+                if detail is not None and detail.seek_event(
+                    event_index=index, time=timestamp
+                ):
+                    found = True
+                    if detail.current_event_index is not None:
+                        index = detail.current_event_index
+                    if detail.current_time is not None:
+                        timestamp = detail.current_time
+            self.current_event_index = index
+            self.current_time = timestamp
+            self._update_position_label(index, timestamp, matched=found)
+            return found
+        row = self._find_event_row(index, timestamp)
+        if row is not None:
+            table = self._event_table()
+            if table is not None and row < len(self._event_meta):
+                meta = self._event_meta[row]
+                if meta.get("index") is not None:
+                    index = meta.get("index")
+                if timestamp is None and meta.get("time") is not None:
+                    timestamp = meta.get("time")
+            matched = self._select_event_row(row)
+            self.current_event_index = index
+            self.current_time = timestamp
+            self._update_position_label(index, timestamp, matched=matched)
+            return matched
+        self.current_event_index = index
+        self.current_time = timestamp
+        self._update_position_label(index, timestamp, matched=False)
+        return False
+
+    def select_event(self, event_index=None, time=None):
+        return self.seek_event(event_index=event_index, time=time)
+
+    def seek_to(self, event_index=None, time=None):
+        return self.seek_event(event_index=event_index, time=time)
+
+    def seek(self, time=None, event_index=None):
+        return self.seek_event(event_index=event_index, time=time)
 
     @staticmethod
     def _report_value(report, name, default=""):
@@ -418,6 +599,10 @@ class CaptureDetail(QWidget):
     def _show_error(self, message):
         self._clear_tabs()
         self.kind = None
+        self.current_event_index = None
+        self.current_time = None
+        self.position_label.setText("")
+        self.position_label.setHidden(True)
         self.document = None
         self.summary = {}
         self.event_count = 0
@@ -432,6 +617,7 @@ class CaptureDetail(QWidget):
         self.notes_label.setHidden(True)
 
     def _clear_tabs(self):
+        self._event_meta = []
         while self.tabs.count():
             widget = self.tabs.widget(0)
             self.tabs.removeTab(0)
@@ -667,9 +853,17 @@ class CaptureDetail(QWidget):
         events = data.get("events")
         events = events if isinstance(events, list) else []
         event_rows = []
+        event_meta = []
         for position, event in enumerate(events):
             if not isinstance(event, dict):
                 continue
+            event_meta.append(
+                {
+                    "row": len(event_rows),
+                    "index": self._as_event_index(event.get("index", position)),
+                    "time": self._event_time_seconds(event),
+                }
+            )
             detail = event.get("detail")
             detail = detail if isinstance(detail, dict) else {}
             kind = event.get("kind")
@@ -719,6 +913,7 @@ class CaptureDetail(QWidget):
             ["#", "类型", "Kind", "Pass", "Shader / Pass", "Mesh", "Draws", "顶点", "索引", "实例"],
             event_rows,
         )
+        self._event_meta = event_meta
         self.event_count = len(event_rows)
 
     @staticmethod
@@ -949,6 +1144,19 @@ class CaptureDetail(QWidget):
         self.gpu_detail.setHidden(False)
         self.summary = dict(self.gpu_detail.summary)
         self.event_count = self.gpu_detail.events_table.rowCount()
+        events = data.get("events") if isinstance(data.get("events"), list) else []
+        event_meta = []
+        for position, event in enumerate(events):
+            if not isinstance(event, dict):
+                continue
+            event_meta.append(
+                {
+                    "row": len(event_meta),
+                    "index": self._as_event_index(event.get("index", position)),
+                    "time": self._event_time_seconds(event),
+                }
+            )
+        self._event_meta = event_meta
         self.tables = {
             "events": self.gpu_detail.events_table,
             "resources": self.gpu_detail.resources_table,

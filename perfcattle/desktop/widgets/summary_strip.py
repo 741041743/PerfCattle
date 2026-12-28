@@ -15,6 +15,7 @@ from perfcattle.desktop import i18n
 from perfcattle.desktop.model_utils import field
 from perfcattle.desktop.series_data import (
     extract_metric,
+    format_measurement,
     format_number,
     series_stats,
 )
@@ -247,26 +248,14 @@ class SummaryStrip(QWidget):
             unit = str(item.get("unit") or "")
             if item.get("status") == "not_collected" or value is None:
                 value_text = i18n.translate_text("未采集")
-            elif key == "coverage":
-                try:
-                    value_text = "{}%".format(
-                        int(round(float(value) * 100))
-                    )
-                except (TypeError, ValueError):
-                    value_text = i18n.translate_text("未采集")
             else:
-                number = format_number(value)
-                if unit == "ratio":
-                    try:
-                        value_text = "{}%".format(
-                            int(round(float(value) * 100))
-                        )
-                    except (TypeError, ValueError):
-                        value_text = number
-                elif unit:
-                    value_text = number + (" " + unit if unit not in ("%", "°C") else unit)
-                else:
-                    value_text = number
+                measure_unit = (
+                    i18n.translate_text("个") if unit == "个" else unit
+                )
+                value_text = (
+                    format_measurement(value, measure_unit)
+                    or i18n.translate_text("未采集")
+                )
             glyph, color = "KPI", COLORS["primary"]
             for token, spec in cls._KPI_GLYPHS.items():
                 if key.startswith(token):
