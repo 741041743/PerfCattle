@@ -99,12 +99,14 @@ def completeness_text(completeness):
         parts.append(i18n.translate_text(base))
     coverage = completeness.get("coverage")
     if isinstance(coverage, (int, float)) and not isinstance(coverage, bool):
-        parts.append(
-            "{} {}%".format(
-                i18n.translate_text("覆盖率"),
-                int(round(float(coverage) * 100)),
+        coverage_value = float(coverage)
+        if math.isfinite(coverage_value):
+            parts.append(
+                "{} {}%".format(
+                    i18n.translate_text("覆盖率"),
+                    int(round(coverage_value * 100)),
+                )
             )
-        )
     missing_count = completeness.get("missing_count")
     if (
         isinstance(missing_count, int)
@@ -330,6 +332,7 @@ class ReportCardView(QWidget):
     """Scrollable card list for archived reports."""
 
     reportActivated = Signal(str)
+    selectionChanged = Signal(str)
 
     _CARD_STYLE = (
         "QPushButton#reportCard {{"
@@ -348,6 +351,11 @@ class ReportCardView(QWidget):
         "QPushButton#reportCard:pressed {{"
         " background: {primary_light};"
         "}}"
+        "QPushButton#reportCard:checked {{"
+        " background: {primary_light};"
+        " border: 1px solid {primary};"
+        " color: {text};"
+        "}}"
     ).format(
         surface=COLORS["surface"],
         border=COLORS["border"],
@@ -361,6 +369,7 @@ class ReportCardView(QWidget):
         super().__init__(parent)
         self.setObjectName("reportCardView")
         self._reports = []
+        self._selected_scene = None
         self.cards = []
         self._cards_by_scene = {}
 
@@ -389,7 +398,8 @@ class ReportCardView(QWidget):
         layout.addWidget(self.empty_label, 1)
         self.empty_label.setVisible(False)
 
-    def set_reports(self, reports):
+    def set_reports(self, reports, selected_scene=None):
+        previous = self._selected_scene
         self._reports = list(reports or [])
         self._clear_cards()
         for report in self._reports:
@@ -397,6 +407,7 @@ class ReportCardView(QWidget):
             button = QPushButton(self._card_text(report), self.container)
             button.setObjectName("reportCard")
             button.setProperty("scene", scene)
+            button.setCheckable(True)
             button.setCursor(Qt.PointingHandCursor)
             button.setStyleSheet(self._CARD_STYLE)
             button.clicked.connect(
@@ -408,6 +419,17 @@ class ReportCardView(QWidget):
             self.cards.append(button)
             if scene:
                 self._cards_by_scene[scene] = button
+        scenes = [str(_field(r, "scene", "") or "") for r in self._reports]
+        resolved = None
+        for candidate in (selected_scene, previous):
+            candidate = str(candidate or "")
+            if candidate and candidate in scenes:
+                resolved = candidate
+                break
+        if resolved is None and scenes:
+            resolved = next((scene for scene in scenes if scene), None)
+        self._selected_scene = resolved
+        self._apply_selection_checks()
         empty = not self._reports
         self.scroll.setVisible(not empty)
         self.empty_label.setVisible(empty)
@@ -420,6 +442,10 @@ class ReportCardView(QWidget):
                 widget.deleteLater()
         self.cards = []
         self._cards_by_scene = {}
+
+    def _apply_selection_checks(self):
+        for scene, button in self._cards_by_scene.items():
+            button.setChecked(bool(self._selected_scene) and scene == self._selected_scene)
 
     def _card_text(self, report):
         scene = str(_field(report, "scene", "") or "")
@@ -456,7 +482,8 @@ class ReportCardView(QWidget):
             str(_field(report, "cpu_p95_unit", "") or ""),
         )
         mem_text = format_metric(
-            _field(report, "memory_peak", None), "MB"
+            _field(report, "memory_peak", None),
+            str(_field(report, "memory_peak_unit", "") or ""),
         )
         lines.append(
             "{}: {}   {}: {}   {}: {}".format(
@@ -479,8 +506,41 @@ class ReportCardView(QWidget):
         return "\n".join(lines)
 
     def _on_card_clicked(self, scene):
-        if scene:
-            self.reportActivated.emit(str(scene))
+        scene = str(scene or "")
+        if not scene:
+            return
+        self.select_scene(scene)
+        self.reportActivated.emit(scene)
+
+    def select_scene(self, scene):
+        scene = str(scene or "")
+        if not scene or scene not in self._cards_by_scene:
+            return False
+        changed = scene != self._selected_scene
+        self._selected_scene = scene
+        self._apply_selection_checks()
+        if changed:
+            self.selectionChanged.emit(scene)
+        return True
+
+    def selected_scene(self):
+        scene = self._selected_scene
+        if not scene or scene not in self._cards_by_scene:
+            return None
+        return scene
+
+    def update_report(self, scene, report):
+        """Update one card's rendered summary in place."""
+        scene = str(scene or "")
+        button = self._cards_by_scene.get(scene)
+        if button is None:
+            return False
+        for index, item in enumerate(self._reports):
+            if str(_field(item, "scene", "") or "") == scene:
+                self._reports[index] = report
+                break
+        button.setText(self._card_text(report))
+        return True
 
     # ---------------------------------------------------------- accessors
 
@@ -498,4 +558,6 @@ class ReportCardView(QWidget):
 
     def retranslate(self):
         if self._reports:
-            self.set_reports(self._reports)
+            self.set_reports(
+                self._reports, selected_scene=self._selected_scene
+            )

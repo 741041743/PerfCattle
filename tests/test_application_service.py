@@ -2093,7 +2093,7 @@ def test_list_reports_exposes_lightweight_presentation_summary(tmp_path):
     perf = reports["scene_a"]
     assert perf.report_type == "performance"
     assert perf.health == "good"
-    assert perf.anomaly_count == 0
+    assert perf.anomaly_count is None
     assert isinstance(perf.completeness, dict)
     assert perf.completeness["status"] == "complete"
     assert perf.completeness["coverage"] == 1.0
@@ -2106,6 +2106,7 @@ def test_list_reports_exposes_lightweight_presentation_summary(tmp_path):
     assert perf.cpu_p95 is None
     assert perf.cpu_p95_unit == ""
     assert perf.memory_peak is None
+    assert perf.memory_peak_unit == ""
 
     gpu = reports["scene_gpu"]
     assert gpu.report_type == "gpu_frame"
@@ -2160,10 +2161,13 @@ def test_list_reports_extracts_card_metrics_from_presentation(tmp_path, monkeypa
     assert info.cpu_p95 == 62.0
     assert info.cpu_p95_unit == "%"
     assert info.memory_peak == 512.0
+    assert info.memory_peak_unit == "MB"
+    assert info.anomaly_count is None
     payload = info.to_dict()
     assert payload["fps_p1"] == 28.5
     assert payload["cpu_p95_unit"] == "%"
     assert payload["memory_peak"] == 512.0
+    assert payload["memory_peak_unit"] == "MB"
 
 
 def test_list_reports_does_not_load_full_logs(tmp_path, monkeypatch):
@@ -2184,7 +2188,7 @@ def test_list_reports_does_not_load_full_logs(tmp_path, monkeypatch):
     assert reports[0].completeness["status"] == "complete"
 
 
-def test_list_reports_counts_invalid_capture_as_anomaly(tmp_path):
+def test_list_reports_leaves_anomaly_uncollected_for_invalid_capture(tmp_path):
     report_dir = tmp_path / "report"
     scene_dir = _write_scene(report_dir, "scene_bad_cap")
     # An empty capture directory is discovered as an invalid GPU capture.
@@ -2197,7 +2201,8 @@ def test_list_reports_counts_invalid_capture_as_anomaly(tmp_path):
     info = reports[0]
     assert info.report_type == "performance"
     assert info.health == "critical"
-    assert info.anomaly_count == 1
+    # List summaries do not analyze logs/hotspots, so anomaly count is unknown.
+    assert info.anomaly_count is None
     assert info.completeness["capture_validation"]["status"] == "invalid"
     assert info.completeness["missing_count"] >= 1
 

@@ -2197,15 +2197,15 @@ class PerfCattleService:
         cpu_p95 = None
         cpu_p95_unit = ""
         memory_peak = None
+        memory_peak_unit = ""
+        # List summaries do not read report logs, so hotspot/anomaly analysis
+        # has not run yet. Keep ``None`` instead of claiming a false zero.
+        anomaly_count = None
         try:
             presentation = build_presentation(light)
             report_type = presentation.report_type
             health = presentation.health
             completeness = dict(presentation.completeness)
-            validation = completeness.get("capture_validation") or {}
-            anomaly_count = len(presentation.hotspots) + int(
-                validation.get("invalid") or 0
-            )
             kpi_map = {
                 str(item.get("key") or ""): item
                 for item in (getattr(presentation, "kpis", None) or [])
@@ -2230,12 +2230,17 @@ class PerfCattleService:
                 else ""
             )
             memory_peak = kpi_value("memory_peak")
+            memory_peak_unit = (
+                str((kpi_map.get("memory_peak") or {}).get("unit") or "")
+                if memory_peak is not None
+                else ""
+            )
         except Exception as exc:
             logger.debug("light report summary failed for %s: %s", scene, exc)
             report_type = classify_report(light)
             health = "incomplete"
             completeness = report_completeness(light)
-            anomaly_count = 0
+            anomaly_count = None
         return {
             "report_type": report_type,
             "health": health,
@@ -2248,6 +2253,7 @@ class PerfCattleService:
             "cpu_p95": cpu_p95,
             "cpu_p95_unit": cpu_p95_unit,
             "memory_peak": memory_peak,
+            "memory_peak_unit": memory_peak_unit,
         }
 
     def _report_info_from_scene(self, scene, fallback=None):

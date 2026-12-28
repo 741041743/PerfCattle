@@ -1,7 +1,9 @@
 """Reports page: archived report list with reload, open and ZIP export."""
 from __future__ import annotations
 
+import math
 import os
+from dataclasses import replace as dataclass_replace
 
 from logzero import logger
 from PySide6.QtCore import QThreadPool, QTimer, Signal
@@ -45,6 +47,7 @@ class ReportsPage(QWidget):
     sceneOpened = Signal(str)
     reportExported = Signal(str)
     reportChanged = Signal(object)
+    CARD_ENRICH_CONCURRENCY = 2
 
     def __init__(
         self,
@@ -74,6 +77,12 @@ class ReportsPage(QWidget):
         self.report_type_filter = ""
         self.health_filter = ""
         self.view_mode = "table"
+        self._card_dirty = True
+        self._card_enrichment_cache = {}
+        self._card_enrich_failed = set()
+        self._card_enrich_pending = []
+        self._card_enrich_inflight = set()
+        self._card_enrich_token = 0
         self._reload_timer = QTimer(self)
         self._reload_timer.setSingleShot(True)
         # Resolve ``reload`` at timeout so callers/tests can replace it.
@@ -250,12 +259,282 @@ class ReportsPage(QWidget):
 
     def _apply_filter(self):
         filtered = self._filtered_reports()
-        self.table.set_reports(filtered)
-        self.card_view.set_reports(filtered)
+        visible = [
+            self._with_cached_enrichment(report) for report in filtered
+        ]
+        self.table.set_reports(visible)
+        if self.view_mode == "card":
+            self._refresh_card_view(filtered)
+        else:
+            self._card_dirty = True
         if self._has_active_filter():
             self._update_count_label(len(filtered), len(self.reports))
         else:
             self._update_count_label(len(self.reports), len(self.reports))
+
+    # ------------------------------------------------------- card enrichment
+
+    @staticmethod
+    def _card_cache_key(report):
+        scene = str(ReportsPage._report_value(report, "scene") or "")
+        ctime = str(ReportsPage._report_value(report, "ctime") or "")
+        path = str(ReportsPage._report_value(report, "path") or "")
+        mtime = None
+        if path:
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                mtime = None
+        return (scene, ctime, mtime)
+
+    def _with_cached_enrichment(self, report):
+        if not self._card_enrichment_cache:
+            return report
+        enrichment = self._card_enrichment_cache.get(
+            self._card_cache_key(report)
+        )
+        if not enrichment:
+            return report
+        return self._with_enrichment(report, enrichment)
+
+    def _with_enrichment(self, report, enrichment):
+        if not enrichment:
+            return report
+        if isinstance(report, dict):
+            merged = dict(report)
+            merged.update(enrichment)
+            return merged
+        updates = {
+            key: value
+            for key, value in enrichment.items()
+            if hasattr(report, key)
+        }
+        if not updates:
+            return report
+        try:
+            return dataclass_replace(report, **updates)
+        except (TypeError, ValueError):
+            pass
+        base = report.to_dict() if hasattr(report, "to_dict") else {}
+        merged = dict(base) if isinstance(base, dict) else {}
+        merged.update(enrichment)
+        return merged
+
+    def _refresh_card_view(self, filtered=None):
+        if self.view_mode != "card":
+            self._card_dirty = True
+            return
+        if filtered is None:
+            filtered = self._filtered_reports()
+        reports = [
+            self._with_cached_enrichment(report) for report in filtered
+        ]
+        selected = self.table.selected_scene()
+        self.card_view.set_reports(reports, selected_scene=selected)
+        self._card_dirty = False
+        self._schedule_card_enrichment(filtered)
+
+    def _deactivate_card_enrichment(self):
+        self._card_enrich_token += 1
+        self._card_enrich_pending = []
+        self._card_enrich_inflight.clear()
+
+    def _schedule_card_enrichment(self, reports):
+        if (
+            self.view_mode != "card"
+            or self._closed
+            or self._service_closed()
+        ):
+            return
+        if not hasattr(self._service, "load_report"):
+            return
+        pending = []
+        seen = set()
+        for report in reports:
+            scene = str(self._report_value(report, "scene") or "")
+            if not scene:
+                continue
+            key = self._card_cache_key(report)
+            if key in seen:
+                continue
+            seen.add(key)
+            if (
+                key in self._card_enrichment_cache
+                or key in self._card_enrich_failed
+                or key in self._card_enrich_inflight
+            ):
+                continue
+            pending.append((scene, key))
+        self._card_enrich_pending = pending
+        self._pump_card_enrichment()
+
+    def _pump_card_enrichment(self):
+        while (
+            self.view_mode == "card"
+            and not self._closed
+            and not self._service_closed()
+            and self._card_enrich_pending
+            and len(self._card_enrich_inflight)
+            < self.CARD_ENRICH_CONCURRENCY
+        ):
+            scene, key = self._card_enrich_pending.pop(0)
+            if (
+                key in self._card_enrichment_cache
+                or key in self._card_enrich_failed
+                or key in self._card_enrich_inflight
+            ):
+                continue
+            if not self._start_card_enrich(scene, key):
+                break
+
+    def _start_card_enrich(self, scene, key):
+        service = self._service
+        token = self._card_enrich_token
+
+        def task():
+            try:
+                return (token, scene, key), True, service.load_report(scene)
+            except Exception as exc:
+                return (token, scene, key), False, format_exception(exc)
+
+        worker = self._run_worker(task, on_result=self._on_card_enrich_result)
+        if worker is None:
+            return False
+        self._card_enrich_inflight.add(key)
+        return True
+
+    def _on_card_enrich_result(self, outcome):
+        if self._closed:
+            return
+        token, scene, key = outcome[0]
+        ok, payload = outcome[1], outcome[2]
+        self._card_enrich_inflight.discard(key)
+        if token != self._card_enrich_token:
+            return
+        if ok:
+            enrichment = self._enrichment_from_report(payload)
+            if enrichment is None:
+                self._card_enrich_failed.add(key)
+            else:
+                self._card_enrichment_cache[key] = enrichment
+                self._update_visible_card(scene, key, enrichment)
+        else:
+            self._card_enrich_failed.add(key)
+        self._pump_card_enrichment()
+
+    def _update_visible_card(self, scene, key, enrichment):
+        if self.view_mode != "card":
+            return
+        for report in self._filtered_reports():
+            if str(self._report_value(report, "scene") or "") != scene:
+                continue
+            if self._card_cache_key(report) != key:
+                continue
+            cached = self._card_enrichment_cache.get(key, enrichment)
+            self.card_view.update_report(
+                scene, self._with_enrichment(report, cached)
+            )
+            break
+
+    @staticmethod
+    def _enrichment_from_report(payload):
+        presentation = None
+        data = {}
+        if isinstance(payload, dict):
+            data = payload
+            candidate = payload.get("presentation")
+            if isinstance(candidate, dict):
+                presentation = candidate
+        else:
+            candidate = getattr(payload, "presentation", None)
+            if isinstance(candidate, dict):
+                presentation = candidate
+            elif candidate is not None and hasattr(candidate, "__dict__"):
+                try:
+                    presentation = dict(vars(candidate))
+                except Exception:
+                    presentation = None
+            to_dict = getattr(payload, "to_dict", None)
+            if callable(to_dict):
+                try:
+                    converted = to_dict()
+                    if isinstance(converted, dict):
+                        data = converted
+                except Exception:
+                    data = {}
+        if not presentation:
+            try:
+                from dataclasses import asdict as _asdict
+                from perfcattle.report.presentation import build_presentation
+
+                built = build_presentation(data)
+                if hasattr(built, "__dataclass_fields__"):
+                    presentation = _asdict(built)
+                elif isinstance(built, dict):
+                    presentation = built
+            except Exception:
+                presentation = None
+        if not isinstance(presentation, dict) or not presentation:
+            return None
+        if not any(
+            key in presentation
+            for key in ("report_type", "kpis", "hotspots", "completeness")
+        ):
+            return None
+        completeness = presentation.get("completeness")
+        if not isinstance(completeness, dict):
+            completeness = {}
+        kpi_map = {
+            str(item.get("key") or ""): item
+            for item in (presentation.get("kpis") or [])
+            if isinstance(item, dict)
+        }
+
+        def kpi_number(key):
+            value = (kpi_map.get(key) or {}).get("value")
+            if value is None or isinstance(value, bool):
+                return None
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return None
+            return number if math.isfinite(number) else None
+
+        def kpi_unit(key, value):
+            if value is None:
+                return ""
+            return str((kpi_map.get(key) or {}).get("unit") or "")
+
+        fps_p1 = kpi_number("fps_p1")
+        cpu_p95 = kpi_number("cpu_p95")
+        memory_peak = kpi_number("memory_peak")
+        hotspots = presentation.get("hotspots")
+        hotspots = hotspots if isinstance(hotspots, list) else []
+        validation = completeness.get("capture_validation")
+        validation = validation if isinstance(validation, dict) else {}
+        try:
+            invalid = int(validation.get("invalid") or 0)
+        except (TypeError, ValueError):
+            invalid = 0
+        enrichment = {
+            "anomaly_count": len(hotspots) + max(0, invalid),
+            "completeness": completeness,
+            "fps_p1": fps_p1,
+            "cpu_p95": cpu_p95,
+            "cpu_p95_unit": kpi_unit("cpu_p95", cpu_p95),
+            "memory_peak": memory_peak,
+            "memory_peak_unit": kpi_unit("memory_peak", memory_peak),
+        }
+        report_type = str(presentation.get("report_type") or "")
+        if report_type:
+            enrichment["report_type"] = report_type
+        health = str(presentation.get("health") or "")
+        if health:
+            enrichment["health"] = health
+        summary = str(presentation.get("summary") or "")
+        if summary:
+            enrichment["summary"] = summary
+        return enrichment
 
     def _update_count_label(self, visible, total):
         if not total:
@@ -300,6 +579,10 @@ class ReportsPage(QWidget):
         self.open_folder_button.clicked.connect(self._open_selected_folder)
         self.table.reportActivated.connect(self.open_report)
         self.card_view.reportActivated.connect(self.open_report)
+        self.table.selectionChanged.connect(self._on_table_selection_changed)
+        self.card_view.selectionChanged.connect(
+            self._on_card_selection_changed
+        )
         self.type_combo.currentIndexChanged.connect(self._on_type_combo_changed)
         self.health_combo.currentIndexChanged.connect(
             self._on_health_combo_changed
@@ -310,6 +593,31 @@ class ReportsPage(QWidget):
         self.card_view_button.clicked.connect(
             lambda _checked=False: self.toggle_view("card")
         )
+
+    def _on_table_selection_changed(self, scene):
+        if self.card_view.rowCount():
+            self.card_view.select_scene(scene)
+
+    def _on_card_selection_changed(self, scene):
+        if scene and self.table.selected_scene() != scene:
+            self.table.select_scene(scene)
+
+    def selected_scene(self):
+        """Return the unified selected report scene for the active view."""
+        if self.view_mode == "card":
+            scene = self.card_view.selected_scene()
+            if scene:
+                return scene
+        return self.table.selected_scene()
+
+    def _select_scene(self, scene):
+        scene = str(scene or "")
+        if not scene:
+            return False
+        found = self.table.select_scene(scene)
+        if self.card_view.rowCount():
+            self.card_view.select_scene(scene)
+        return found
 
     # ---------------------------------------------------------------- helpers
 
@@ -399,6 +707,7 @@ class ReportsPage(QWidget):
         mode = str(mode or "table").strip().lower()
         if mode not in ("table", "card"):
             mode = "table"
+        previous = self.view_mode
         self.view_mode = mode
         target = self.card_view if mode == "card" else self.table
         self.view_stack.setCurrentWidget(target)
@@ -406,6 +715,16 @@ class ReportsPage(QWidget):
         self.card_view_button.setChecked(mode == "card")
         set_variant(self.table_view_button, "primary" if mode == "table" else "")
         set_variant(self.card_view_button, "primary" if mode == "card" else "")
+        if mode == "card":
+            if self._card_dirty or previous != "card":
+                self._refresh_card_view()
+            else:
+                self.card_view.select_scene(self.table.selected_scene())
+                self._schedule_card_enrichment(self._filtered_reports())
+        else:
+            if previous != "table":
+                self._deactivate_card_enrichment()
+            self._apply_filter()
 
     def ensure_loaded(self):
         if not self._loaded:
@@ -461,14 +780,14 @@ class ReportsPage(QWidget):
         reports = list(reports or [])
         self.reports = reports
         filter_text = self.filter_edit.text()
-        selected_scene = self.table.selected_scene()
+        selected = self.selected_scene()
         if self.filter_edit.text() != filter_text:
             self.filter_edit.blockSignals(True)
             self.filter_edit.setText(filter_text)
             self.filter_edit.blockSignals(False)
         self._apply_filter()
-        if selected_scene:
-            self.table.select_scene(selected_scene)
+        if selected:
+            self._select_scene(selected)
         if reports:
             self._set_status("共 {} 个报告".format(len(reports)))
             self._log("已加载 {} 个报告".format(len(reports)))
@@ -485,7 +804,7 @@ class ReportsPage(QWidget):
         if self._reject_if_closed():
             return
         if scene is None:
-            scene = self.table.selected_scene()
+            scene = self.selected_scene()
         scene = str(scene or "").strip()
         if not scene:
             self._set_status("请先选择报告")
@@ -517,7 +836,7 @@ class ReportsPage(QWidget):
         scene = token[1]
         if ok:
             self.current_report = payload
-            self.table.select_scene(scene)
+            self._select_scene(scene)
             self._set_status("已打开报告: {}".format(scene))
             self._log("已打开报告: {}".format(scene))
             self.sceneOpened.emit(scene)
@@ -531,7 +850,7 @@ class ReportsPage(QWidget):
         if self._reject_if_closed():
             return
         if scene is None:
-            scene = self.table.selected_scene()
+            scene = self.selected_scene()
         scene = str(scene or "").strip()
         if not scene:
             self._set_status("请先选择报告")
@@ -586,7 +905,7 @@ class ReportsPage(QWidget):
     # --------------------------------------------------------------- actions
 
     def _open_selected(self):
-        scene = self.table.selected_scene()
+        scene = self.selected_scene()
         if not scene:
             self._set_status("请先选择报告")
             self._log("请先选择报告")
@@ -594,7 +913,7 @@ class ReportsPage(QWidget):
         self.open_report(scene)
 
     def _export_selected(self):
-        scene = self.table.selected_scene()
+        scene = self.selected_scene()
         if not scene:
             self._set_status("请先选择报告")
             self._log("请先选择报告")
@@ -611,7 +930,7 @@ class ReportsPage(QWidget):
         return str(report_dir) if report_dir else ""
 
     def _folder_target(self, scene=None):
-        scene = str(scene or self.table.selected_scene() or "").strip()
+        scene = str(scene or self.selected_scene() or "").strip()
         report_dir = self._report_dir()
         if report_dir and scene:
             candidate = os.path.join(report_dir, scene)
@@ -638,7 +957,7 @@ class ReportsPage(QWidget):
         return opened
 
     def _open_selected_folder(self):
-        self.open_folder(self.table.selected_scene())
+        self.open_folder(self.selected_scene())
 
     # --------------------------------------------------------------- closing
 
@@ -649,6 +968,7 @@ class ReportsPage(QWidget):
     def mark_closed(self):
         self._closed = True
         self._reload_timer.stop()
+        self._deactivate_card_enrichment()
 
     def close(self):
         self.mark_closed()

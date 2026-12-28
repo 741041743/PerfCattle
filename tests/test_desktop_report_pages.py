@@ -652,6 +652,52 @@ def test_report_summary_dynamic_phrases_translate_to_english():
 # -------------------------------------------------------------- reports page
 
 
+def test_completeness_text_ignores_non_finite_values():
+    from perfcattle.desktop.widgets.report_table import completeness_text
+
+    assert completeness_text(
+        {"status": "complete", "coverage": float("nan")}
+    ) == "完整"
+    assert completeness_text(
+        {"status": "incomplete", "coverage": float("inf")}
+    ) == "不完整"
+    assert completeness_text({"coverage": float("nan")}) == "未采集"
+
+
+def test_reports_page_card_view_retranslates_after_language_switch(tmp_path):
+    from perfcattle.desktop import i18n
+
+    service = FakeReportService(tmp_path)
+    page = ReportsPage(
+        service, worker_runner=lambda fn, **kw: object()
+    )
+    try:
+        page._apply_reports([
+            {
+                "scene": "scene_a",
+                "report_type": "gpu_frame",
+                "health": "warning",
+                "summary": "GPU 抓帧 · 1 个捕获 · 未严格校验",
+                "anomaly_count": 1,
+                "completeness": {"status": "complete", "coverage": 1.0},
+            }
+        ])
+        page.toggle_view("card")
+        assert "GPU 抓帧" in page.card_view.card_for("scene_a").text()
+        i18n.set_language("en")
+        i18n.apply_language(page)
+        assert "GPU Capture" in page.card_view.card_for("scene_a").text()
+        assert page.card_view.selected_scene() == "scene_a"
+        i18n.set_language("cn")
+        i18n.apply_language(page)
+        assert "GPU 抓帧" in page.card_view.card_for("scene_a").text()
+        assert "异常数: 1" in page.card_view.card_for("scene_a").text()
+        assert page.card_view.selected_scene() == "scene_a"
+    finally:
+        i18n.set_language("cn")
+        page.close()
+
+
 def test_report_table_adds_anomaly_and_completeness_columns():
     from perfcattle.desktop import i18n
 
@@ -703,16 +749,18 @@ def test_report_info_card_metric_fields_have_compatible_defaults():
     assert info.cpu_p95 is None
     assert info.cpu_p95_unit == ""
     assert info.memory_peak is None
+    assert info.memory_peak_unit == ""
 
     payload = info.to_dict()
     assert payload["scene"] == "scene_a"
     assert payload["report_type"] == ""
-    assert payload["anomaly_count"] == 0
+    assert payload["anomaly_count"] is None
     assert payload["completeness"] == {}
     assert payload["fps_p1"] is None
     assert payload["cpu_p95"] is None
     assert payload["cpu_p95_unit"] == ""
     assert payload["memory_peak"] is None
+    assert payload["memory_peak_unit"] == ""
 
 
 def test_reports_page_filters_by_report_type_health_and_keyword(tmp_path):
@@ -780,11 +828,14 @@ def test_reports_page_reload_preserves_type_health_filters_and_card_view(tmp_pat
 
         page.set_type_filter("gpu_frame")
         page.set_health_filter("warning")
+        page.filter_edit.setText("scene")
         assert [row.scene for row in page.table.reports()] == ["scene_b"]
         assert page.table.selected_scene() == "scene_b"
         page.toggle_view("card")
         assert page.view_mode == "card"
         assert [row.scene for row in page.card_view.reports()] == ["scene_b"]
+        assert page.card_view.selected_scene() == "scene_b"
+        assert page.card_view.card_for("scene_b").isChecked()
 
         service.reports.append(
             ReportInfo(
@@ -802,6 +853,7 @@ def test_reports_page_reload_preserves_type_health_filters_and_card_view(tmp_pat
         )
         assert page.report_type_filter == "gpu_frame"
         assert page.health_filter == "warning"
+        assert page.filter_edit.text() == "scene"
         assert page.view_mode == "card"
         assert page.view_stack.currentWidget() is page.card_view
         assert [row.scene for row in page.table.reports()] == [
@@ -813,13 +865,37 @@ def test_reports_page_reload_preserves_type_health_filters_and_card_view(tmp_pat
             "scene_c",
         ]
         assert page.table.selected_scene() == "scene_b"
+        assert page.card_view.selected_scene() == "scene_b"
+        assert page.card_view.card_for("scene_b").isChecked()
+        assert not page.card_view.card_for("scene_c").isChecked()
     finally:
         page.close()
 
 
 def test_reports_page_card_view_shows_metrics_and_opens_report(tmp_path):
     service = FakeReportService(tmp_path)
-    service.documents["scene_a"] = _report_data("scene_a", logs={})
+    report = _report_data("scene_a", logs={})
+    report.presentation = {
+        "report_type": "gpu_frame",
+        "health": "warning",
+        "completeness": {
+            "status": "partial",
+            "coverage": 0.8,
+            "missing_count": 1,
+        },
+        "kpis": [
+            {"key": "fps_p1", "value": 28.5, "unit": "fps"},
+            {"key": "cpu_p95", "value": 62.0, "unit": "%"},
+            {"key": "memory_peak", "value": 512.0, "unit": "MB"},
+        ],
+        "charts": {},
+        "compositions": {},
+        "hotspots": [{}, {}],
+        "evidence": [],
+        "recommendations": [],
+        "summary": "GPU 抓帧 · 1 个捕获 · 未严格校验",
+    }
+    service.documents["scene_a"] = report
     page = ReportsPage(service)
     try:
         assert page.view_mode == "table"
@@ -842,6 +918,7 @@ def test_reports_page_card_view_shows_metrics_and_opens_report(tmp_path):
                 "cpu_p95": 62.0,
                 "cpu_p95_unit": "%",
                 "memory_peak": 512.0,
+                "memory_peak_unit": "MB",
             },
             {
                 "scene": "scene_b",
@@ -857,6 +934,11 @@ def test_reports_page_card_view_shows_metrics_and_opens_report(tmp_path):
         assert page.view_mode == "card"
         assert page.view_stack.currentWidget() is page.card_view
         assert len(page.card_view.cards) == 2
+        assert _wait_until(
+            lambda: not page._card_enrich_pending
+            and not page._card_enrich_inflight
+        )
+        service.load_calls.clear()
 
         card_a = page.card_view.card_for("scene_a")
         text_a = card_a.text()
@@ -927,6 +1009,268 @@ def test_reports_page_card_view_and_filter_labels_translate(tmp_path):
         assert "Not strictly verified" in text
     finally:
         i18n.set_language("cn")
+        page.close()
+
+
+def test_reports_page_card_enriches_real_metrics_from_load_report(
+    tmp_path, monkeypatch
+):
+    from perfcattle.desktop.widgets.report_table import format_metric
+
+    report_dir = tmp_path / "report"
+    scene_dir = report_dir / "scene_real"
+    _write_result(scene_dir, "scene_real", app="com.demo.game", platform="Android")
+    _write_logs(scene_dir)
+    service = _real_service(tmp_path, monkeypatch)
+    loaded = service.load_report("scene_real")
+    kpis = {
+        item["key"]: item for item in loaded.presentation.get("kpis", [])
+    }
+    assert kpis["fps_p1"]["value"] is not None
+    assert kpis["cpu_p95"]["value"] is not None
+    assert kpis["memory_peak"]["value"] is not None
+    validation = (
+        loaded.presentation.get("completeness", {}).get(
+            "capture_validation"
+        )
+        or {}
+    )
+    expected_anomaly = len(loaded.presentation.get("hotspots") or []) + int(
+        validation.get("invalid") or 0
+    )
+
+    calls = []
+    original_load = service.load_report
+
+    def tracked(scene):
+        calls.append(scene)
+        return original_load(scene)
+
+    monkeypatch.setattr(service, "load_report", tracked)
+    page = ReportsPage(service)
+    try:
+        reports = service.list_reports()
+        assert reports[0].fps_p1 is None
+        assert reports[0].anomaly_count is None
+        page._apply_reports(reports)
+        assert calls == []
+        assert page.card_view.rowCount() == 0
+
+        page.toggle_view("card")
+        card = page.card_view.card_for("scene_real")
+        assert card is not None
+        expected_fps = format_metric(kpis["fps_p1"]["value"])
+        expected_cpu = format_metric(
+            kpis["cpu_p95"]["value"], kpis["cpu_p95"]["unit"]
+        )
+        expected_mem = format_metric(
+            kpis["memory_peak"]["value"], kpis["memory_peak"]["unit"]
+        )
+        assert _wait_until(
+            lambda: expected_fps in card.text()
+            and expected_cpu in card.text()
+            and expected_mem in card.text()
+        )
+        text = card.text()
+        assert "FPS P1%: {}".format(expected_fps) in text
+        assert "CPU P95: {}".format(expected_cpu) in text
+        assert "内存峰值: {}".format(expected_mem) in text
+        assert "异常数: {}".format(expected_anomaly) in text
+        assert calls == ["scene_real"]
+
+        # Cached scene+ctime/mtime metrics are reused when returning to cards.
+        page.toggle_view("table")
+        assert calls == ["scene_real"]
+        page.toggle_view("card")
+        rebuilt = page.card_view.card_for("scene_real")
+        assert rebuilt is not None
+        assert expected_fps in rebuilt.text()
+        assert expected_mem in rebuilt.text()
+        assert calls == ["scene_real"]
+    finally:
+        page.close()
+
+
+def test_reports_page_card_enrichment_failure_shows_uncollected(tmp_path):
+    service = FakeReportService(tmp_path)
+    service.load_errors["scene_no_logs"] = ValueError("no logs")
+    page = ReportsPage(service)
+    try:
+        page._apply_reports([
+            ReportInfo(
+                scene="scene_no_logs",
+                app="com.demo.game",
+                platform="Android",
+                report_type="performance",
+                health="incomplete",
+                anomaly_count=None,
+                completeness={"status": "incomplete"},
+            )
+        ])
+        assert page.table.table.item(0, 8).text() == "未采集"
+
+        page.toggle_view("card")
+        card = page.card_view.card_for("scene_no_logs")
+        assert "异常数: 未采集" in card.text()
+        assert "FPS P1%: 未采集" in card.text()
+        assert _wait_until(lambda: service.load_calls == ["scene_no_logs"])
+        assert _wait_until(
+            lambda: not page._card_enrich_pending
+            and not page._card_enrich_inflight
+        )
+        assert "异常数: 未采集" in card.text()
+        assert "FPS P1%: 未采集" in card.text()
+    finally:
+        page.close()
+
+
+def test_reports_page_distinguishes_known_zero_and_uncollected_anomalies(
+    tmp_path,
+):
+    service = FakeReportService(tmp_path)
+    page = ReportsPage(
+        service, worker_runner=lambda fn, **kw: object()
+    )
+    try:
+        page._apply_reports([
+            {"scene": "known_zero", "anomaly_count": 0},
+            {"scene": "unknown"},
+        ])
+        assert page.table.table.item(0, 8).text() == "0"
+        assert page.table.table.item(1, 8).text() == "未采集"
+        page.toggle_view("card")
+        assert "异常数: 0" in page.card_view.card_for("known_zero").text()
+        assert "异常数: 未采集" in page.card_view.card_for("unknown").text()
+    finally:
+        page.close()
+
+
+def test_reports_page_card_selection_opens_and_exports_selected(
+    tmp_path, monkeypatch
+):
+    from perfcattle.desktop.pages import reports_page as reports_page_module
+
+    service = FakeReportService(tmp_path)
+    service.documents["scene_a"] = _report_data("scene_a", logs={})
+    service.documents["scene_b"] = _report_data("scene_b", logs={})
+    service.load_errors["scene_b"] = RuntimeError("boom")
+    page = ReportsPage(service)
+    try:
+        page._apply_reports([
+            ReportInfo(
+                scene="scene_a",
+                report_type="performance",
+                health="good",
+            ),
+            ReportInfo(
+                scene="scene_b",
+                report_type="performance",
+                health="good",
+            ),
+        ])
+        page.toggle_view("card")
+        assert _wait_until(
+            lambda: not page._card_enrich_pending
+            and not page._card_enrich_inflight
+        )
+        service.load_calls.clear()
+
+        card_a = page.card_view.card_for("scene_a")
+        card_b = page.card_view.card_for("scene_b")
+        assert page.card_view.selected_scene() == "scene_a"
+        assert page.table.selected_scene() == "scene_a"
+        assert card_a.isChecked() and not card_b.isChecked()
+
+        # Clicking updates selection immediately even though load will fail.
+        card_b.click()
+        assert page.card_view.selected_scene() == "scene_b"
+        assert card_b.isChecked() and not card_a.isChecked()
+        assert page.table.selected_scene() == "scene_b"
+        assert page.selected_scene() == "scene_b"
+        assert _wait_until(lambda: "boom" in page.log_panel.text())
+        assert page.selected_scene() == "scene_b"
+
+        destination = tmp_path / "out" / "scene_b.zip"
+        monkeypatch.setattr(
+            reports_page_module.QFileDialog,
+            "getSaveFileName",
+            staticmethod(
+                lambda *args, **kwargs: (
+                    str(destination),
+                    "ZIP (*.zip)",
+                )
+            ),
+        )
+        page.export_button.click()
+        assert _wait_until(
+            lambda: service.export_calls
+            == [("scene_b", str(destination))]
+            and destination.is_file()
+        )
+        assert page.selected_scene() == "scene_b"
+
+        service.load_errors.pop("scene_b", None)
+        service.load_calls.clear()
+        page.open_button.click()
+        assert _wait_until(lambda: service.load_calls == ["scene_b"])
+        assert _wait_until(
+            lambda: page.current_report is not None
+            and page.current_report.scene == "scene_b"
+        )
+    finally:
+        page.close()
+
+
+def test_reports_page_card_view_rebuilds_lazily_for_many_reports(tmp_path):
+    service = FakeReportService(tmp_path)
+    reports = [
+        ReportInfo(
+            scene="scene_{:03d}".format(index),
+            app="com.demo.game",
+            platform="Android",
+            report_type="gpu_frame" if index % 2 == 0 else "performance",
+            health="warning" if index % 2 == 0 else "good",
+            completeness={"status": "complete", "coverage": 1.0},
+        )
+        for index in range(60)
+    ]
+    page = ReportsPage(
+        service, worker_runner=lambda fn, **kw: object()
+    )
+    try:
+        page._apply_reports(reports)
+        assert page.table.rowCount() == 60
+        assert page.card_view.rowCount() == 0
+        assert len(page.card_view.cards) == 0
+
+        page.set_type_filter("gpu_frame")
+        assert page.table.rowCount() == 30
+        assert len(page.card_view.cards) == 0
+
+        page.toggle_view("card")
+        assert page.card_view.rowCount() == 30
+        assert len(page.card_view.cards) == 30
+
+        # Hidden card view is marked dirty, not rebuilt on every filter.
+        page.toggle_view("table")
+        page.set_health_filter("good")
+        assert page.table.rowCount() == 0
+        assert len(page.card_view.cards) == 30
+        page.toggle_view("card")
+        assert page.card_view.rowCount() == 0
+        assert len(page.card_view.cards) == 0
+
+        page.toggle_view("table")
+        page.set_type_filter("")
+        page.set_health_filter("")
+        assert page.table.rowCount() == 60
+        page._apply_reports(reports[:10])
+        assert page.table.rowCount() == 10
+        assert len(page.card_view.cards) == 0
+        page.toggle_view("card")
+        assert page.card_view.rowCount() == 10
+        assert len(page.card_view.cards) == 10
+    finally:
         page.close()
 
 

@@ -162,13 +162,14 @@ class ReportInfo:
     path: str = ""
     report_type: str = ""
     health: str = ""
-    anomaly_count: int = 0
+    anomaly_count: int | None = None
     completeness: dict = field(default_factory=dict)
     summary: str = ""
     fps_p1: float | None = None
     cpu_p95: float | None = None
     cpu_p95_unit: str = ""
     memory_peak: float | None = None
+    memory_peak_unit: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
