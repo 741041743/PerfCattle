@@ -320,9 +320,22 @@ class HotspotTable(QTableWidget):
         )
 
         action_raw = _text(hotspot.get("action"))
-        action = (
-            i18n.translate_text(action_raw) if action_raw else not_applicable
-        )
+        action_key = action_raw.lower()
+        if hotspot.get("action") is False or action_key in (
+            "none",
+            "n/a",
+            "na",
+            "not_applicable",
+            "not applicable",
+            "unavailable",
+            "不适用",
+        ):
+            action = not_applicable
+        elif action_raw:
+            action = i18n.translate_text(action_raw)
+        else:
+            # Missing action keeps the default locate affordance.
+            action = i18n.translate_text("定位")
 
         values = [
             time_text,

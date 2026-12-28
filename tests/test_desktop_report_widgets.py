@@ -366,9 +366,12 @@ def test_hotspot_table_missing_fields_show_placeholders_and_primary_fallback():
         "未采集",
         "未采集",
         "不适用",
-        "不适用",
+        "定位",
     ]
     assert "12" in table.item(1, 3).text()
+
+    table.set_hotspots([{"time": 1.0, "type": "jank", "action": "none"}])
+    assert table.item(0, 7).text() == "不适用"
 
     # Sorting by a text primary metric keeps the raw dict aligned.
     table.set_hotspots(
@@ -568,12 +571,30 @@ def test_report_widget_copy_translates_to_english(monkeypatch):
     )
     assert "Low FPS Frame" in table.item(0, 1).text()
     assert table.item(0, 5).text() == "Critical"
-    assert table.item(0, 7).text() == "Not applicable"
+    assert table.item(0, 7).text() == "Locate"
     assert table.item(1, 1).text() == "Memory Growth"
     assert table.item(2, 1).text() == "Jank"
     assert table.item(3, 3).text() == "Not collected"
     assert table.item(3, 6).text() == "Not applicable"
-    assert table.item(3, 7).text() == "Not applicable"
+    assert table.item(3, 7).text() == "Locate"
+    table.set_hotspots([{"time": 1.0, "type": "jank", "action": "n/a"}])
+    assert table.item(0, 7).text() == "Not applicable"
+    table.set_hotspots(
+        [
+            {
+                "time": 1.0,
+                "type": "slow_frame",
+                "label": "低帧率帧",
+                "value": 18,
+                "unit": "fps",
+                "risk": "critical",
+                "source": "fps",
+            },
+            {"time": 2.0, "type": "memory_growth", "label": "内存增长"},
+            {"time": 3.0, "type": "jank", "label": "Jank"},
+            {"time": 4.0},
+        ]
+    )
 
     # A runtime switch back to Chinese re-renders headers and cells.
     i18n.set_language("cn")
@@ -670,3 +691,139 @@ def test_report_widget_copy_translates_to_english(monkeypatch):
 
 def _missing_evidence_path():
     return os.path.join(os.path.dirname(__file__), "__missing_evidence__.json")
+
+
+def test_report_evidence_panel_resolves_relative_paths_against_scene_dir(tmp_path):
+    scene = tmp_path / "scene"
+    frame = scene / "unified_frames" / "frame.json"
+    frame.parent.mkdir(parents=True)
+    frame.write_text("{}", encoding="utf-8")
+    entry = {
+        "kind": "unified_frame",
+        "label": "frame.json",
+        "path": "unified_frames/frame.json",
+        "available": True,
+    }
+
+    panel = ReportEvidencePanel(scene_dir=str(scene))
+    panel.set_evidence([entry])
+    button = panel.buttons()[0]
+    assert button.isEnabled() is True
+    assert button.property("evidencePath") == str(frame)
+    assert str(frame) in button.toolTip()
+    assert panel.entry_for_button(button) == entry
+    spy = QSignalSpy(panel.evidenceActivated)
+    button.click()
+    assert spy.count() == 1
+    assert spy.at(0)[0] == entry
+
+    scene2 = tmp_path / "scene2"
+    frame2 = scene2 / "gpu_frames" / "capture.json"
+    frame2.parent.mkdir(parents=True)
+    frame2.write_text("{}", encoding="utf-8")
+    entry2 = {
+        "kind": "gpu_frame",
+        "label": "capture.json",
+        "path": "gpu_frames/capture.json",
+        "available": True,
+    }
+    panel2 = ReportEvidencePanel()
+    panel2.set_evidence([entry2], base_dir=str(scene2))
+    button2 = panel2.buttons()[0]
+    assert button2.isEnabled() is True
+    assert button2.property("evidencePath") == str(frame2)
+
+    # Absolute paths stay unchanged even when another base_dir is supplied.
+    absolute_entry = {
+        "kind": "log",
+        "label": "frame.json",
+        "path": str(frame),
+        "available": True,
+    }
+    panel2.set_evidence([absolute_entry], base_dir=str(scene2))
+    assert panel2.buttons()[0].isEnabled() is True
+    assert panel2.buttons()[0].property("evidencePath") == str(frame)
+
+
+def test_i18n_capture_roundtrip_and_widget_retranslate():
+    i18n.set_language("en")
+    assert i18n.translate_text("抓取") == "Capture"
+    assert i18n.translate_text("捕获") == "Capture Event"
+    for source, target in {
+        "无效": "Invalid",
+        "未验证": "Unverified",
+        "失败": "Failed",
+        "缺失": "Missing",
+    }.items():
+        assert i18n.translate_text(source) == target
+
+    i18n.set_language("cn")
+    assert i18n.translate_text("Capture") == "抓取"
+    assert i18n.translate_text("Capture Event") == "捕获"
+    assert i18n.translate_text("抓取") == "抓取"
+
+    # PieChartWidget.retranslate refreshes synthetic labels.
+    pie = PieChartWidget()
+    pie.set_data([{"value": 1}])
+    assert pie.data()[0]["label"] == "未命名"
+    i18n.set_language("en")
+    pie.retranslate()
+    assert pie.data()[0]["label"] == "Unnamed"
+    i18n.set_language("cn")
+    pie.retranslate()
+    assert pie.data()[0]["label"] == "未命名"
+
+    # LineChartWidget.retranslate refreshes stored annotation tooltips.
+    chart = LineChartWidget()
+    chart.set_annotations(
+        [
+            {
+                "x": 1.0,
+                "y": 2.0,
+                "label": "低帧率帧",
+                "risk": "warning",
+                "threshold": 30,
+            }
+        ]
+    )
+    assert "低帧率帧" in chart._annotations[0]["tooltip"]
+    assert "阈值 30" in chart._annotations[0]["tooltip"]
+    i18n.set_language("en")
+    chart.retranslate()
+    tooltip = chart._annotations[0]["tooltip"]
+    assert "Low FPS Frame" in tooltip
+    assert "Threshold 30" in tooltip
+    assert "Warning" in tooltip
+    i18n.set_language("cn")
+    chart.retranslate()
+    assert "低帧率帧" in chart._annotations[0]["tooltip"]
+    assert "阈值 30" in chart._annotations[0]["tooltip"]
+
+    # ReportEvidencePanel.retranslate refreshes labels/tooltips/empty state.
+    panel = ReportEvidencePanel()
+    panel.set_evidence(
+        [
+            {"kind": "log", "label": "证据", "available": False},
+            {
+                "kind": "log",
+                "label": "missing",
+                "path": _missing_evidence_path(),
+                "available": True,
+            },
+        ]
+    )
+    assert panel.buttons()[0].text() == "证据"
+    assert "不可用" in panel.buttons()[0].toolTip()
+    assert "文件不存在" in panel.buttons()[1].toolTip()
+    i18n.set_language("en")
+    panel.retranslate()
+    assert panel.buttons()[0].text() == "Evidence"
+    assert "Unavailable" in panel.buttons()[0].toolTip()
+    assert "File not found" in panel.buttons()[1].toolTip()
+    panel.set_evidence([])
+    panel.retranslate()
+    assert panel.empty_label.text() == "No evidence"
+    assert panel.empty_label.isHidden() is False
+    i18n.set_language("cn")
+    panel.retranslate()
+    assert panel.empty_label.text() == "暂无证据"

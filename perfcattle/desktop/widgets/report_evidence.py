@@ -5,10 +5,13 @@ disables entries whose file is missing/mismatched or marked unavailable, and
 emits the original dict when an enabled button is clicked.  Opening the file is
 left to the page / ``file_actions`` layer.
 
-Relative evidence paths are resolved with ``os.path.abspath`` against the
-process current working directory; the resolved path is shown in the tooltip.
-File evidence expects an existing regular file, while directory-style kinds
-(``dir``/``directory``/``folder``) expect an existing directory.
+Relative evidence paths are resolved against an optional ``base_dir`` /
+``scene_dir`` (report scene directory) when provided, otherwise against the
+process current working directory; absolute paths are kept unchanged.  The
+resolved path is stored in the button's ``evidencePath`` property and shown in
+the tooltip.  File evidence expects an existing regular file, while
+directory-style kinds (``dir``/``directory``/``folder``) expect an existing
+directory.
 """
 from __future__ import annotations
 
@@ -23,6 +26,15 @@ from PySide6.QtWidgets import (
 )
 
 from perfcattle.desktop import i18n
+
+_STATUS_REASONS = {
+    "invalid": "无效",
+    "incomplete": "不完整",
+    "unverified": "未验证",
+    "failed": "失败",
+    "missing": "缺失",
+    "unavailable": "不可用",
+}
 
 
 def _text(value):
@@ -57,11 +69,15 @@ class ReportEvidencePanel(QWidget):
 
     evidenceActivated = Signal(object)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, base_dir=None, scene_dir=None):
         super().__init__(parent)
         self.setObjectName("reportEvidencePanel")
         self._evidence = []
         self._buttons = []
+        self._button_entries = {}
+        self._base_dir = self._normalize_base(
+            base_dir if base_dir is not None else scene_dir
+        )
 
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -79,7 +95,11 @@ class ReportEvidencePanel(QWidget):
 
     # --------------------------------------------------------------- public
 
-    def set_evidence(self, evidence):
+    def set_evidence(self, evidence, base_dir=None, scene_dir=None):
+        if base_dir is not None or scene_dir is not None:
+            self._base_dir = self._normalize_base(
+                base_dir if base_dir is not None else scene_dir
+            )
         self._evidence = [
             item for item in (evidence or []) if isinstance(item, dict)
         ]
@@ -95,22 +115,40 @@ class ReportEvidencePanel(QWidget):
     def buttons(self):
         return list(self._buttons)
 
+    def entry_for_button(self, button):
+        """Return the original evidence dict represented by ``button``."""
+        return self._button_entries.get(button)
+
     def clear(self):
         self.set_evidence([])
 
     # -------------------------------------------------------------- helpers
 
+    @staticmethod
+    def _normalize_base(value):
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text:
+            return None
+        return os.path.abspath(os.path.expanduser(text))
+
+    def _resolve_path(self, path):
+        expanded = os.path.expanduser(path)
+        if os.path.isabs(expanded) or not self._base_dir:
+            return os.path.abspath(expanded)
+        return os.path.abspath(os.path.join(self._base_dir, expanded))
+
     def _render(self):
         self._clear_buttons()
         for entry in self._evidence:
-            label, path, available, tooltip = self._describe(entry)
+            label, resolved_path, available, tooltip = self._describe(entry)
             button = QPushButton(label, self)
             button.setObjectName("reportEvidenceButton")
             button.setProperty("evidenceKind", _text(entry.get("kind")))
-            button.setProperty("evidencePath", path)
+            button.setProperty("evidencePath", resolved_path)
             button.setToolTip(tooltip)
             button.setEnabled(available)
-            button._evidence = entry  # noqa: SLF001 - stored for tooling
             button.clicked.connect(
                 lambda _checked=False, item=entry: self.evidenceActivated.emit(
                     item
@@ -118,6 +156,7 @@ class ReportEvidencePanel(QWidget):
             )
             self._button_layout.addWidget(button)
             self._buttons.append(button)
+            self._button_entries[button] = entry
         self.empty_label.setText(i18n.translate_text("暂无证据"))
         self.empty_label.setVisible(not self._evidence)
 
@@ -131,6 +170,7 @@ class ReportEvidencePanel(QWidget):
             button.setParent(None)
             button.deleteLater()
         self._buttons = []
+        self._button_entries = {}
 
     def _describe(self, entry):
         label = (
@@ -156,7 +196,11 @@ class ReportEvidencePanel(QWidget):
                 "valid",
                 "ready",
             )
-            unavailable_reason = "" if available else status
+            unavailable_reason = (
+                ""
+                if available
+                else _STATUS_REASONS.get(status.lower(), status)
+            )
         else:
             available = True
             unavailable_reason = ""
@@ -165,7 +209,7 @@ class ReportEvidencePanel(QWidget):
         is_file = False
         is_dir = False
         if path:
-            resolved_path = os.path.abspath(os.path.expanduser(path))
+            resolved_path = self._resolve_path(path)
             is_file = os.path.isfile(resolved_path)
             is_dir = os.path.isdir(resolved_path)
             exists = os.path.exists(resolved_path)
@@ -210,9 +254,6 @@ class ReportEvidencePanel(QWidget):
                     )
                 )
         if not available and unavailable_reason:
-            reason = unavailable_reason
-            if reason in ("不可用", "文件不存在", "目录不存在", "不是文件", "不是目录"):
-                reason = i18n.translate_text(reason)
-            tooltip_parts.append(reason)
+            tooltip_parts.append(i18n.translate_text(unavailable_reason))
         tooltip = "\n".join(tooltip_parts) or label
-        return label, path, available, tooltip
+        return label, resolved_path, available, tooltip
