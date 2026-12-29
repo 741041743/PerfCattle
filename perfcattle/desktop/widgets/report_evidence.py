@@ -78,6 +78,10 @@ class ReportEvidencePanel(QWidget):
         self._base_dir = self._normalize_base(
             base_dir if base_dir is not None else scene_dir
         )
+        self._base_dir_invalid = bool(
+            (base_dir is not None or scene_dir is not None)
+            and self._base_dir is None
+        )
 
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -100,6 +104,7 @@ class ReportEvidencePanel(QWidget):
             self._base_dir = self._normalize_base(
                 base_dir if base_dir is not None else scene_dir
             )
+            self._base_dir_invalid = self._base_dir is None
         self._evidence = [
             item for item in (evidence or []) if isinstance(item, dict)
         ]
@@ -200,16 +205,16 @@ class ReportEvidencePanel(QWidget):
             available = _flag(entry.get("available"))
             unavailable_reason = "" if available else "不可用"
         elif status:
-            available = status.lower() in (
-                "available",
-                "ok",
-                "valid",
-                "ready",
+            lowered = status.lower()
+            blocked = lowered in (
+                "missing",
+                "invalid",
+                "failed",
+                "unavailable",
             )
+            available = not blocked
             unavailable_reason = (
-                ""
-                if available
-                else _STATUS_REASONS.get(status.lower(), status)
+                _STATUS_REASONS.get(lowered, status) if blocked else ""
             )
         else:
             available = True
@@ -224,7 +229,7 @@ class ReportEvidencePanel(QWidget):
             is_dir = os.path.isdir(resolved_path)
             exists = os.path.exists(resolved_path)
             expects_dir = _expects_directory(kind)
-            if not self._path_allowed(resolved_path):
+            if self._base_dir_invalid or not self._path_allowed(resolved_path):
                 available = False
                 unavailable_reason = "路径超出报告目录"
             elif not exists:

@@ -845,3 +845,99 @@ def test_i18n_capture_roundtrip_and_widget_retranslate():
     i18n.set_language("cn")
     panel.retranslate()
     assert panel.empty_label.text() == "暂无证据"
+
+
+# ------------------------------------------------ final review fixes (minors)
+
+
+def test_report_evidence_panel_keeps_unverified_existing_file_enabled(tmp_path):
+    existing = tmp_path / "frame.json"
+    existing.write_text("{}", encoding="utf-8")
+    panel = ReportEvidencePanel()
+    try:
+        panel.set_evidence(
+            [
+                {
+                    "kind": "capture",
+                    "label": "unverified",
+                    "path": str(existing),
+                    "status": "unverified",
+                },
+                {
+                    "kind": "capture",
+                    "label": "incomplete",
+                    "path": str(existing),
+                    "status": "incomplete",
+                },
+                {
+                    "kind": "capture",
+                    "label": "failed",
+                    "path": str(existing),
+                    "status": "failed",
+                },
+                {
+                    "kind": "capture",
+                    "label": "invalid",
+                    "path": str(existing),
+                    "status": "invalid",
+                },
+                {
+                    "kind": "capture",
+                    "label": "missing",
+                    "path": str(existing),
+                    "status": "missing",
+                },
+            ]
+        )
+        enabled = [button.isEnabled() for button in panel.buttons()]
+        assert enabled == [True, True, False, False, False]
+    finally:
+        panel.close()
+
+
+def test_report_card_view_clear_cards_hides_and_detaches_before_delete():
+    from perfcattle.desktop.widgets.report_table import ReportCardView
+
+    view = ReportCardView()
+    try:
+        view.set_reports([{"scene": "a"}, {"scene": "b"}])
+        old_cards = list(view.cards)
+        assert old_cards
+        view._clear_cards()
+        assert view.cards == []
+        assert view._cards_by_scene == {}
+        for card in old_cards:
+            assert card.isHidden()
+            assert card.parent() is None
+    finally:
+        view.close()
+
+
+def test_report_evidence_panel_rejects_paths_when_base_dir_is_empty_string(
+    tmp_path,
+):
+    existing = tmp_path / "cpu.log"
+    existing.write_text("10:00:00=1\n", encoding="utf-8")
+    panel = ReportEvidencePanel()
+    try:
+        panel.set_evidence(
+            [
+                {
+                    "kind": "log",
+                    "label": "absolute",
+                    "path": str(existing),
+                    "available": True,
+                },
+                {
+                    "kind": "log",
+                    "label": "relative",
+                    "path": "cpu.log",
+                    "available": True,
+                },
+            ],
+            base_dir="",
+        )
+        assert [button.isEnabled() for button in panel.buttons()] == [False, False]
+        assert "路径超出报告目录" in panel.buttons()[0].toolTip()
+    finally:
+        panel.close()

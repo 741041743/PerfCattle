@@ -1389,6 +1389,14 @@ def test_reports_page_filters_and_card_toggle_do_not_scan_filesystem(
     page = ReportsPage(service)
     try:
         page._apply_reports(reports)
+        assert _wait_until(
+            lambda: len(page._card_enrichment_cache) == 1
+            and not page._card_enrich_pending
+            and not page._card_enrich_inflight
+        )
+        current_health = str(
+            page._report_value(page.reports[0], "health") or ""
+        )
         calls = []
 
         class _GuardedOS:
@@ -1402,15 +1410,11 @@ def test_reports_page_filters_and_card_toggle_do_not_scan_filesystem(
 
         monkeypatch.setattr(reports_page_module, "os", _GuardedOS())
         page.set_type_filter("performance")
-        page.set_health_filter("good")
+        page.set_health_filter(current_health)
         page.filter_edit.setText("scene")
         page.toggle_view("card")
-        assert _wait_until(
-            lambda: len(page._card_enrichment_cache) == 1
-            and not page._card_enrich_pending
-            and not page._card_enrich_inflight
-        )
         card = page.card_view.card_for("scene_real")
+        assert card is not None
         assert "FPS P1%" in card.text()
         page.toggle_view("table")
         page.toggle_view("card")
@@ -1719,7 +1723,9 @@ def test_reports_page_card_enrichment_retries_after_failure(tmp_path):
         page.close()
 
 
-def test_reports_page_card_enrichment_keeps_list_metadata(tmp_path):
+def test_reports_page_card_enrichment_keeps_type_and_updates_trusted_metadata(
+    tmp_path,
+):
     service = FakeReportService(tmp_path)
     report = _report_data("scene_a", logs={})
     report.presentation = _card_presentation(
@@ -1727,6 +1733,11 @@ def test_reports_page_card_enrichment_keeps_list_metadata(tmp_path):
         health="critical",
         summary="补全摘要",
     )
+    report.presentation["completeness"]["capture_validation"] = {
+        "status": "ok",
+        "total": 1,
+        "invalid": 0,
+    }
     service.documents["scene_a"] = report
     page = ReportsPage(service)
     try:
@@ -1743,22 +1754,26 @@ def test_reports_page_card_enrichment_keeps_list_metadata(tmp_path):
             )
         ])
         page.set_type_filter("performance")
-        page.set_health_filter("good")
         page.toggle_view("card")
         assert _wait_until(
             lambda: "33" in page.card_view.card_for("scene_a").text()
         )
         text = page.card_view.card_for("scene_a").text()
         assert "普通性能" in text
-        assert "良好" in text
-        assert "列表摘要" in text
         assert "GPU 抓帧" not in text
-        assert "严重" not in text
-        assert "补全摘要" not in text
+        assert "严重" in text
+        assert "补全摘要" in text
+        assert "列表摘要" not in text
         assert page.report_type_filter == "performance"
-        assert page.health_filter == "good"
+
+        # Health filter stays consistent after trusted metadata refresh.
         page.toggle_view("table")
+        page.set_health_filter("good")
+        assert page.table.rowCount() == 0
+        page.set_health_filter("critical")
         assert page.table.rowCount() == 1
+        assert page.table.table.item(0, 6).text() == "严重"
+        assert page.table.table.item(0, 8).text() == "1"
     finally:
         page.close()
 
@@ -2774,3 +2789,93 @@ def test_main_window_wires_real_pages_navigation_and_back(tmp_path):
     finally:
         window.close()
     assert service.closed == 1
+
+
+def test_reports_page_table_view_enriches_anomaly_count_and_metadata(tmp_path):
+    class _Runner:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, fn, *, on_result=None, on_error=None):
+            self.calls.append((fn, on_result))
+            return object()
+
+    service = FakeReportService(tmp_path)
+    report = _report_data("scene_a", logs={})
+    report.presentation = _card_presentation(
+        fps=28.5,
+        health="critical",
+        summary="补全摘要",
+        hotspots=[{}, {}],
+        report_type="performance",
+    )
+    service.documents["scene_a"] = report
+    runner = _Runner()
+    page = ReportsPage(service, worker_runner=runner)
+    try:
+        page._apply_reports([
+            ReportInfo(
+                scene="scene_a",
+                app="com.demo.game",
+                platform="Android",
+                ctime="t-a",
+                report_type="performance",
+                health="good",
+                summary="列表摘要",
+                anomaly_count=None,
+                completeness={"status": "complete", "coverage": 1.0},
+            )
+        ])
+        assert page.view_mode == "table"
+        assert page.table.table.item(0, 8).text() == "未采集"
+        assert runner.calls, "table view must schedule report enrichment"
+
+        fn, on_result = runner.calls[0]
+        on_result(fn())
+        assert page.table.table.item(0, 8).text() == "2"
+        assert page.table.table.item(0, 6).text() == "严重"
+        assert page.table.table.item(0, 7).text() == "补全摘要"
+        assert service.load_calls == ["scene_a"]
+
+        # Enriched health filter matches the refreshed row.
+        page.set_health_filter("good")
+        assert page.table.rowCount() == 0
+        page.set_health_filter("critical")
+        assert page.table.rowCount() == 1
+        page.toggle_view("card")
+        assert "异常数: 2" in page.card_view.card_for("scene_a").text()
+        assert "严重" in page.card_view.card_for("scene_a").text()
+    finally:
+        page.close()
+
+
+def test_reports_page_enrichment_builds_presentation_in_worker_thread(
+    tmp_path, monkeypatch
+):
+    import perfcattle.report.presentation as presentation_module
+
+    main_thread = threading.get_ident()
+    build_threads = []
+    original_build = presentation_module.build_presentation
+
+    def tracked_build(*args, **kwargs):
+        build_threads.append(threading.get_ident())
+        return original_build(*args, **kwargs)
+
+    monkeypatch.setattr(presentation_module, "build_presentation", tracked_build)
+    service = FakeReportService(tmp_path)
+    report = _report_data("scene_a", logs={})
+    report.presentation = {}
+    service.documents["scene_a"] = report
+    page = ReportsPage(service)
+    try:
+        page._apply_reports([ReportInfo(scene="scene_a", ctime="t-a")])
+        assert _wait_until(
+            lambda: len(page._card_enrichment_cache) == 1
+            and not page._card_enrich_pending
+            and not page._card_enrich_inflight
+        )
+        assert build_threads
+        assert all(tid != main_thread for tid in build_threads)
+    finally:
+        page.close()

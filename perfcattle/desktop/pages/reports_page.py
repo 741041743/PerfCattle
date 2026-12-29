@@ -281,6 +281,7 @@ class ReportsPage(QWidget):
             self._refresh_card_view(filtered)
         else:
             self._card_dirty = True
+            self._schedule_card_enrichment(filtered)
         if self._has_active_filter():
             self._update_count_label(len(filtered), len(self.reports))
         else:
@@ -368,11 +369,7 @@ class ReportsPage(QWidget):
         self._card_enrich_pending = []
 
     def _schedule_card_enrichment(self, reports):
-        if (
-            self.view_mode != "card"
-            or self._closed
-            or self._service_closed()
-        ):
+        if self._closed or self._service_closed():
             return
         if not hasattr(self._service, "load_report"):
             return
@@ -412,8 +409,7 @@ class ReportsPage(QWidget):
 
     def _pump_card_enrichment(self):
         while (
-            self.view_mode == "card"
-            and not self._closed
+            not self._closed
             and not self._service_closed()
             and self._card_enrich_pending
             and len(self._card_enrich_inflight)
@@ -435,7 +431,9 @@ class ReportsPage(QWidget):
 
         def task():
             try:
-                return (token, scene, key), True, service.load_report(scene)
+                report = service.load_report(scene)
+                enrichment = card_enrichment_from_report(report)
+                return (token, scene, key), True, enrichment
             except Exception as exc:
                 return (token, scene, key), False, format_exception(exc)
 
@@ -452,33 +450,47 @@ class ReportsPage(QWidget):
         if self._closed:
             return
         if ok:
-            enrichment = card_enrichment_from_report(payload)
-            if enrichment is None:
+            if isinstance(payload, dict) and not (
+                "presentation" in payload
+                and ("logs" in payload or "metadata" in payload or "scene" in payload)
+            ):
+                enrichment = payload
+            else:
+                enrichment = card_enrichment_from_report(payload)
+            if not enrichment:
                 if key in self._card_enrich_keys:
                     self._card_enrich_failed.add(key)
             elif key in self._card_enrich_keys:
                 self._card_enrichment_cache[key] = enrichment
                 # Old-token results may still refresh a currently visible,
-                # valid card; hidden views only receive the cache update.
-                self._update_visible_card(scene, key, enrichment)
+                # valid report; hidden views only receive the cache update.
+                self._update_visible_report(scene, key, enrichment)
         elif key in self._card_enrich_keys:
             self._card_enrich_failed.add(key)
         self._pump_card_enrichment()
         self._update_card_footer()
 
-    def _update_visible_card(self, scene, key, enrichment):
-        if self.view_mode != "card":
-            return
-        for report in self._filtered_reports():
-            if str(self._report_value(report, "scene") or "") != scene:
-                continue
+    def _update_visible_report(self, scene, key, enrichment):
+        updated = None
+        for index, report in enumerate(self.reports):
             if self._card_cache_key(report) != key:
                 continue
-            cached = self._card_enrichment_cache.get(key, enrichment)
-            self.card_view.update_report(
-                scene, self._with_enrichment(report, cached)
-            )
+            updated = self._with_enrichment(report, enrichment)
+            self.reports[index] = updated
             break
+        if updated is None:
+            return
+        if self._has_active_filter():
+            # Trusted health/summary/completeness updates can change filter
+            # membership; re-apply filters so visible rows stay consistent.
+            self._apply_filter()
+            return
+        cached = self._card_enrichment_cache.get(key, enrichment)
+        visible = self._with_enrichment(updated, cached)
+        if self.view_mode == "card":
+            self.card_view.update_report(scene, visible)
+        else:
+            self.table.update_report(scene, visible)
 
     def _update_card_footer(self):
         footer = getattr(self, "card_footer", None)

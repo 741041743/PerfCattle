@@ -1420,3 +1420,336 @@ def test_capture_preview_unified_refs_and_gpu_counters_scene_sandbox(tmp_path):
     )
     assert unified_data["evidence"] == []
 
+
+
+
+# ------------------------------------------------ final review fixes (task 8)
+
+
+def _trend_logs_with_frame_time():
+    logs = _performance_logs(low_fps=True)
+    logs.setdefault("unity_stats", {}).setdefault("charts", {})[
+        "cpu_frame_ms"
+    ] = [
+        {"x": 0.0, "y": 16.0},
+        {"x": 1.0, "y": 33.0},
+    ]
+    logs["unity_stats"]["charts"]["render_frame_ms"] = [
+        {"x": 0.0, "y": 18.0},
+        {"x": 1.0, "y": 35.0},
+    ]
+    return logs
+
+
+def test_trend_annotations_match_each_chart_axis_dimension(tmp_path, page):
+    page.set_report(
+        performance_report(tmp_path, _trend_logs_with_frame_time())
+    )
+    charts = page.chart_widgets
+
+    fps_chart = charts["fps"]
+    fps_values = {
+        y for _name, points in fps_chart.series() for _x, y in points
+    }
+    fps_annotations = fps_chart.annotations()
+    assert any(item.get("type") == "slow_frame" for item in fps_annotations)
+    # Jank is a count, not an FPS value; it must never be plotted on FPS axis.
+    assert all(item.get("type") != "jank" for item in fps_annotations)
+    for item in fps_annotations:
+        assert item["y"] in fps_values
+
+    jank_chart = charts["jank"]
+    jank_values = {
+        y for _name, points in jank_chart.series() for _x, y in points
+    }
+    jank_annotations = jank_chart.annotations()
+    assert any(item.get("type") == "jank" for item in jank_annotations)
+    for item in jank_annotations:
+        assert item["y"] in jank_values
+
+    frame_chart = charts["frame_time"]
+    frame_values = {
+        y for _name, points in frame_chart.series() for _x, y in points
+    }
+    frame_annotations = frame_chart.annotations()
+    assert frame_annotations
+    for item in frame_annotations:
+        assert item["y"] in frame_values
+        assert item["y"] != pytest.approx(22.0)  # slow-frame FPS value
+
+    memory_chart = charts["memory"]
+    memory_values = {
+        y for _name, points in memory_chart.series() for _x, y in points
+    }
+    memory_annotations = memory_chart.annotations()
+    assert any(
+        item.get("type") == "memory_growth" for item in memory_annotations
+    )
+    growth = next(
+        item
+        for item in memory_annotations
+        if item.get("type") == "memory_growth"
+    )
+    # Must use total memory (140 MB) at that time, not the +40 MB delta.
+    assert growth["y"] == pytest.approx(140.0)
+    assert growth["y"] in memory_values
+
+
+
+def _unity_multi_capture_report(tmp_path):
+    scene = "scene_unity_multi"
+    scene_dir = tmp_path / scene
+    unity_dir = scene_dir / "unity"
+    unity_dir.mkdir(parents=True)
+    first = {
+        "format": "perfcattle-frame-debugger",
+        "format_version": 1,
+        "setpass_calls": 1,
+        "details_complete": True,
+        "events": [
+            {
+                "index": 0,
+                "name": "First Event",
+                "type": 14,
+                "type_name": "Mesh",
+                "detail": {
+                    "draw_call_count": 2,
+                    "vertex_count": 120,
+                    "index_count": 180,
+                    "instance_count": 1,
+                    "render_target": {"width": 1280, "height": 720, "format": 1},
+                    "render_target_name": "Backbuffer",
+                    "real_shader_name": "Unlit/Color",
+                    "pass_name": "ForwardBase",
+                },
+            }
+        ],
+    }
+    second = {
+        "format": "perfcattle-frame-debugger",
+        "format_version": 1,
+        "setpass_calls": 3,
+        "details_complete": True,
+        "events": [
+            {
+                "index": 0,
+                "name": "Second Big Event",
+                "type": 14,
+                "type_name": "Mesh",
+                "detail": {
+                    "draw_call_count": 9,
+                    "vertex_count": 999,
+                    "index_count": 1998,
+                    "instance_count": 2,
+                    "render_target": {"width": 1280, "height": 720, "format": 1},
+                    "render_target_name": "Backbuffer",
+                    "real_shader_name": "Unlit/Other",
+                    "pass_name": "ForwardBase",
+                },
+            }
+        ],
+    }
+    (unity_dir / "first.frame-debugger.json").write_text(
+        json.dumps(first), encoding="utf-8"
+    )
+    (unity_dir / "second.frame-debugger.json").write_text(
+        json.dumps(second), encoding="utf-8"
+    )
+    return ReportData(
+        scene=scene,
+        path=str(scene_dir),
+        metadata={"app": "com.demo.game", "platform": "Android"},
+        result={"model": "unity", "app": "com.demo.game", "platform": "Android"},
+        logs={},
+        captures=[
+            {"kind": "frame", "name": "first.frame-debugger.json", "size": 1024},
+            {"kind": "frame", "name": "second.frame-debugger.json", "size": 2048},
+        ],
+        time_range={"min": 0.0, "max": 0.0},
+    )
+
+
+def test_capture_metrics_honor_selected_capture_name(tmp_path):
+    from perfcattle.desktop.series_data import (
+        gpu_capture_metrics,
+        unified_capture_metrics,
+        unity_capture_metrics,
+    )
+
+    unity = _unity_multi_capture_report(tmp_path)
+    first_doc = {
+        "format": "perfcattle-frame-debugger",
+        "events": [
+            {
+                "index": 0,
+                "name": "First Event",
+                "type_name": "Mesh",
+                "detail": {"draw_call_count": 2, "vertex_count": 120},
+            }
+        ],
+    }
+    second_doc = {
+        "format": "perfcattle-frame-debugger",
+        "events": [
+            {
+                "index": 0,
+                "name": "Second Big Event",
+                "type_name": "Mesh",
+                "detail": {"draw_call_count": 9, "vertex_count": 999},
+            }
+        ],
+    }
+    docs = {
+        "first.frame-debugger.json": first_doc,
+        "second.frame-debugger.json": second_doc,
+    }
+    selected = unity_capture_metrics(
+        unity, docs, selected_name="second.frame-debugger.json"
+    )
+    assert selected["entry"]["name"] == "second.frame-debugger.json"
+    assert selected["slow_events"][0]["name"] == "Second Big Event"
+    selected_kpis = {item["key"]: item for item in selected["kpis"]}
+    assert selected_kpis["vertices"]["value"] == 999
+    fallback = unity_capture_metrics(unity, docs)
+    assert fallback["entry"]["name"] == "first.frame-debugger.json"
+
+    gpu_report = {
+        "captures": [
+            {"kind": "gpu", "name": "cap_one"},
+            {"kind": "gpu", "name": "cap_two"},
+        ],
+        "logs": {},
+    }
+    gpu_doc_one = _gpu_seek_document()
+    gpu_doc_two = _gpu_seek_document()
+    gpu_doc_two["frame"] = {"index": 2, "begin_ns": 0, "end_ns": 50_000_000}
+    gpu_doc_two["events"][1]["name"] = "SecondDraw"
+    gpu_docs = {"cap_one": gpu_doc_one, "cap_two": gpu_doc_two}
+    gpu_selected = gpu_capture_metrics(
+        gpu_report, gpu_docs, selected_name="cap_two"
+    )
+    assert gpu_selected["entry"]["name"] == "cap_two"
+    gpu_kpis = {item["key"]: item for item in gpu_selected["kpis"]}
+    assert gpu_kpis["gpu_frame_time"]["value"] == pytest.approx(50.0)
+    assert gpu_selected["document"]["events"][1]["name"] == "SecondDraw"
+    gpu_fallback = gpu_capture_metrics(gpu_report, gpu_docs)
+    assert gpu_fallback["entry"]["name"] == "cap_one"
+    assert gpu_fallback["document"]["events"][1]["name"] == "DrawIndexed"
+
+    unified_report_obj = {
+        "captures": [
+            {"kind": "unified", "name": "u_one.json"},
+            {"kind": "unified", "name": "u_two.json"},
+        ],
+        "logs": {},
+    }
+    u_one = {
+        "format": "perfcattle-unified-frame",
+        "sync": {
+            "status": "exact",
+            "mode": "strict_single_step",
+            "unity": {"frame_hash": 111, "event_count": 1},
+            "gpu": {"frame_index": 1, "event_count": 1},
+        },
+    }
+    u_two = {
+        "format": "perfcattle-unified-frame",
+        "sync": {
+            "status": "unverified",
+            "mode": "normal_trigger_window",
+            "unity": {"frame_hash": 222, "event_count": 2},
+            "gpu": {"frame_index": 2, "event_count": 2},
+        },
+    }
+    unified_selected = unified_capture_metrics(
+        unified_report_obj,
+        {"u_one.json": u_one, "u_two.json": u_two},
+        selected_name="u_two.json",
+    )
+    assert unified_selected["entry"]["name"] == "u_two.json"
+    assert unified_selected["sync"]["status"] == "unverified"
+    assert unified_selected["sync"]["frame_hash"] == 222
+
+
+
+def _table_text(page):
+    from PySide6.QtWidgets import QTableWidget
+
+    table = page.findChild(QTableWidget, "unitySlowestTable")
+    assert table is not None
+    values = []
+    for row in range(table.rowCount()):
+        for column in range(table.columnCount()):
+            item = table.item(row, column)
+            if item is not None:
+                values.append(item.text())
+    return " ".join(values)
+
+
+def test_switching_selected_capture_rebuilds_detail_sections(tmp_path, qtbot):
+    report = _unity_multi_capture_report(tmp_path)
+    service = FakeReportService(tmp_path)
+    page = ReportDetailPage(service)
+    try:
+        page.set_report(report)
+        assert qtbot.wait_until(
+            lambda: page.current_capture_name == "first.frame-debugger.json"
+            and page.capture_detail.kind == "frame"
+            and "First Event" in _table_text(page)
+        )
+        assert page._select_capture("second.frame-debugger.json") is True
+        assert qtbot.wait_until(
+            lambda: page.current_capture_name == "second.frame-debugger.json"
+            and "Second Big Event" in _table_text(page)
+        )
+        kpi_text = _labels_text(page.findChild(QWidget, "unityKpiSection"))
+        assert "9" in kpi_text
+        assert "999" in _table_text(page)
+    finally:
+        page.close()
+
+
+def test_seek_capture_does_not_retry_internal_type_errors(tmp_path, monkeypatch):
+    page = ReportDetailPage(FakeReportService(tmp_path))
+    try:
+        calls = []
+
+        def seek_event(event_index=None, time=None, **kwargs):
+            calls.append((event_index, time, kwargs))
+            raise TypeError("internal seek failure")
+
+        page.capture_detail.kind = "gpu"
+        monkeypatch.setattr(page.capture_detail, "seek_event", seek_event)
+        assert (
+            page._seek_capture(event_index=1, time=1.0, side="gpu") is False
+        )
+        assert len(calls) == 1
+    finally:
+        page.close()
+
+
+def test_memory_prefetch_refreshes_sections_once_per_batch(tmp_path, qtbot):
+    report = memory_report(tmp_path)
+    page = ReportDetailPage(FakeReportService(tmp_path))
+    try:
+        page.set_report(report)
+        count = {"value": 0}
+        original = page._build_presentation_sections
+
+        def tracked(presentation):
+            count["value"] += 1
+            return original(presentation)
+
+        page._build_presentation_sections = tracked
+        token = page._prefetch_seq
+        page._on_memory_prefetch_result(
+            (token, "memory_first.snap", True, ("memory", {"pss": {"total_kb": 10}}, ""))
+        )
+        page._on_memory_prefetch_result(
+            (token, "memory_second.snap", True, ("memory", {"pss": {"total_kb": 20}}, ""))
+        )
+        assert count["value"] == 0
+        qtbot.process()
+        assert count["value"] == 1
+    finally:
+        page.close()

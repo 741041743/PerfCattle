@@ -664,7 +664,7 @@ class ComparePage(QWidget):
             self._log("[错误] 基线报告不存在: {}".format(scene))
             return False
         if index == self.baseline_combo.currentIndex():
-            self._render_comparison()
+            self._request_comparison_for_baseline()
         else:
             self.baseline_combo.setCurrentIndex(index)
         return True
@@ -695,6 +695,60 @@ class ComparePage(QWidget):
         if self._syncing or self._closed:
             return
         if self._reports:
+            self._request_comparison_for_baseline()
+
+    def _request_comparison_for_baseline(self):
+        baseline = self.baseline_scene()
+        if not baseline or not self._reports:
+            self._render_comparison()
+            return
+        entries = self._comparison_entries()
+        cache_key = (
+            tuple(scene for scene, _report in entries),
+            baseline,
+        )
+        if cache_key in self._comparison_cache:
+            self._render_comparison()
+            return
+        self._compare_seq += 1
+        token = (self._compare_seq,)
+        self._compare_token = token
+
+        def task():
+            try:
+                return token, True, {
+                    "baseline": baseline,
+                    "cache_key": cache_key,
+                    "diff_rows": compare_kpis(entries, baseline),
+                    "hotspot_rows": compare_hotspots(entries, baseline),
+                }
+            except Exception as exc:
+                return token, False, format_exception(exc)
+
+        worker = self._run_worker(
+            task, on_result=self._on_baseline_comparison_result
+        )
+        if worker is None:
+            self._render_comparison()
+
+    def _on_baseline_comparison_result(self, outcome):
+        if self._closed:
+            return
+        token, ok, payload = outcome
+        if token != self._compare_token:
+            return
+        if not ok:
+            self._set_status("对比失败")
+            self._log("[错误] 对比失败: {}".format(payload))
+            return
+        baseline = payload.get("baseline")
+        cache_key = payload.get("cache_key")
+        if cache_key is not None:
+            self._comparison_cache[cache_key] = (
+                list(payload.get("diff_rows") or []),
+                list(payload.get("hotspot_rows") or []),
+            )
+        if self.baseline_scene() == baseline:
             self._render_comparison()
 
     def compare(self, scenes=None, metric=None, baseline=None):
@@ -724,6 +778,7 @@ class ComparePage(QWidget):
                     self._syncing = False
         if baseline is not None:
             self._pending_baseline = str(baseline).strip() or None
+        pending_baseline = self._pending_baseline
         self._compare_seq += 1
         token = (self._compare_seq,)
         self._compare_token = token
@@ -739,7 +794,63 @@ class ComparePage(QWidget):
                     reports[scene] = service.load_report(scene)
                 except Exception as exc:
                     errors[scene] = format_exception(exc)
-            return token, True, (list(cleaned), reports, errors)
+            valid_reports = {}
+            mismatched = set()
+            reference = None
+            for scene in cleaned:
+                report = reports.get(scene)
+                if report is None:
+                    continue
+                app, platform = _report_app_platform(report)
+                if reference is None and (app or platform):
+                    reference = (app, platform)
+                if reference is not None:
+                    ref_app, ref_platform = reference
+                    if (
+                        ref_app and app and app != ref_app
+                    ) or (
+                        ref_platform and platform and platform != ref_platform
+                    ):
+                        errors[scene] = "应用或平台不一致，已跳过"
+                        mismatched.add(scene)
+                        continue
+                valid_reports[scene] = report
+            valid_scenes = [
+                scene for scene in cleaned if scene in valid_reports
+            ]
+            preferred = pending_baseline
+            baseline_scene = (
+                preferred
+                if preferred and preferred in valid_scenes
+                else (valid_scenes[0] if valid_scenes else "")
+            )
+            entries = [
+                (scene, _with_scene(valid_reports[scene], scene))
+                for scene in valid_scenes
+            ]
+            diff_rows = []
+            hotspot_rows = []
+            cache_key = None
+            if baseline_scene:
+                diff_rows = compare_kpis(entries, baseline_scene)
+                hotspot_rows = compare_hotspots(entries, baseline_scene)
+                cache_key = (
+                    tuple(scene for scene, _report in entries),
+                    baseline_scene,
+                )
+            return token, True, {
+                "scenes": list(cleaned),
+                "reports": reports,
+                "errors": errors,
+                "mismatched": sorted(mismatched),
+                "valid_reports": valid_reports,
+                "valid_scenes": valid_scenes,
+                "preferred": preferred,
+                "baseline": baseline_scene,
+                "diff_rows": diff_rows,
+                "hotspot_rows": hotspot_rows,
+                "cache_key": cache_key,
+            }
 
         worker = self._run_worker(task, on_result=self._on_compare_result)
         if worker is None:
@@ -758,34 +869,37 @@ class ComparePage(QWidget):
             self._set_status("对比失败")
             self._log("[错误] 对比失败: {}".format(payload))
             return
-        scenes, reports, errors = payload
-        errors = dict(errors)
-        valid_reports = {}
-        mismatched = set()
-        reference = None
-        for scene in scenes:
-            report = reports.get(scene)
-            if report is None:
-                continue
-            app, platform = _report_app_platform(report)
-            if reference is None and (app or platform):
-                reference = (app, platform)
-            if reference is not None:
-                ref_app, ref_platform = reference
-                if (
-                    ref_app
-                    and app
-                    and app != ref_app
-                ) or (
-                    ref_platform
-                    and platform
-                    and platform != ref_platform
-                ):
-                    errors[scene] = "应用或平台不一致，已跳过"
-                    mismatched.add(scene)
+        result = payload if isinstance(payload, dict) else {}
+        scenes = list(result.get("scenes") or [])
+        reports = result.get("reports") or {}
+        errors = dict(result.get("errors") or {})
+        mismatched = set(result.get("mismatched") or [])
+        valid_reports = dict(result.get("valid_reports") or {})
+        if not result:
+            scenes, reports, errors = payload
+            errors = dict(errors)
+            valid_reports = {}
+            mismatched = set()
+            reference = None
+            for scene in scenes:
+                report = reports.get(scene)
+                if report is None:
                     continue
-            valid_reports[scene] = report
-        self._compare_scenes = list(scenes)
+                app, platform = _report_app_platform(report)
+                if reference is None and (app or platform):
+                    reference = (app, platform)
+                if reference is not None:
+                    ref_app, ref_platform = reference
+                    if (
+                        ref_app and app and app != ref_app
+                    ) or (
+                        ref_platform and platform and platform != ref_platform
+                    ):
+                        errors[scene] = "应用或平台不一致，已跳过"
+                        mismatched.add(scene)
+                        continue
+                valid_reports[scene] = report
+        self._compare_scenes = scenes
         self._reports = valid_reports
         self._errors = errors
         self._comparison_cache = {}
@@ -796,11 +910,18 @@ class ComparePage(QWidget):
                     self._log("[错误] 报告 {} {}".format(scene, message))
                 else:
                     self._log("[错误] 场景 {} 加载失败: {}".format(scene, message))
-        valid_scenes = [scene for scene in scenes if scene in self._reports]
-        preferred = self._pending_baseline
+        valid_scenes = [
+            scene for scene in scenes if scene in self._reports
+        ]
+        preferred = result.get("preferred") or self._pending_baseline
         self._pending_baseline = None
         if preferred and preferred not in valid_scenes:
             self._log("[错误] 基线报告不存在: {}".format(preferred))
+        if result.get("cache_key") is not None:
+            self._comparison_cache[result["cache_key"]] = (
+                list(result.get("diff_rows") or []),
+                list(result.get("hotspot_rows") or []),
+            )
         self._populate_baseline_combo(valid_scenes, preferred=preferred)
         self._update_comparable()
         self._render_compare()
@@ -924,13 +1045,13 @@ class ComparePage(QWidget):
         text = format_compare_value(value, unit)
         if text is None:
             return i18n.translate_text("未采集")
-        return text
+        return i18n.translate_text(text)
 
     def _format_delta_value(self, value, unit=""):
         text = format_compare_delta(value, unit)
         if text is None:
             return i18n.translate_text("未采集")
-        return text
+        return i18n.translate_text(text)
 
     def _format_percent(self, value):
         if value is None:
@@ -956,19 +1077,15 @@ class ComparePage(QWidget):
             return
         entries = self._comparison_entries()
         cache_key = (
-            tuple((scene, id(report)) for scene, report in entries),
+            tuple(scene for scene, _report in entries),
             baseline,
         )
         cached = self._comparison_cache.get(cache_key)
         if cached is None:
-            # Both the 2-report PK flow and the 2-8 report flow use these same
-            # pure comparison functions; no separate diff algorithm is kept
-            # here.  Results are cached per (reports, baseline) so metric
-            # switches and retranslate only redraw without rescanning series.
-            diff_rows = compare_kpis(entries, baseline)
-            hotspot_rows = compare_hotspots(entries, baseline)
-            cached = (diff_rows, hotspot_rows)
-            self._comparison_cache[cache_key] = cached
+            # Comparison computations run in worker tasks; a cache miss here
+            # only schedules them instead of blocking the GUI thread.
+            self._request_comparison_for_baseline()
+            return
         diff_rows, hotspot_rows = cached
         self.diff_rows = diff_rows
         self.kpi_diff_rows = self.diff_rows

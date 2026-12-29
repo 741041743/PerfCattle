@@ -245,6 +245,45 @@ class ReportTable(QWidget):
         self._last_emitted = current
         self._update_empty_state()
 
+    def update_report(self, scene, report):
+        """Update one table row in place without rebuilding the whole table."""
+        scene = str(scene or "")
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item is None:
+                continue
+            value = item.data(SCENE_ROLE) or item.text()
+            if str(value) != scene:
+                continue
+            for index, entry in enumerate(self._reports):
+                if str(_field(entry, "scene", "") or "") == scene:
+                    self._reports[index] = report
+                    break
+            report_type = str(_field(report, "report_type", "") or "")
+            health = str(_field(report, "health", "") or "")
+            values = (
+                scene,
+                str(_field(report, "app", "")),
+                str(_field(report, "platform", "")),
+                str(_field(report, "devices", "")),
+                str(_field(report, "ctime", "")),
+                report_type_label(report_type),
+                health_label(health),
+                i18n.translate_text(
+                    str(_field(report, "summary", "") or "")
+                ),
+                anomaly_text(_field(report, "anomaly_count", None)),
+                completeness_text(_field(report, "completeness", None)),
+            )
+            for column, text in enumerate(values):
+                cell = self.table.item(row, column)
+                if cell is None:
+                    self.table.setItem(row, column, QTableWidgetItem(text))
+                else:
+                    cell.setText(text)
+            return True
+        return False
+
     def _update_empty_state(self):
         empty = self.table.rowCount() == 0
         self.table.setVisible(not empty)
@@ -439,6 +478,8 @@ class ReportCardView(QWidget):
             item = self.cards_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()
         self.cards = []
         self._cards_by_scene = {}

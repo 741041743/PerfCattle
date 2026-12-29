@@ -279,14 +279,14 @@ def _format_pk_value(value, unit=""):
     text = format_compare_value(value, unit)
     if text is None:
         return i18n.translate_text("未采集")
-    return text
+    return i18n.translate_text(text)
 
 
 def _format_pk_delta(value, unit=""):
     text = format_compare_delta(value, unit)
     if text is None:
         return i18n.translate_text("未采集")
-    return text
+    return i18n.translate_text(text)
 
 
 def _capture_overview(report):

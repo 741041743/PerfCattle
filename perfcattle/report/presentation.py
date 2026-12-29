@@ -515,6 +515,32 @@ def _is_known_log_filename(name):
     )
 
 
+def _log_file_checks_channels(checks):
+    """Map lightweight non-empty/content-checked log files to channels."""
+    lowered = {
+        _as_text(name).lower(): check
+        for name, check in (checks or {}).items()
+        if isinstance(check, dict)
+    }
+
+    def has_data(prefixes):
+        for name, check in lowered.items():
+            if name.startswith(tuple(prefixes)) and check.get("has_data") is True:
+                return True
+        return False
+
+    return {
+        "cpu": has_data(("cpu_app", "cpu_sys")),
+        "memory": has_data(("mem_total", "mem_swap")),
+        "fps": has_data(("fps",)),
+        "gpu": has_data(("gpu",)),
+        "network": has_data(("upflow", "downflow", "pre_net", "end_net")),
+        "file_io": has_data(("file_read", "file_write")),
+        "thermal": has_data(("thermal",)),
+        "jank": has_data(("jank",)),
+    }
+
+
 def _log_files_channels(names):
     lowered = [_as_text(name).lower() for name in names]
     channels = {channel: False for channel in CORE_CHANNELS + OPTIONAL_CHANNELS}
@@ -598,6 +624,9 @@ def _capture_validation(entries, report_type):
             if status in ("strict", "exact", "verified"):
                 continue
             unverified += 1
+            continue
+        if entry.get("verified") is False:
+            unverified += 1
     complete = total - invalid
     verified = complete - unverified
     validation["complete"] = complete
@@ -622,11 +651,14 @@ def _performance_completeness(data):
     if not isinstance(log_names, (list, tuple, set)):
         log_names = []
     has_points = _has_series(logs)
+    log_checks = data.get("log_file_checks")
     if has_points:
         channels = {
             channel: _channel_has_points(logs, channel)
             for channel in CORE_CHANNELS + OPTIONAL_CHANNELS
         }
+    elif isinstance(log_checks, dict) and log_checks:
+        channels = _log_file_checks_channels(log_checks)
     elif log_names:
         channels = _log_files_channels(log_names)
     else:
@@ -892,6 +924,15 @@ def card_enrichment_from_report(report) -> dict | None:
         return None
     enrichment = card_kpi_metrics(presentation)
     enrichment["anomaly_count"] = card_anomaly_count(presentation)
+    health = _as_text(presentation.get("health"))
+    if health in ("good", "warning", "critical", "incomplete"):
+        enrichment["health"] = health
+    summary = presentation.get("summary")
+    if isinstance(summary, str) and summary.strip():
+        enrichment["summary"] = summary
+    completeness = presentation.get("completeness")
+    if isinstance(completeness, dict) and completeness:
+        enrichment["completeness"] = dict(completeness)
     return enrichment
 
 
@@ -1308,8 +1349,8 @@ def _performance_charts(series):
             "°C",
             thermal_series,
             [
-                {"value": THERMAL_WARNING, "label": "warning"},
-                {"value": THERMAL_CRITICAL, "label": "critical"},
+                {"value": THERMAL_WARNING, "label": "警告", "risk": "warning"},
+                {"value": THERMAL_CRITICAL, "label": "严重", "risk": "critical"},
             ],
         ),
         "cpu": _chart(
@@ -1605,6 +1646,8 @@ def health_state(presentation_data) -> str:
 
     def _raw_value(key):
         entry = entries.get(key) or {}
+        if entry.get("status") == "not_collected":
+            return None
         detail = _sub_dict(entry.get("detail"))
         if "raw_value" in detail:
             raw = _as_float(detail.get("raw_value"))
@@ -2208,7 +2251,9 @@ def _hotspot_key_available(presentation, kind):
     completeness = _sub_dict(presentation.get("completeness"))
     channels = completeness.get("channels")
     charts = _sub_dict(presentation.get("charts"))
-    has_channel_metadata = isinstance(channels, dict) and bool(channels)
+    has_channel_metadata = isinstance(channels, dict) and (
+        "channels" in completeness
+    )
     if has_channel_metadata or charts:
         if isinstance(channels, dict) and bool(channels.get(channel)):
             return True
@@ -2505,11 +2550,7 @@ def _build_hotspot_row(
         or ""
     )
     threshold = DEFAULT_COMPARE_THRESHOLD
-    risk = (
-        (cur_group or {}).get("risk")
-        or (base_group or {}).get("risk")
-        or ""
-    )
+    risk = ((cur_group or {}).get("risk") or "") if current_available else ""
     baseline_count = (
         base_group["count"] if base_group else 0
     ) if base_available else None
@@ -2547,7 +2588,7 @@ def _build_hotspot_row(
         "status": COMPARE_STATUS_NOT_AVAILABLE,
         "threshold": threshold,
         "risk": risk,
-        "score": 0.0,
+        "score": None,
         "value_threshold": (
             (cur_group or {}).get("threshold")
             or (base_group or {}).get("threshold")
@@ -2660,6 +2701,40 @@ def compare_hotspots(reports, baseline_scene, top_n=None) -> list[dict]:
             rows.append(row)
             continue
         if not keys:
+            channel_rows = []
+            for standard_kind in ("slow_frame", "jank", "thermal"):
+                base_kind_available = (
+                    base_available
+                    and _hotspot_key_available(base_presentation, standard_kind)
+                )
+                current_kind_available = (
+                    current_available
+                    and _hotspot_key_available(
+                        current_presentation, standard_kind
+                    )
+                )
+                if base_kind_available == current_kind_available:
+                    continue
+                channel_row = _build_hotspot_row(
+                    scene,
+                    base_scene,
+                    None,
+                    None,
+                    base_kind_available,
+                    current_kind_available,
+                )
+                channel_row["type"] = standard_kind
+                channel_row["kind"] = standard_kind
+                channel_row["key"] = standard_kind
+                channel_row["label"] = _HOTSPOT_TYPE_LABELS.get(
+                    standard_kind, standard_kind
+                )
+                channel_row["score"] = None
+                channel_row["risk"] = ""
+                channel_rows.append(channel_row)
+            if channel_rows:
+                rows.extend(channel_rows)
+                continue
             continue
 
         for key in keys:
@@ -2686,6 +2761,9 @@ def compare_hotspots(reports, baseline_scene, top_n=None) -> list[dict]:
             )
             row["key"] = key
             if not base_key_available or not current_key_available:
+                row["status"] = COMPARE_STATUS_NOT_AVAILABLE
+                row["score"] = None
+                row["risk"] = ""
                 rows.append(row)
                 continue
             base_count = row["baseline_count"]

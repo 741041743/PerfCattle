@@ -2825,3 +2825,250 @@ def test_slow_metric_does_not_block_other_metrics(
     finally:
         SlowCPU.release.set()
         service.stop_apm()
+
+
+# -------------------------------------------- final review fixes (reports)
+
+
+def _gpu_scene_with_manifest(report_dir, scene="scene_gpu"):
+    from tests.gpu_capture_helpers import write_capture_files
+
+    scene_dir = Path(report_dir) / scene
+    scene_dir.mkdir(parents=True, exist_ok=True)
+    (scene_dir / "result.json").write_text(
+        json.dumps(
+            {
+                "app": "demo",
+                "platform": "Windows",
+                "model": "gpu",
+                "devices": "local",
+                "ctime": "2026-03-01-00-00-00",
+                "video": 0,
+                "cores": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    doc = {
+        "format": "perfcattle-gpu-capture",
+        "format_version": 1,
+        "api": "d3d11",
+        "adapter": {"vendor_id": 1, "device_id": 2, "description": "GPU"},
+        "frame": {"index": 0, "begin_ns": 0, "end_ns": 1000},
+        "resources": [],
+        "events": [
+            {
+                "index": 0,
+                "kind": "draw",
+                "name": "Draw",
+                "timestamp_ns": 1,
+                "details": {"index_count": 3},
+            }
+        ],
+        "warnings": [],
+        "complete": True,
+    }
+    cap_dir = scene_dir / "gpu" / "cap_one"
+    write_capture_files(cap_dir, doc)
+    with open(cap_dir / "capture.pccap", "ab") as fp:
+        fp.write(b"\x00" * (2 * 1024 * 1024))
+    manifest = {
+        "version": 1,
+        "captures": [
+            {
+                "name": "cap_one",
+                "kind": "gpu",
+                "path": "gpu/cap_one/capture.json",
+                "api": "d3d11",
+                "complete": True,
+                "valid": True,
+                "event_count": 1,
+                "resource_count": 0,
+                "summary": {
+                    "api": "d3d11",
+                    "complete": True,
+                    "event_count": 1,
+                    "resource_count": 0,
+                },
+            }
+        ],
+    }
+    (scene_dir / "gpu" / "manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    return scene_dir
+
+
+def test_list_reports_does_not_read_gpu_capture_binary(tmp_path, monkeypatch):
+    import perfcattle.gpu.schema as gpu_schema
+    import perfcattle.gpu.store as gpu_store
+
+    report_dir = tmp_path / "report"
+    _gpu_scene_with_manifest(report_dir)
+    service, _, _, _ = make_service(tmp_path, store=_real_store(report_dir))
+
+    def _forbidden(*_args, **_kwargs):
+        raise AssertionError("list_reports must not read capture.pccap")
+
+    monkeypatch.setattr(gpu_schema, "read_capture_binary", _forbidden)
+    monkeypatch.setattr(gpu_schema, "validate_capture_files", _forbidden)
+    monkeypatch.setattr(gpu_store, "validate_capture_files", _forbidden)
+
+    reports = service.list_reports()
+
+    assert [item.scene for item in reports] == ["scene_gpu"]
+    info = reports[0]
+    assert info.report_type == "gpu_frame"
+    assert info.completeness["capture_validation"]["status"] == "ok"
+    assert info.completeness["capture_validation"]["complete"] == 1
+
+
+
+def test_list_reports_fingerprint_does_not_descend_into_capture_contents(
+    tmp_path, monkeypatch
+):
+    report_dir = tmp_path / "report"
+    scene_dir = _write_scene(report_dir, "scene_a")
+    deep = scene_dir / "gpu" / "cap_one" / "nested"
+    deep.mkdir(parents=True)
+    (deep / "big.bin").write_bytes(b"x")
+    service, _, _, _ = make_service(tmp_path, store=_real_store(report_dir))
+    scanned = []
+    original_scandir = os.scandir
+
+    def tracking_scandir(path="."):
+        scanned.append(os.path.abspath(os.fspath(path)))
+        return original_scandir(path)
+
+    monkeypatch.setattr(service_module.os, "scandir", tracking_scandir)
+    first = service.list_reports()[0].fingerprint
+    assert first
+    cap_dir = os.path.abspath(str(scene_dir / "gpu" / "cap_one"))
+    assert all(not path.startswith(cap_dir + os.sep) for path in scanned)
+
+
+def test_list_reports_retries_transient_read_and_logs_corrupt_json(
+    tmp_path, monkeypatch
+):
+    report_dir = tmp_path / "report"
+    _write_scene(report_dir, "scene_flaky")
+    corrupt = report_dir / "corrupt"
+    corrupt.mkdir(parents=True)
+    (corrupt / "result.json").write_text("{not json", encoding="utf-8")
+    base_store = _real_store(report_dir)
+    original_read = base_store.read_result
+    attempts = {"scene_flaky": 0}
+
+    def flaky_read(scene):
+        if scene == "scene_flaky":
+            attempts["scene_flaky"] += 1
+            if attempts["scene_flaky"] == 1:
+                raise json.JSONDecodeError("temporary", "", 0)
+        return original_read(scene)
+
+    base_store.read_result = flaky_read
+    service, _, _, _ = make_service(tmp_path, store=base_store)
+    warnings = []
+
+    class _Logger:
+        def warning(self, fmt, *args):
+            warnings.append(fmt % args if args else fmt)
+
+        def debug(self, *_args, **_kwargs):
+            pass
+
+        def info(self, *_args, **_kwargs):
+            pass
+
+    monkeypatch.setattr(service_module, "logger", _Logger())
+
+    reports = service.list_reports()
+
+    assert [item.scene for item in reports] == ["scene_flaky"]
+    assert attempts["scene_flaky"] >= 2
+    assert any(
+        "corrupt" in message and ("JSON" in message or "result.json" in message)
+        for message in warnings
+    )
+
+
+
+def test_make_report_writes_result_json_atomically(tmp_path, monkeypatch):
+    import perfcattle.report.manager as manager_module
+
+    report_dir = tmp_path / "report"
+    report_dir.mkdir()
+    store = _real_store(report_dir)
+    replace_calls = []
+    original_replace = manager_module.os.replace
+
+    def tracking_replace(src, dst):
+        replace_calls.append((str(src), str(dst)))
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(manager_module.os, "replace", tracking_replace)
+    scene = store.make_report(
+        app="com.example",
+        devices="serial",
+        video=0,
+        platform=Platform.Android,
+        model="normal",
+        cores=4,
+    )
+    result_path = report_dir / scene / "result.json"
+    assert result_path.is_file()
+    assert any(
+        os.path.basename(src).endswith(".tmp")
+        and os.path.abspath(dst) == os.path.abspath(str(result_path))
+        for src, dst in replace_calls
+    )
+    assert json.loads(result_path.read_text(encoding="utf-8"))["app"] == "com.example"
+    assert [name for name in os.listdir(report_dir / scene) if name.endswith(".tmp")] == []
+
+
+def test_make_report_atomic_write_failure_leaves_no_partial_result(
+    tmp_path, monkeypatch
+):
+    import perfcattle.report.manager as manager_module
+
+    report_dir = tmp_path / "report"
+    report_dir.mkdir()
+    store = _real_store(report_dir)
+
+    def failing_replace(_src, _dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(manager_module.os, "replace", failing_replace)
+    with pytest.raises(OSError):
+        store.make_report(
+            app="com.example",
+            devices="serial",
+            video=0,
+            platform=Platform.Android,
+            model="normal",
+            cores=4,
+        )
+    created = list(report_dir.iterdir())
+    assert len(created) == 1
+    assert not (created[0] / "result.json").exists()
+    assert [name for name in os.listdir(created[0]) if name.endswith(".tmp")] == []
+
+
+def test_list_reports_empty_and_corrupt_logs_do_not_look_complete_or_good(
+    tmp_path,
+):
+    report_dir = tmp_path / "report"
+    scene_dir = _write_scene(report_dir, "scene_bad_logs")
+    (scene_dir / "fps.log").write_text("", encoding="utf-8")
+    (scene_dir / "mem_total.log").write_text("not-a-data-line\n", encoding="utf-8")
+    service, _, _, _ = make_service(tmp_path, store=_real_store(report_dir))
+
+    info = service.list_reports()[0]
+    detail = service.load_report("scene_bad_logs")
+
+    assert info.report_type == "performance"
+    assert info.completeness["status"] != "complete"
+    assert info.completeness["channels"]["fps"] is False
+    assert info.completeness["channels"]["memory"] is False
+    assert info.health != "good"
+    assert info.health == detail.presentation["health"]

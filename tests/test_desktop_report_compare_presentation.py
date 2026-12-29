@@ -689,6 +689,71 @@ def test_compare_hotspots_partial_charts_keep_unrebuilt_standard_hotspots():
     assert slow["status"] == "regression"
 
 
+def test_compare_hotspots_baseline_clean_current_missing_fps_channel():
+    base = {
+        "scene": "base",
+        "result": {"app": "demo", "platform": "Android", "model": "normal"},
+        "logs": {
+            "cpu": {"cpuAppData": [{"x": 0, "y": 10.0}]},
+            "mem": {"memTotalData": [{"x": 0, "y": 100.0}]},
+            "fps": {
+                "fps": [
+                    {"x": float(index), "y": 60.0} for index in range(10)
+                ],
+                "jank": [{"x": 0.0, "y": 0.0}],
+            },
+        },
+        "captures": [],
+    }
+    current = {
+        "scene": "new",
+        "result": {"app": "demo", "platform": "Android", "model": "normal"},
+        "logs": {
+            "cpu": {"cpuAppData": [{"x": 0, "y": 10.0}]},
+            "mem": {"memTotalData": [{"x": 0, "y": 120.0}]},
+        },
+        "captures": [],
+    }
+    rows = compare_hotspots([base, current], baseline_scene="base")
+    assert rows, "missing channel must produce an explicit not_available row"
+    slow = next(row for row in rows if row["type"] == "slow_frame")
+    assert slow["status"] == "not_available"
+    assert slow["baseline_count"] == 0
+    assert slow["count"] is None
+    assert slow["current_available"] is False
+    assert slow["unavailable_side"] == "current"
+    assert slow["score"] is None
+    assert slow["risk"] == ""
+
+
+def test_compare_hotspots_not_available_rows_have_no_score_or_baseline_risk():
+    base = report(
+        "base",
+        hotspots=[_hotspot("slow_frame", 20, risk="critical")],
+    )
+    new = {
+        "scene": "new",
+        "presentation": {
+            "report_type": "incomplete",
+            "completeness": {"status": "incomplete"},
+            "kpis": [],
+            "hotspots": [],
+        },
+    }
+    rows = compare_hotspots([base, new], baseline_scene="base")
+    assert rows
+    for row in rows:
+        assert row["status"] == "not_available"
+        assert row["score"] is None
+        assert row["risk"] == ""
+    report_rows = compare_hotspots(
+        [report("base"), new], baseline_scene="base"
+    )
+    assert report_rows[0]["status"] == "not_available"
+    assert report_rows[0]["score"] is None
+    assert report_rows[0]["risk"] == ""
+
+
 # ------------------------------------------------------------- compare page
 
 
@@ -822,9 +887,11 @@ def test_compare_page_shows_baseline_diff_cards_table_and_hotspots():
         index = page.baseline_combo.findData("scene_b")
         assert index >= 0
         page.baseline_combo.setCurrentIndex(index)
-        assert _wait_until(lambda: page.baseline_scene() == "scene_b")
+        assert _wait_until(
+            lambda: page.baseline_scene() == "scene_b"
+            and any(row["scene"] == "scene_a" for row in page.diff_rows)
+        )
         assert len(service.load_calls) == 2
-        assert any(row["scene"] == "scene_a" for row in page.diff_rows)
         assert any(
             row["metric"] == "memory_peak" and row["status"] == "improvement"
             for row in page.diff_rows
@@ -1577,6 +1644,119 @@ def test_analysis_page_pk_summary_translates_baseline_and_items(tmp_path):
         summary = page.pk_summary_label.text()
         assert "基线" in summary
         assert "项" in summary
+    finally:
+        i18n.set_language("cn")
+        page.close()
+
+
+def test_compare_page_comparison_and_baseline_change_run_in_worker_thread(
+    monkeypatch,
+):
+    import perfcattle.desktop.pages.compare_page as compare_page_module
+
+    main_thread = threading.get_ident()
+    threads = {"kpi": [], "hotspot": []}
+    original_kpi = compare_page_module.compare_kpis
+    original_hotspot = compare_page_module.compare_hotspots
+
+    def tracked_kpi(*args, **kwargs):
+        threads["kpi"].append(threading.get_ident())
+        return original_kpi(*args, **kwargs)
+
+    def tracked_hotspot(*args, **kwargs):
+        threads["hotspot"].append(threading.get_ident())
+        return original_hotspot(*args, **kwargs)
+
+    monkeypatch.setattr(compare_page_module, "compare_kpis", tracked_kpi)
+    monkeypatch.setattr(
+        compare_page_module, "compare_hotspots", tracked_hotspot
+    )
+    service = FakeReportService()
+    service.documents["scene_a"] = _report_data(
+        "scene_a", _logs(fps=60.0, mem=100.0)
+    )
+    service.documents["scene_b"] = _report_data(
+        "scene_b", _logs(fps=50.0, mem=120.0)
+    )
+    page = ComparePage(service)
+    try:
+        page.compare(["scene_a", "scene_b"])
+        assert _wait_until(lambda: page.diff_table.rowCount() > 0)
+        assert threads["kpi"] and threads["hotspot"]
+        assert all(tid != main_thread for tid in threads["kpi"])
+        assert all(tid != main_thread for tid in threads["hotspot"])
+
+        index = page.baseline_combo.findData("scene_b")
+        assert index >= 0
+        page.baseline_combo.setCurrentIndex(index)
+        assert _wait_until(
+            lambda: len(threads["kpi"]) == 2
+            and len(threads["hotspot"]) == 2
+            and page.diff_rows
+            and any(row["scene"] == "scene_a" for row in page.diff_rows)
+        )
+        assert all(tid != main_thread for tid in threads["kpi"])
+        assert all(tid != main_thread for tid in threads["hotspot"])
+    finally:
+        page.close()
+
+
+def test_compare_hotspots_empty_channel_metadata_is_not_available():
+    base = {
+        "scene": "base",
+        "result": {"app": "demo", "platform": "Android", "model": "normal"},
+        "logs": {
+            "cpu": {"cpuAppData": [{"x": 0, "y": 10.0}]},
+            "mem": {"memTotalData": [{"x": 0, "y": 100.0}]},
+            "fps": {
+                "fps": [{"x": float(i), "y": 60.0} for i in range(5)],
+                "jank": [{"x": 0.0, "y": 0.0}],
+            },
+        },
+        "captures": [],
+    }
+    current = {
+        "scene": "new",
+        "presentation": {
+            "report_type": "performance",
+            "completeness": {"status": "complete", "channels": {}},
+            "kpis": [],
+            "charts": {},
+            "hotspots": [],
+        },
+    }
+    rows = compare_hotspots([base, current], baseline_scene="base")
+    assert rows
+    assert any(
+        row["type"] == "slow_frame" and row["status"] == "not_available"
+        for row in rows
+    )
+
+
+def test_compare_page_english_units_are_translated():
+    from perfcattle.desktop import i18n
+
+    service = FakeReportService()
+    service.documents["scene_a"] = _presentation_report(
+        "scene_a",
+        [{"key": "jank_count", "label": "Jank 次数", "value": 1, "unit": "次"}],
+    )
+    service.documents["scene_b"] = _presentation_report(
+        "scene_b",
+        [{"key": "jank_count", "label": "Jank 次数", "value": 3, "unit": "次"}],
+    )
+    page = ComparePage(service)
+    try:
+        page.compare(["scene_a", "scene_b"])
+        assert _wait_until(lambda: page.diff_table.rowCount() == 1)
+        i18n.set_language("en")
+        i18n.apply_language(page)
+        cells = " ".join(
+            page.diff_table.item(0, col).text()
+            for col in range(page.diff_table.columnCount())
+        )
+        assert "times" in cells
+        assert "次" not in cells
     finally:
         i18n.set_language("cn")
         page.close()

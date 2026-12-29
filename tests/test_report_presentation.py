@@ -847,9 +847,85 @@ def test_card_enrichment_helpers_extract_display_fields_only():
         "memory_peak",
         "memory_peak_unit",
         "anomaly_count",
+        "health",
+        "summary",
+        "completeness",
     }
     assert enrichment["anomaly_count"] == 0
+    assert enrichment["health"] == "warning"
+    assert enrichment["summary"] == "补全摘要"
+    assert enrichment["completeness"] == presentation["completeness"]
     assert "report_type" not in enrichment
-    assert "health" not in enrichment
-    assert "summary" not in enrichment
-    assert "completeness" not in enrichment
+
+
+def test_lightweight_log_file_checks_reject_empty_or_corrupt_logs():
+    base = {
+        "result": {
+            "app": "com.example",
+            "platform": "Android",
+            "model": "normal",
+        },
+        "captures": [],
+    }
+    names = ["cpu_app.log", "cpu_sys.log", "mem_total.log", "fps.log"]
+    empty_fps = dict(base)
+    empty_fps["log_files"] = names
+    empty_fps["log_file_checks"] = {
+        "cpu_app.log": {"size": 20, "has_data": True},
+        "cpu_sys.log": {"size": 20, "has_data": True},
+        "mem_total.log": {"size": 0, "has_data": False},
+        "fps.log": {"size": 12, "has_data": False},
+    }
+    presentation = build_presentation(empty_fps)
+    channels = presentation.completeness["channels"]
+    assert channels["cpu"] is True
+    assert channels["memory"] is False
+    assert channels["fps"] is False
+    assert presentation.completeness["status"] == "partial"
+    assert presentation.health == "warning"
+
+    all_empty = dict(base)
+    all_empty["log_files"] = names
+    all_empty["log_file_checks"] = {
+        name: {"size": 0, "has_data": False} for name in names
+    }
+    empty = build_presentation(all_empty)
+    assert empty.completeness["status"] == "incomplete"
+    assert empty.health == "incomplete"
+
+
+def test_health_raw_value_ignores_not_collected_kpi_detail():
+    data = {
+        "report_type": "performance",
+        "completeness": {
+            "status": "complete",
+            "coverage": 1.0,
+            "sample_count": 2,
+            "channels": {"fps": True},
+        },
+        "kpis": [
+            {
+                "key": "fps_avg",
+                "value": 60,
+                "unit": "fps",
+                "status": "not_collected",
+                "detail": {"raw_value": 10.0},
+            }
+        ],
+        "hotspots": [],
+    }
+    assert health_state(data) == "good"
+
+
+def test_thermal_reference_labels_translate_to_english():
+    from perfcattle.desktop import i18n
+
+    presentation = build_presentation(_performance_report())
+    refs = presentation.charts["thermal"]["references"]
+    try:
+        i18n.set_language("en")
+        labels = [i18n.translate_text(item["label"]) for item in refs]
+        assert labels == ["Warning", "Critical"]
+        assert all(item["label"] not in ("warning", "critical") for item in refs)
+    finally:
+        i18n.set_language("cn")

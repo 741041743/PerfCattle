@@ -385,6 +385,16 @@ def capture_entries(report, group=None):
     return [item for item in entries if _capture_group(item) == group]
 
 
+def _select_capture_entry(entries, selected_name):
+    """Pick the explicitly selected capture entry, else fall back to first."""
+    selected = str(selected_name or "").strip()
+    if selected:
+        for entry in entries:
+            if str(_field_of(entry, "name", "") or "") == selected:
+                return entry, True
+    return (entries[0] if entries else {}), False
+
+
 def _entry_summary(entry):
     entry = _mapping_of(entry)
     summary = entry.get("summary")
@@ -821,15 +831,17 @@ def _frame_event_kind(event):
     return "other"
 
 
-def unity_capture_metrics(report, documents=None, scene_dir=""):
+def unity_capture_metrics(
+    report, documents=None, scene_dir="", selected_name=None
+):
     """Extract Unity FrameDebugger KPIs, event composition and slow events."""
     entries = capture_entries(report, "unity_frame")
     docs = _document_map(documents)
-    entry = entries[0] if entries else {}
+    entry, explicit = _select_capture_entry(entries, selected_name)
     name = str(_field_of(entry, "name", "") or "")
     summary_fields = _entry_summary(entry)
     doc = _document_for(name, docs)
-    if not doc:
+    if not doc and not explicit:
         for candidate in entries:
             candidate_name = str(_field_of(candidate, "name", "") or "")
             candidate_doc = _document_for(candidate_name, docs)
@@ -1057,15 +1069,21 @@ def _gpu_timing_hotspots(doc, summary):
     return hotspots
 
 
-def gpu_capture_metrics(report, documents=None, scene_dir="", capture_paths=None):
+def gpu_capture_metrics(
+    report,
+    documents=None,
+    scene_dir="",
+    capture_paths=None,
+    selected_name=None,
+):
     """Extract GPU capture KPIs, stage composition and hotspots."""
     entries = capture_entries(report, "gpu_frame")
     docs = _document_map(documents)
-    entry = entries[0] if entries else {}
+    entry, explicit = _select_capture_entry(entries, selected_name)
     name = str(_field_of(entry, "name", "") or "")
     summary_fields = _entry_summary(entry)
     doc = _document_for(name, docs)
-    if not doc:
+    if not doc and not explicit:
         for candidate in entries:
             candidate_name = str(_field_of(candidate, "name", "") or "")
             candidate_doc = _document_for(candidate_name, docs)
@@ -1292,11 +1310,13 @@ def _sync_status_label(status):
     return "未采集"
 
 
-def unified_capture_metrics(report, documents=None, scene_dir=""):
+def unified_capture_metrics(
+    report, documents=None, scene_dir="", selected_name=None
+):
     """Extract strict/normal unified frame KPIs, sync state and side evidence."""
     entries = capture_entries(report, "unified_frame")
     docs = _document_map(documents)
-    entry = entries[0] if entries else {}
+    entry, explicit = _select_capture_entry(entries, selected_name)
     name = str(_field_of(entry, "name", "") or "")
     fields = _entry_summary(entry)
     doc = _document_for(name, docs)
@@ -1309,7 +1329,7 @@ def unified_capture_metrics(report, documents=None, scene_dir=""):
             candidate_path = os.path.join(str(scene_dir), candidate)
         if _within_root(candidate_path, str(scene_dir)):
             doc = _safe_read_json(candidate_path)
-    if not doc:
+    if not doc and not explicit:
         for candidate_entry in entries:
             candidate_name = str(_field_of(candidate_entry, "name", "") or "")
             candidate_doc = _document_for(candidate_name, docs)

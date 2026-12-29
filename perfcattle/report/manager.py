@@ -136,8 +136,23 @@ class ReportManager:
         if platform == Platform.iOS and network_process:
             result_dict.update(network_process=network_process, network_process_start=network_process_start)
         result_path = os.path.join(report_new_dir, "result.json")
-        with open(result_path, "w", encoding="utf-8") as fp:
-            fp.write(json.dumps(result_dict))
+        temp_path = result_path + ".tmp"
+        try:
+            with open(temp_path, "w", encoding="utf-8") as fp:
+                fp.write(json.dumps(result_dict))
+                fp.flush()
+                try:
+                    os.fsync(fp.fileno())
+                except OSError:
+                    pass
+            os.replace(temp_path, result_path)
+        except Exception:
+            try:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            except OSError:
+                pass
+            raise
 
         if failed_files:
             logger.warning(
@@ -234,7 +249,8 @@ class ReportManager:
             dict: result.json 中的数据
         """
         path = os.path.join(self.report_dir, scene, "result.json")
-        result_json = open(file=path, mode="r").read()
+        with open(file=path, mode="r", encoding="utf-8") as fp:
+            result_json = fp.read()
         result_dict = json.loads(result_json)
         return result_dict
 

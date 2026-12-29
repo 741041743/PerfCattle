@@ -766,10 +766,12 @@ def _as_str(value):
 
 
 def _report_fingerprint(path):
-    """Build a cheap directory fingerprint used for report card caches.
+    """Build a bounded directory fingerprint used for report card caches.
 
-    Runs in the service worker (never on the GUI thread) and covers all
-    top-level files as well as capture subdirectories (gpu/unity/unified/...).
+    Runs in the service worker (never on the GUI thread).  It stats top-level
+    files plus the first level of capture subdirectories (for example
+    ``gpu/<capture>``) without descending into per-capture contents or reading
+    any file bytes, so list refreshes stay cheap for large binary captures.
     """
     if not path or not os.path.isdir(path):
         return ""
@@ -780,32 +782,84 @@ def _report_fingerprint(path):
     total_files = 0
     total_size = 0
     latest_ns = int(root_stat.st_mtime_ns)
-    stack = [path]
-    while stack:
-        current = stack.pop()
+
+    def visit(directory, depth):
+        nonlocal total_files, total_size, latest_ns
         try:
-            with os.scandir(current) as entries:
-                for entry in entries:
-                    try:
-                        if entry.is_symlink():
-                            continue
-                        stat = entry.stat(follow_symlinks=False)
-                        if entry.is_dir(follow_symlinks=False):
-                            if stat.st_mtime_ns > latest_ns:
-                                latest_ns = stat.st_mtime_ns
-                            stack.append(entry.path)
-                            continue
-                        if not entry.is_file(follow_symlinks=False):
-                            continue
-                    except OSError:
-                        continue
-                    total_files += 1
-                    total_size += int(stat.st_size)
+            entries = list(os.scandir(directory))
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    continue
+                stat = entry.stat(follow_symlinks=False)
+                if entry.is_dir(follow_symlinks=False):
                     if stat.st_mtime_ns > latest_ns:
                         latest_ns = stat.st_mtime_ns
-        except OSError:
-            continue
+                    # Visit direct children of top-level dirs (capture dirs and
+                    # gpu manifest), but never recurse inside capture folders.
+                    if depth < 1:
+                        visit(entry.path, depth + 1)
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            total_files += 1
+            total_size += int(stat.st_size)
+            if stat.st_mtime_ns > latest_ns:
+                latest_ns = stat.st_mtime_ns
+
+    visit(path, 0)
     return "{}:{}:{}".format(total_files, total_size, latest_ns)
+
+
+def _is_light_log_file(name):
+    lowered = str(name or "").casefold()
+    if lowered.endswith(".log"):
+        return True
+    return lowered in (
+        "pre_net.json",
+        "end_net.json",
+        "init_thermal_temp.json",
+        "current_thermal_temp.json",
+    )
+
+
+def _light_log_file_has_data(path, size):
+    """Check that a log file is non-empty and has at least one valid sample."""
+    if size <= 0:
+        return False
+    try:
+        with open(path, "rb") as fp:
+            chunk = fp.read(4096)
+    except OSError:
+        return False
+    if not chunk:
+        return False
+    try:
+        text = chunk.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = chunk.decode("utf-8", "replace")
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or "=" not in line:
+            continue
+        _, value = line.split("=", 1)
+        try:
+            number = float(value.strip())
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number):
+            return True
+    if str(path).lower().endswith(".json") and size <= len(chunk):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return False
+        return isinstance(data, dict) and bool(data)
+    return False
 
 
 class _UnifiedUnityAdapter:
@@ -2175,12 +2229,27 @@ class PerfCattleService:
                     kind = "memory"
                 else:
                     continue
-                captures.append(
-                    {"name": path.name, "size": stat.st_size, "kind": kind}
-                )
+                entry = {
+                    "name": path.name,
+                    "size": stat.st_size,
+                    "kind": kind,
+                }
+                if stat.st_size <= 0:
+                    entry.update(
+                        {
+                            "valid": False,
+                            "complete": False,
+                            "validation_errors": [
+                                "capture file is empty: {}".format(path.name)
+                            ],
+                        }
+                    )
+                captures.append(entry)
         if os.path.isdir(os.path.join(scene_path, "gpu")):
             try:
-                captures.extend(list_gpu_report_captures(scene_path))
+                captures.extend(
+                    list_gpu_report_captures(scene_path, lightweight=True)
+                )
             except Exception as exc:
                 logger.debug("list GPU captures for summary failed: %s", exc)
         if os.path.isdir(os.path.join(scene_path, "unified")):
@@ -2227,16 +2296,34 @@ class PerfCattleService:
             self._report_dir(), scene, scene_path
         )
         log_files = []
+        log_file_checks = {}
         try:
             with os.scandir(scene_path) as entries:
-                log_files = [entry.name for entry in entries if entry.is_file()]
+                for entry in entries:
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        stat = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    log_files.append(entry.name)
+                    if _is_light_log_file(entry.name):
+                        size = int(stat.st_size)
+                        log_file_checks[entry.name] = {
+                            "size": size,
+                            "has_data": _light_log_file_has_data(
+                                entry.path, size
+                            ),
+                        }
         except OSError:
             log_files = []
+            log_file_checks = {}
         light = {
             "metadata": metadata,
             "result": result if isinstance(result, dict) else {},
             "captures": captures,
             "log_files": log_files,
+            "log_file_checks": log_file_checks,
         }
         card_metrics = card_kpi_metrics({})
         # List summaries do not read report logs, so hotspot/anomaly analysis
@@ -2311,6 +2398,25 @@ class PerfCattleService:
             **summary,
         )
 
+    def _read_result_with_retry(self, scene):
+        """Read result.json with a few short retries for transient failures."""
+        attempts = 3
+        delay = 0.02
+        last_error = None
+        for attempt in range(attempts):
+            try:
+                return self.store.read_result(scene)
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                last_error = exc
+                if attempt >= attempts - 1:
+                    raise
+                if bool(getattr(self, "is_closed", False)):
+                    raise
+                time.sleep(delay)
+        if last_error is not None:
+            raise last_error
+        return None
+
     def list_reports(self):
         report_dir = self._report_dir()
         if not os.path.isdir(report_dir):
@@ -2328,11 +2434,21 @@ class PerfCattleService:
             if not os.path.isfile(result_path):
                 continue
             try:
-                data = self.store.read_result(name)
-            except Exception:
-                # Corrupt or partially written result.json: skip, do not crash.
+                data = self._read_result_with_retry(name)
+            except Exception as exc:
+                # Corrupt or partially written result.json: skip, do not
+                # crash, and record the reason for diagnostics.
+                logger.warning(
+                    "skip unreadable report result.json for %s: %s: %s",
+                    name,
+                    type(exc).__name__,
+                    exc,
+                )
                 continue
             if not isinstance(data, dict):
+                logger.warning(
+                    "skip non-object report result.json for %s", name
+                )
                 continue
             try:
                 mtime = os.path.getmtime(path)
@@ -5034,10 +5150,22 @@ class PerfCattleService:
             if value:
                 result[key] = str(value)
         result_path = os.path.join(path, "result.json")
+        temp_path = result_path + ".tmp"
         try:
-            with open(result_path, "w", encoding="utf-8") as fp:
+            with open(temp_path, "w", encoding="utf-8") as fp:
                 json.dump(result, fp, ensure_ascii=False)
+                fp.flush()
+                try:
+                    os.fsync(fp.fileno())
+                except OSError:
+                    pass
+            os.replace(temp_path, result_path)
         except Exception:
+            try:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            except OSError:
+                pass
             shutil.rmtree(path, ignore_errors=True)
             raise
         return scene

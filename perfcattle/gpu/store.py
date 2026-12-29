@@ -257,7 +257,115 @@ def _directory_size(directory: Path) -> int:
     return total
 
 
-def _entry_from_directory(scene_dir, name: str) -> dict | None:
+def _lightweight_entry_from_directory(
+    scene_dir, name: str, raw_manifest=None
+) -> dict | None:
+    """Directory/manifest-only capture summary (never reads capture.pccap)."""
+    directory = capture_dir_path(scene_dir, name)
+    if directory is None or not directory.is_dir():
+        return None
+    raw = raw_manifest if isinstance(raw_manifest, dict) else {}
+
+    def _non_empty_file(path: Path) -> bool:
+        try:
+            return (
+                path.is_file()
+                and not path.is_symlink()
+                and path.stat().st_size > 0
+            )
+        except OSError:
+            return False
+
+    binary_ok = _non_empty_file(directory / CAPTURE_BINARY_FILENAME)
+    sidecar_ok = _non_empty_file(directory / CAPTURE_SIDECAR_FILENAME)
+    raw_errors = raw.get("validation_errors")
+    errors = [
+        str(item) for item in raw_errors if item
+    ] if isinstance(raw_errors, list) else []
+    if not binary_ok:
+        errors.append(
+            "capture binary missing or empty: {}".format(
+                directory / CAPTURE_BINARY_FILENAME
+            )
+        )
+    if not sidecar_ok:
+        errors.append(
+            "capture sidecar missing or empty: {}".format(
+                directory / CAPTURE_SIDECAR_FILENAME
+            )
+        )
+    files_ok = binary_ok and sidecar_ok
+    manifest_declares_state = bool(
+        raw and ("complete" in raw or "valid" in raw)
+    )
+    verified = bool(files_ok and manifest_declares_state and not errors)
+    manifest_valid = (
+        (raw.get("valid") is not False)
+        and not (isinstance(raw_errors, list) and raw_errors)
+    )
+    valid = bool(files_ok and manifest_valid and not errors)
+    complete = bool(valid and raw.get("complete") is True)
+    summary = (
+        dict(raw.get("summary"))
+        if isinstance(raw.get("summary"), dict)
+        else {}
+    )
+    thumbnail = raw.get("thumbnail")
+    has_thumbnail = bool(
+        raw.get("has_thumbnail") is True and isinstance(thumbnail, dict)
+    )
+    if summary:
+        summary["has_thumbnail"] = has_thumbnail
+        summary["thumbnail"] = dict(thumbnail) if has_thumbnail else None
+    if (directory / CAPTURE_SIDECAR_FILENAME).is_file():
+        relative = "{}/{}/{}".format(
+            GPU_DIRNAME, name, CAPTURE_SIDECAR_FILENAME
+        )
+    elif (directory / REPLAY_FILENAME).is_file():
+        relative = "{}/{}/{}".format(
+            GPU_DIRNAME, name, REPLAY_FILENAME
+        )
+    else:
+        relative = "{}/{}".format(GPU_DIRNAME, name)
+    entry = {
+        "name": name,
+        "size": _directory_size(directory),
+        "kind": "gpu",
+        "path": relative,
+        "api": str(raw.get("api") or summary.get("api") or ""),
+        "complete": complete,
+        "created_at": str(raw.get("created_at") or ""),
+        "summary": summary,
+        "event_count": raw.get(
+            "event_count", summary.get("event_count", 0)
+        ),
+        "resource_count": raw.get(
+            "resource_count", summary.get("resource_count", 0)
+        ),
+        "has_replay": (directory / REPLAY_FILENAME).is_file(),
+        "valid": valid,
+        "validation_errors": errors,
+        "verified": verified,
+        "has_thumbnail": has_thumbnail,
+        "thumbnail": dict(thumbnail) if has_thumbnail else None,
+    }
+    for key in (
+        "exe",
+        "args",
+        "verification",
+        "replay_error",
+        "warnings",
+    ):
+        if raw.get(key) not in (None, "", []):
+            entry[key] = raw[key]
+    return entry
+
+
+def _entry_from_directory(
+    scene_dir, name: str, *, lightweight: bool = False, raw_manifest=None
+) -> dict | None:
+    if lightweight:
+        return _lightweight_entry_from_directory(scene_dir, name, raw_manifest)
     directory = capture_dir_path(scene_dir, name)
     if directory is None or not directory.is_dir():
         return None
@@ -376,11 +484,23 @@ def _entry_from_directory(scene_dir, name: str) -> dict | None:
     return entry
 
 
-def list_gpu_report_captures(scene_dir) -> list[dict]:
-    """Return ``ReportData.captures``-shaped entries for GPU captures."""
+def list_gpu_report_captures(
+    scene_dir, *, lightweight: bool = False
+) -> list[dict]:
+    """Return ``ReportData.captures``-shaped entries for GPU captures.
+
+    ``lightweight=True`` reads only directory metadata and the manifest (never
+    the capture binary/sidecar contents) so report-list scans stay cheap.  Full
+    validation remains the default for detail loading.
+    """
     manifest = load_manifest(scene_dir)
+    manifest_entries = {}
     entries: list[dict] = []
     seen = set()
+    for raw in manifest.get("captures", []):
+        name = raw.get("name")
+        if is_safe_component(name) and name not in manifest_entries:
+            manifest_entries[name] = raw
     for raw in manifest.get("captures", []):
         name = raw.get("name")
         if not is_safe_component(name) or name in seen:
@@ -388,7 +508,12 @@ def list_gpu_report_captures(scene_dir) -> list[dict]:
         directory = capture_dir_path(scene_dir, name)
         if directory is None or not directory.is_dir():
             continue
-        built = _entry_from_directory(scene_dir, name)
+        built = _entry_from_directory(
+            scene_dir,
+            name,
+            lightweight=lightweight,
+            raw_manifest=raw,
+        )
         if built is None:
             continue
         # Preserve manifest metadata when present, but never let a stale
@@ -417,7 +542,12 @@ def list_gpu_report_captures(scene_dir) -> list[dict]:
             continue
         if not is_safe_component(child.name):
             continue
-        built = _entry_from_directory(scene_dir, child.name)
+        built = _entry_from_directory(
+            scene_dir,
+            child.name,
+            lightweight=lightweight,
+            raw_manifest=manifest_entries.get(child.name),
+        )
         if built is not None:
             entries.append(built)
             seen.add(child.name)

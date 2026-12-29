@@ -1,6 +1,7 @@
 """Archived report detail page: metadata, presentation, logs and captures."""
 from __future__ import annotations
 
+import inspect
 import os
 import re
 
@@ -233,6 +234,12 @@ class ReportDetailPage(QWidget):
         self.time_position_label = None
         self.current_time_label = None
         self.kpi_section = None
+        self._sections_refresh_timer = QTimer(self)
+        self._sections_refresh_timer.setSingleShot(True)
+        self._sections_refresh_timer.setInterval(0)
+        self._sections_refresh_timer.timeout.connect(
+            self._flush_presentation_refresh
+        )
 
         self._build_ui()
         self._connect_controls()
@@ -460,6 +467,10 @@ class ReportDetailPage(QWidget):
         self._capture_token = None
         self._prefetch_seq += 1
         self._pending_capture_seek = None
+        try:
+            self._sections_refresh_timer.stop()
+        except Exception:
+            pass
         if report is None:
             self.title_label.setText("未加载报告")
             self.meta_label.setText("")
@@ -703,6 +714,20 @@ class ReportDetailPage(QWidget):
             0, lambda value=scroll_value: self._restore_presentation_scroll(value)
         )
         return list(self._section_widgets)
+
+    def _schedule_presentation_refresh(self):
+        if self._closed:
+            return
+        if not self._sections_refresh_timer.isActive():
+            self._sections_refresh_timer.start(0)
+
+    def _flush_presentation_refresh(self):
+        if self._closed or self._presentation is None or self.report is None:
+            return
+        try:
+            self._build_presentation_sections(self._presentation)
+        except Exception:
+            logger.exception("failed to refresh presentation sections")
 
     def _restore_presentation_scroll(self, value):
         if self._closed:
@@ -1039,6 +1064,42 @@ class ReportDetailPage(QWidget):
             return []
         return list(payload.get("references") or [])
 
+    def _series_y_at(self, series, time_value):
+        """Return the y value of ``series`` at/near ``time_value`` (any series)."""
+        target = self._finite_value(time_value)
+        if target is None:
+            return None
+        best = None
+        for item in series or []:
+            if not isinstance(item, dict):
+                continue
+            for point in item.get("points") or []:
+                if not isinstance(point, dict):
+                    continue
+                px = self._finite_value(point.get("x"))
+                py = self._finite_value(point.get("y"))
+                if px is None or py is None:
+                    continue
+                diff = abs(px - target)
+                if diff <= 1e-6:
+                    return py
+                if best is None or diff < best[0]:
+                    best = (diff, py)
+        if best is not None and best[0] <= 0.05:
+            return best[1]
+        return None
+
+    @staticmethod
+    def _axis_annotation(item, x, y, unit=None):
+        annotation = dict(item)
+        annotation["x"] = x
+        annotation["y"] = y
+        annotation["value"] = y
+        if unit:
+            annotation["unit"] = unit
+        annotation.pop("time", None)
+        return annotation
+
     def _build_trend_section(self, charts, hotspots):
         section = self._new_card("performanceTrendSection", "趋势图")
         grid = QGridLayout()
@@ -1047,42 +1108,100 @@ class ReportDetailPage(QWidget):
         grid.setVerticalSpacing(10)
         section.layout().addLayout(grid)
 
-        fps_payload = charts.get("fps") if isinstance(charts, dict) else {}
-        frame_payload = charts.get("frame_time") if isinstance(charts, dict) else {}
-        memory_payload = charts.get("memory") if isinstance(charts, dict) else {}
-        thermal_payload = charts.get("thermal") if isinstance(charts, dict) else {}
+        charts = charts if isinstance(charts, dict) else {}
+        fps_payload = charts.get("fps") or {}
+        jank_payload = charts.get("jank") or {}
+        frame_payload = charts.get("frame_time") or {}
+        memory_payload = charts.get("memory") or {}
+        thermal_payload = charts.get("thermal") or {}
+
+        fps_series = self._chart_series(fps_payload)
+        jank_series = self._chart_series(jank_payload)
+        memory_series = self._chart_series(memory_payload)
+        thermal_series = self._chart_series(thermal_payload)
 
         frame_series = self._chart_series(frame_payload)
         frame_fallback = False
-        if not frame_series and isinstance(charts, dict):
+        if not frame_series:
             frame_series = self._chart_series(charts.get("cpu")) + self._chart_series(
                 charts.get("gpu")
             )
             frame_fallback = bool(frame_series)
-        frame_refs = self._chart_references(frame_payload) or self._chart_references(
-            charts.get("cpu") if isinstance(charts, dict) else {}
+        frame_unit = "%" if frame_fallback else (
+            str(frame_payload.get("unit") or "ms") if isinstance(frame_payload, dict) else "ms"
         )
-        fps_annotations = [
-            item
-            for item in hotspots
-            if item.get("type") in ("slow_frame", "jank")
-        ]
-        thermal_annotations = [
-            item for item in hotspots if item.get("type") == "thermal"
-        ]
-        memory_annotations = [
-            item for item in hotspots if item.get("type") == "memory_growth"
-        ]
-        frame_annotations = [
-            item for item in hotspots if item.get("type") == "slow_frame"
-        ]
+        frame_refs = self._chart_references(frame_payload) or self._chart_references(
+            charts.get("cpu") or {}
+        )
+        memory_unit = (
+            str(memory_payload.get("unit") or "MB")
+            if isinstance(memory_payload, dict)
+            else "MB"
+        )
+
+        fps_annotations = []
+        jank_annotations = []
+        frame_annotations = []
+        memory_annotations = []
+        thermal_annotations = []
+        for item in hotspots or []:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            time_value = self._point_time(item)
+            value = self._finite_value(item.get("value"))
+            if kind == "slow_frame":
+                if time_value is not None and value is not None:
+                    fps_annotations.append(
+                        self._axis_annotation(item, time_value, value)
+                    )
+                matched = self._series_y_at(frame_series, time_value)
+                if matched is not None:
+                    frame_item = self._axis_annotation(
+                        item, time_value, matched, frame_unit
+                    )
+                    # FPS threshold is a different unit; do not show it on ms/%.
+                    frame_item.pop("threshold", None)
+                    frame_annotations.append(frame_item)
+            elif kind == "frame_time":
+                if time_value is not None and value is not None:
+                    frame_annotations.append(
+                        self._axis_annotation(item, time_value, value, frame_unit)
+                    )
+            elif kind == "jank":
+                if time_value is not None and value is not None:
+                    jank_annotations.append(
+                        self._axis_annotation(
+                            item, time_value, value, item.get("unit") or "次"
+                        )
+                    )
+            elif kind == "memory_growth":
+                total = self._series_y_at(memory_series, time_value)
+                if time_value is not None and total is not None:
+                    annotation = self._axis_annotation(
+                        item, time_value, total, memory_unit
+                    )
+                    annotation["growth"] = value
+                    memory_annotations.append(annotation)
+            elif kind == "thermal":
+                if time_value is not None and value is not None:
+                    thermal_annotations.append(
+                        self._axis_annotation(item, time_value, value)
+                    )
         specs = [
             (
                 "fps",
                 "FPS 趋势",
-                self._chart_series(fps_payload),
+                fps_series,
                 self._chart_references(fps_payload),
                 fps_annotations,
+            ),
+            (
+                "jank",
+                "Jank 趋势",
+                jank_series,
+                self._chart_references(jank_payload),
+                jank_annotations,
             ),
             (
                 "frame_time",
@@ -1096,14 +1215,14 @@ class ReportDetailPage(QWidget):
             (
                 "memory",
                 "内存趋势",
-                self._chart_series(memory_payload),
+                memory_series,
                 self._chart_references(memory_payload),
                 memory_annotations,
             ),
             (
                 "thermal",
                 "温度趋势",
-                self._chart_series(thermal_payload),
+                thermal_series,
                 self._chart_references(thermal_payload),
                 thermal_annotations,
             ),
@@ -1617,7 +1736,10 @@ class ReportDetailPage(QWidget):
 
     def _build_unity_sections(self, presentation):
         data = unity_capture_metrics(
-            self.report, self._capture_documents, self._scene_dir()
+            self.report,
+            self._capture_documents,
+            self._scene_dir(),
+            selected_name=self.current_capture_name,
         )
         kpis = list(data.get("kpis") or [])
         present_keys = {str(item.get("key")) for item in kpis}
@@ -1731,6 +1853,7 @@ class ReportDetailPage(QWidget):
             self._capture_documents,
             self._scene_dir(),
             self._capture_paths,
+            selected_name=self.current_capture_name,
         )
         kpis = list(data.get("kpis") or [])
         present_keys = {str(item.get("key")) for item in kpis}
@@ -1761,7 +1884,10 @@ class ReportDetailPage(QWidget):
 
     def _build_unified_sections(self, presentation):
         data = unified_capture_metrics(
-            self.report, self._capture_documents, self._scene_dir()
+            self.report,
+            self._capture_documents,
+            self._scene_dir(),
+            selected_name=self.current_capture_name,
         )
         kpis = list(data.get("kpis") or [])
         present_keys = {str(item.get("key")) for item in kpis}
@@ -2071,6 +2197,30 @@ class ReportDetailPage(QWidget):
         self._set_status(message)
         self._log("定位热点: {}".format(message))
 
+    @staticmethod
+    def _seek_call_kwargs(seek, event_index, time, side):
+        """Build kwargs accepted by ``seek`` without retrying on TypeError."""
+        kwargs = {"event_index": event_index, "time": time}
+        try:
+            signature = inspect.signature(seek)
+        except (TypeError, ValueError):
+            if side:
+                kwargs["side"] = side
+            return kwargs
+        params = signature.parameters
+        has_var_kw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in params.values()
+        )
+        if side and (has_var_kw or "side" in params):
+            kwargs["side"] = side
+        if not has_var_kw:
+            if "event_index" not in params:
+                kwargs.pop("event_index", None)
+            if "time" not in params:
+                kwargs.pop("time", None)
+        return kwargs
+
     def _seek_capture(self, event_index=None, time=None, side=None):
         """Locate a capture event/time; return True/False when attempted.
 
@@ -2095,17 +2245,9 @@ class ReportDetailPage(QWidget):
                 "capture_name": self.current_capture_name,
             }
             return None
-        kwargs = {"event_index": event_index, "time": time}
-        if side:
-            kwargs["side"] = side
+        kwargs = self._seek_call_kwargs(seek, event_index, time, side)
         try:
             return bool(seek(**kwargs))
-        except TypeError:
-            try:
-                return bool(seek(event_index=event_index, time=time))
-            except Exception:
-                logger.exception("capture seek failed")
-                return False
         except Exception:
             logger.exception("capture seek failed")
             return False
@@ -2128,25 +2270,14 @@ class ReportDetailPage(QWidget):
             seek = getattr(detail, "select_event", None)
         if not callable(seek) or getattr(detail, "kind", None) is None:
             return False
-        kwargs = {
-            "event_index": pending.get("event_index"),
-            "time": pending.get("time"),
-        }
-        if pending.get("side"):
-            kwargs["side"] = pending.get("side")
+        kwargs = self._seek_call_kwargs(
+            seek,
+            pending.get("event_index"),
+            pending.get("time"),
+            pending.get("side"),
+        )
         try:
             return bool(seek(**kwargs))
-        except TypeError:
-            try:
-                return bool(
-                    seek(
-                        event_index=pending.get("event_index"),
-                        time=pending.get("time"),
-                    )
-                )
-            except Exception:
-                logger.exception("pending capture seek failed")
-                return False
         except Exception:
             logger.exception("pending capture seek failed")
             return False
@@ -2282,10 +2413,7 @@ class ReportDetailPage(QWidget):
         self._capture_paths[name] = path
         self._capture_kinds[name] = kind
         if self._presentation is not None and self._presentation.report_type == "memory":
-            try:
-                self._build_presentation_sections(self._presentation)
-            except Exception:
-                logger.exception("failed to refresh memory presentation sections")
+            self._schedule_presentation_refresh()
 
     def _on_capture_selected(self, row):
         if row < 0 or self.report is None:
@@ -2354,10 +2482,7 @@ class ReportDetailPage(QWidget):
         except Exception:
             logger.exception("failed to render capture detail")
         if self._presentation is not None:
-            try:
-                self._build_presentation_sections(self._presentation)
-            except Exception:
-                logger.exception("failed to refresh presentation sections")
+            self._schedule_presentation_refresh()
         self._apply_pending_capture_seek()
 
     def _report_dir(self):
@@ -2484,6 +2609,10 @@ class ReportDetailPage(QWidget):
 
     def mark_closed(self):
         self._closed = True
+        try:
+            self._sections_refresh_timer.stop()
+        except Exception:
+            pass
 
     def close(self):
         self.mark_closed()
