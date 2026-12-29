@@ -787,7 +787,13 @@ class AnalysisPage(QWidget):
             )
             unit = str(row.get("unit") or "")
             threshold = row.get("threshold")
-            if row.get("threshold_applicable") is False:
+            if (
+                row.get("status") == "not_available"
+                or row.get("baseline") is None
+                or row.get("current") is None
+            ):
+                threshold_text = "--"
+            elif row.get("baseline_zero") or row.get("threshold_applicable") is False:
                 threshold_text = i18n.translate_text("不适用")
             elif threshold is not None:
                 threshold_text = "{}%".format(format_number(threshold, 1))

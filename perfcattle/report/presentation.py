@@ -2099,10 +2099,15 @@ def compare_kpis(reports, baseline_scene) -> list[dict]:
             )
             direction = kpi_direction(metric)
             threshold = kpi_threshold(metric)
+            baseline_zero = (
+                baseline_value is not None
+                and current_value is not None
+                and abs(baseline_value) < 1e-12
+            )
             threshold_applicable = (
                 baseline_value is not None
                 and current_value is not None
-                and abs(baseline_value) >= 1e-12
+                and not baseline_zero
             )
             row = {
                 "metric": metric,
@@ -2121,6 +2126,7 @@ def compare_kpis(reports, baseline_scene) -> list[dict]:
                 "status": COMPARE_STATUS_NOT_AVAILABLE,
                 "threshold": threshold,
                 "threshold_applicable": threshold_applicable,
+                "baseline_zero": baseline_zero,
                 "direction": direction,
                 "baseline_available": not baseline_missing,
             }
@@ -2164,6 +2170,56 @@ def _hotspot_available(presentation):
     if _as_text(completeness.get("status")) == "incomplete":
         return False
     return True
+
+
+_CAPTURE_REPORT_TYPES = (
+    "gpu_frame",
+    "unity_frame",
+    "unified_frame",
+    "memory",
+)
+_STANDARD_HOTSPOT_CHANNELS = {
+    "slow_frame": "fps",
+    "jank": "jank",
+    "thermal": "thermal",
+}
+
+
+def _hotspot_key_available(presentation, kind):
+    """Whether ``kind``'s source channel was actually collected.
+
+    Performance reports need either a readable chart (``status == "ok"``) or
+    the corresponding completeness channel; capture-type reports never carry
+    fps/jank/thermal sample channels.  Missing channels must yield
+    ``not_available`` instead of being counted as zero hotspots (which would
+    look like an improvement when the baseline had hotspots).
+    """
+    if not _hotspot_available(presentation):
+        return False
+    kind = _as_text(kind)
+    channel = _STANDARD_HOTSPOT_CHANNELS.get(kind)
+    if channel is None:
+        return True
+    report_type = _as_text(presentation.get("report_type"))
+    if report_type in _CAPTURE_REPORT_TYPES:
+        return False
+    if report_type != "performance":
+        return False
+    completeness = _sub_dict(presentation.get("completeness"))
+    channels = completeness.get("channels")
+    charts = _sub_dict(presentation.get("charts"))
+    has_channel_metadata = isinstance(channels, dict) and bool(channels)
+    if has_channel_metadata or charts:
+        if isinstance(channels, dict) and bool(channels.get(channel)):
+            return True
+        chart = charts.get(channel)
+        return (
+            isinstance(chart, dict)
+            and _as_text(chart.get("status")) == "ok"
+        )
+    # Synthetic presentations without chart/channel metadata treat an explicit
+    # hotspot list as authoritative (empty list == known zero hotspots).
+    return "hotspots" in presentation
 
 
 def _hotspot_key(kind, label, source=""):
@@ -2319,11 +2375,13 @@ def _hotspot_groups_from_charts(presentation):
         return None
     groups = {}
     used_chart = False
+    rebuilt_kinds = set()
 
     fps_chart = charts.get("fps")
     if isinstance(fps_chart, dict) and fps_chart.get("status") == "ok":
         points = _chart_points(fps_chart)
         used_chart = True
+        rebuilt_kinds.add("slow_frame")
         for _name, x, y in points:
             if y < FPS_WARNING:
                 risk = "critical" if y < FPS_CRITICAL else "warning"
@@ -2344,6 +2402,7 @@ def _hotspot_groups_from_charts(presentation):
     if isinstance(jank_chart, dict) and jank_chart.get("status") == "ok":
         points = _chart_points(jank_chart)
         used_chart = True
+        rebuilt_kinds.add("jank")
         for _name, x, y in points:
             if y > 0:
                 _hotspot_group_add(
@@ -2362,6 +2421,7 @@ def _hotspot_groups_from_charts(presentation):
     if isinstance(thermal_chart, dict) and thermal_chart.get("status") == "ok":
         points = _chart_points(thermal_chart)
         used_chart = True
+        rebuilt_kinds.add("thermal")
         for name, x, y in points:
             if y >= THERMAL_WARNING:
                 label = name or "sensor"
@@ -2379,12 +2439,13 @@ def _hotspot_groups_from_charts(presentation):
                     source="thermal",
                 )
 
-    # Preserve non-standard hotspot types supplied by custom presentations.
+    # Preserve supplied hotspot types whose chart was not rebuilt (including
+    # standard kinds when only some charts are available).
     for item in _sub_list(presentation.get("hotspots")):
         if not isinstance(item, dict):
             continue
         kind = _as_text(item.get("type")) or "hotspot"
-        if kind in ("slow_frame", "jank", "thermal"):
+        if kind in rebuilt_kinds:
             continue
         label = _as_text(item.get("label"))
         source = _as_text(item.get("source"))
@@ -2550,6 +2611,7 @@ def compare_hotspots(reports, baseline_scene, top_n=None) -> list[dict]:
         )
         base_scene = scene_text
         base_available = False
+        base_presentation = {}
         base_groups = {}
     else:
         base_scene, base_report = baseline_entry
@@ -2574,55 +2636,58 @@ def compare_hotspots(reports, baseline_scene, top_n=None) -> list[dict]:
         for key in current_groups:
             if key not in keys:
                 keys.append(key)
-        if not base_available or not current_available:
-            if keys:
-                for key in keys:
-                    row = _build_hotspot_row(
-                        scene,
-                        base_scene,
-                        base_groups.get(key),
-                        current_groups.get(key),
-                        base_available,
-                        current_available,
-                    )
-                    row["key"] = key
-                    rows.append(row)
-            else:
-                row = _build_hotspot_row(
-                    scene,
-                    base_scene,
-                    None,
-                    None,
-                    base_available,
-                    current_available,
-                )
-                row["type"] = "report"
-                row["kind"] = "report"
-                row["key"] = "report"
-                row["label"] = "report"
-                row["baseline_count"] = None
-                row["count"] = None
-                row["baseline_value"] = None
-                row["value"] = None
-                row["baseline_total"] = None
-                row["total"] = None
-                row["instances"] = []
-                row["baseline_instances"] = []
-                rows.append(row)
+        if not keys and (not base_available or not current_available):
+            row = _build_hotspot_row(
+                scene,
+                base_scene,
+                None,
+                None,
+                base_available,
+                current_available,
+            )
+            row["type"] = "report"
+            row["kind"] = "report"
+            row["key"] = "report"
+            row["label"] = "report"
+            row["baseline_count"] = None
+            row["count"] = None
+            row["baseline_value"] = None
+            row["value"] = None
+            row["baseline_total"] = None
+            row["total"] = None
+            row["instances"] = []
+            row["baseline_instances"] = []
+            rows.append(row)
+            continue
+        if not keys:
             continue
 
         for key in keys:
             base_group = base_groups.get(key)
             cur_group = current_groups.get(key)
+            kind = (
+                (cur_group or base_group or {}).get("type")
+                or ("thermal" if str(key).startswith("thermal:") else key)
+            )
+            base_key_available = base_available and _hotspot_key_available(
+                base_presentation, kind
+            )
+            current_key_available = (
+                current_available
+                and _hotspot_key_available(current_presentation, kind)
+            )
             row = _build_hotspot_row(
                 scene,
                 base_scene,
                 base_group,
                 cur_group,
-                base_available,
-                current_available,
+                base_key_available,
+                current_key_available,
             )
             row["key"] = key
+            if not base_key_available or not current_key_available:
+                rows.append(row)
+                continue
             base_count = row["baseline_count"]
             cur_count = row["count"]
             count_delta = cur_count - base_count
@@ -2666,7 +2731,7 @@ def compare_hotspots(reports, baseline_scene, top_n=None) -> list[dict]:
             row["status"] = status
             if status == COMPARE_STATUS_REGRESSION:
                 count_part = (
-                    abs(count_delta) * 100.0 if count_delta else 0.0
+                    count_delta * 100.0 if count_delta > 0 else 0.0
                 )
                 value_part = (
                     abs(delta_percent)

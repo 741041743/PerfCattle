@@ -552,6 +552,143 @@ def test_compare_hotspots_top_n_prefers_regressions():
     assert top[0]["status"] == "regression"
 
 
+def test_compare_hotspots_partial_report_missing_fps_channel_is_not_available():
+    base = {
+        "scene": "base",
+        "result": {"app": "demo", "platform": "Android", "model": "normal"},
+        "logs": {
+            "cpu": {"cpuAppData": [{"x": 0, "y": 10.0}]},
+            "mem": {"memTotalData": [{"x": 0, "y": 100.0}]},
+            "fps": {
+                "fps": [
+                    {"x": float(index), "y": 20.0} for index in range(10)
+                ],
+                "jank": [],
+            },
+        },
+        "captures": [],
+    }
+    current = {
+        "scene": "new",
+        "result": {"app": "demo", "platform": "Android", "model": "normal"},
+        "logs": {
+            "cpu": {"cpuAppData": [{"x": 0, "y": 10.0}]},
+            "mem": {"memTotalData": [{"x": 0, "y": 120.0}]},
+        },
+        "captures": [],
+    }
+    rows = compare_hotspots([base, current], baseline_scene="base")
+    slow = next(row for row in rows if row["type"] == "slow_frame")
+    assert slow["status"] == "not_available"
+    assert slow["baseline_count"] == 10
+    assert slow["count"] is None
+    assert slow["current_available"] is False
+    assert slow["unavailable_side"] == "current"
+
+
+def test_compare_hotspots_capture_and_performance_mixed_is_not_available():
+    perf = {
+        "scene": "perf",
+        "result": {"app": "demo", "platform": "Android", "model": "normal"},
+        "logs": {
+            "fps": {
+                "fps": [{"x": 0.0, "y": 20.0}, {"x": 1.0, "y": 20.0}],
+                "jank": [],
+            }
+        },
+        "captures": [],
+    }
+    capture = {
+        "scene": "gpu_cap",
+        "presentation": {
+            "report_type": "gpu_frame",
+            "health": "good",
+            "completeness": {"status": "complete", "coverage": 1.0},
+            "kpis": [],
+            "charts": {},
+            "compositions": {},
+            "hotspots": [],
+            "evidence": [],
+            "recommendations": [],
+            "summary": "",
+        },
+    }
+    rows = compare_hotspots([perf, capture], baseline_scene="perf")
+    slow = next(row for row in rows if row["type"] == "slow_frame")
+    assert slow["status"] == "not_available"
+    assert slow["baseline_count"] == 2
+    assert slow["count"] is None
+    assert slow["current_available"] is False
+
+
+def test_compare_hotspots_score_does_not_reward_count_improvement():
+    base = report(
+        "base",
+        hotspots=[
+            _hotspot("thermal", 49, label="CPU") for _ in range(5)
+        ],
+    )
+    new = report(
+        "new",
+        hotspots=[
+            _hotspot("thermal", 55, label="CPU", risk="critical")
+        ],
+    )
+    rows = compare_hotspots([base, new], baseline_scene="base")
+    row = next(row for row in rows if row["type"] == "thermal")
+    assert row["count_delta"] == -4
+    assert row["status"] == "regression"
+    assert row["score"] == pytest.approx(37.24, abs=0.05)
+
+
+def test_compare_hotspots_partial_charts_keep_unrebuilt_standard_hotspots():
+    base = report(
+        "base",
+        hotspots=[
+            _hotspot("slow_frame", 25),
+        ],
+    )
+    new = {
+        "scene": "new",
+        "presentation": {
+            "report_type": "performance",
+            "completeness": {
+                "status": "complete",
+                "channels": {"fps": True, "jank": True, "thermal": False},
+            },
+            "kpis": [],
+            "charts": {
+                "fps": {"status": "not_collected", "series": []},
+                "jank": {
+                    "status": "ok",
+                    "series": [
+                        {
+                            "name": "Jank",
+                            "points": [{"x": 0.0, "y": 2.0}],
+                        }
+                    ],
+                },
+                "thermal": {"status": "not_collected", "series": []},
+            },
+            "hotspots": [
+                {
+                    "type": "slow_frame",
+                    "label": "低帧率帧",
+                    "value": 20,
+                    "time": 1.0,
+                    "risk": "warning",
+                    "unit": "fps",
+                }
+            ],
+        },
+    }
+    rows = compare_hotspots([base, new], baseline_scene="base")
+    slow = next(row for row in rows if row["type"] == "slow_frame")
+    assert slow["count"] == 1
+    assert slow["value"] == 20
+    assert slow["status"] == "regression"
+
+
 # ------------------------------------------------------------- compare page
 
 
@@ -1009,6 +1146,172 @@ def test_compare_page_diff_hint_translates_item_count():
         assert "Baseline" in page.diff_cards_hint.text()
     finally:
         i18n.set_language("cn")
+        page.close()
+
+
+def test_compare_page_hotspot_table_shows_not_available_rows():
+    service = FakeReportService()
+    base_logs = _logs(fps=20.0, jank=0.0, mem=100.0, cpu=20.0)
+    base_logs["fps"]["fps"] = [
+        {"x": float(index), "y": 20.0} for index in range(10)
+    ]
+    partial_logs = {
+        "cpu": {"cpuAppData": [{"x": 0.0, "y": 20.0}]},
+        "mem": {"memTotalData": [{"x": 0.0, "y": 100.0}]},
+    }
+    service.documents["scene_a"] = _report_data("scene_a", base_logs)
+    service.documents["scene_b"] = _report_data("scene_b", partial_logs)
+    page = ComparePage(service)
+    try:
+        page.compare(["scene_a", "scene_b"])
+        assert _wait_until(lambda: page.hotspot_table.rowCount() > 0)
+        assert page.hotspot_table.rowCount() == len(page.hotspot_display_rows)
+        assert all(
+            row.get("status") == "not_available"
+            for row in page.not_available_hotspot_rows
+        )
+        status_cells = [
+            page.hotspot_table.item(row, 5).text()
+            for row in range(page.hotspot_table.rowCount())
+        ]
+        assert "未采集" in status_cells
+        assert "报告未采集/不完整" in page.hotspot_summary_label.text()
+        assert "暂无回归热点" not in page.hotspot_summary_label.text()
+    finally:
+        page.close()
+
+
+def test_compare_page_hotspot_table_maps_report_level_rows():
+    service = FakeReportService()
+    healthy_logs = _logs(fps=60.0, jank=0.0, mem=100.0, cpu=20.0)
+    service.documents["scene_a"] = _report_data("scene_a", healthy_logs)
+    incomplete = _report_data("scene_b", {})
+    incomplete.presentation = {
+        "report_type": "incomplete",
+        "health": "incomplete",
+        "completeness": {"status": "incomplete"},
+        "kpis": [],
+        "charts": {},
+        "compositions": {},
+        "hotspots": [],
+        "evidence": [],
+        "recommendations": [],
+        "summary": "",
+    }
+    service.documents["scene_b"] = incomplete
+    page = ComparePage(service)
+    try:
+        page.compare(["scene_a", "scene_b"])
+        assert _wait_until(lambda: page.hotspot_table.rowCount() > 0)
+        assert any(
+            row.get("type") == "report"
+            and row.get("status") == "not_available"
+            for row in page.hotspot_rows
+        )
+        type_cells = [
+            page.hotspot_table.item(row, 1).text()
+            for row in range(page.hotspot_table.rowCount())
+        ]
+        assert "报告状态" in type_cells
+        label_cells = [
+            page.hotspot_table.item(row, 2).text()
+            for row in range(page.hotspot_table.rowCount())
+        ]
+        assert "报告状态" in label_cells
+        assert "报告未采集/不完整" in page.hotspot_summary_label.text()
+    finally:
+        page.close()
+
+
+def test_compare_page_missing_value_threshold_is_not_applicable_text():
+    service = FakeReportService()
+    service.documents["scene_a"] = _presentation_report(
+        "scene_a",
+        [
+            {
+                "key": "memory_peak",
+                "label": "内存峰值",
+                "value": 100,
+                "unit": "MB",
+                "status": "ok",
+            }
+        ],
+    )
+    service.documents["scene_b"] = _presentation_report(
+        "scene_b",
+        [
+            {
+                "key": "memory_peak",
+                "label": "内存峰值",
+                "value": None,
+                "unit": "MB",
+                "status": "not_collected",
+            }
+        ],
+    )
+    page = ComparePage(service)
+    try:
+        page.compare(["scene_a", "scene_b"])
+        assert _wait_until(lambda: page.diff_table.rowCount() == 1)
+        assert page.diff_table.item(0, 6).text() == "未采集"
+        threshold = page.diff_table.item(0, 7).text()
+        assert threshold in ("--", "未采集")
+        assert threshold != "不适用"
+    finally:
+        page.close()
+
+
+def test_compare_page_caches_comparison_by_reports_and_baseline(monkeypatch):
+    import perfcattle.desktop.pages.compare_page as compare_page_module
+
+    calls = {"kpi": 0, "hotspot": 0}
+    original_kpi = compare_page_module.compare_kpis
+    original_hotspot = compare_page_module.compare_hotspots
+
+    def tracked_kpi(*args, **kwargs):
+        calls["kpi"] += 1
+        return original_kpi(*args, **kwargs)
+
+    def tracked_hotspot(*args, **kwargs):
+        calls["hotspot"] += 1
+        return original_hotspot(*args, **kwargs)
+
+    monkeypatch.setattr(compare_page_module, "compare_kpis", tracked_kpi)
+    monkeypatch.setattr(
+        compare_page_module, "compare_hotspots", tracked_hotspot
+    )
+    service = FakeReportService()
+    service.documents["scene_a"] = _report_data(
+        "scene_a", _logs(fps=60.0, mem=100.0)
+    )
+    service.documents["scene_b"] = _report_data(
+        "scene_b", _logs(fps=50.0, mem=120.0)
+    )
+    page = ComparePage(service)
+    try:
+        page.compare(["scene_a", "scene_b"])
+        assert _wait_until(lambda: page.diff_table.rowCount() > 0)
+        assert calls == {"kpi": 1, "hotspot": 1}
+
+        index = page.metric_combo.findData("fps")
+        assert index >= 0
+        page.metric_combo.setCurrentIndex(index)
+        assert calls == {"kpi": 1, "hotspot": 1}
+
+        page.retranslate()
+        assert calls == {"kpi": 1, "hotspot": 1}
+
+        index = page.baseline_combo.findData("scene_b")
+        assert index >= 0
+        page.baseline_combo.setCurrentIndex(index)
+        assert _wait_until(lambda: page.baseline_scene() == "scene_b")
+        assert calls == {"kpi": 2, "hotspot": 2}
+
+        index = page.baseline_combo.findData("scene_a")
+        page.baseline_combo.setCurrentIndex(index)
+        assert _wait_until(lambda: page.baseline_scene() == "scene_a")
+        assert calls == {"kpi": 2, "hotspot": 2}
+    finally:
         page.close()
 
 

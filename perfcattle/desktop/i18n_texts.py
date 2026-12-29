@@ -22,6 +22,8 @@ TEXTS = {
     "分数": "Score",
     "暂无差异数据": "No diff data",
     "暂无回归热点": "No regression hotspots",
+    "报告未采集/不完整": "Report not collected / incomplete",
+    "报告状态": "Report Status",
     "对比后显示 KPI 差异": "Compare reports to show KPI differences",
     "PK 对比": "PK Comparison",
     "目标 1": "Target 1",

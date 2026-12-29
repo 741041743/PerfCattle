@@ -64,6 +64,7 @@ _HOTSPOT_TYPE_LABELS = {
     "slow_frame": "低帧率帧",
     "jank": "Jank",
     "thermal": "温度",
+    "report": "报告状态",
     "memory_growth": "内存增长",
     "memory": "内存",
     "gpu": "GPU",
@@ -167,8 +168,11 @@ class ComparePage(QWidget):
         self.kpi_diff_rows = []
         self.hotspot_rows = []
         self.regression_hotspot_rows = []
+        self.not_available_hotspot_rows = []
+        self.hotspot_display_rows = []
         self.kpi_diff_cards = []
         self.diff_cards = []
+        self._comparison_cache = {}
         self.HOTSPOT_TOP_N = 10
         self.DIFF_CARD_LIMIT = 12
 
@@ -784,6 +788,7 @@ class ComparePage(QWidget):
         self._compare_scenes = list(scenes)
         self._reports = valid_reports
         self._errors = errors
+        self._comparison_cache = {}
         for scene in scenes:
             message = errors.get(scene)
             if message:
@@ -943,26 +948,48 @@ class ComparePage(QWidget):
             self.kpi_diff_rows = []
             self.hotspot_rows = []
             self.regression_hotspot_rows = []
+            self.not_available_hotspot_rows = []
+            self.hotspot_display_rows = []
             self._render_diff_cards([])
             self._render_diff_table([])
             self._render_hotspot_table([])
             return
         entries = self._comparison_entries()
-        # Both the 2-report PK flow and the 2-8 report flow use these same
-        # pure comparison functions; no separate diff algorithm is kept here.
-        self.diff_rows = compare_kpis(entries, baseline)
+        cache_key = (
+            tuple((scene, id(report)) for scene, report in entries),
+            baseline,
+        )
+        cached = self._comparison_cache.get(cache_key)
+        if cached is None:
+            # Both the 2-report PK flow and the 2-8 report flow use these same
+            # pure comparison functions; no separate diff algorithm is kept
+            # here.  Results are cached per (reports, baseline) so metric
+            # switches and retranslate only redraw without rescanning series.
+            diff_rows = compare_kpis(entries, baseline)
+            hotspot_rows = compare_hotspots(entries, baseline)
+            cached = (diff_rows, hotspot_rows)
+            self._comparison_cache[cache_key] = cached
+        diff_rows, hotspot_rows = cached
+        self.diff_rows = diff_rows
         self.kpi_diff_rows = self.diff_rows
-        self.hotspot_rows = compare_hotspots(entries, baseline)
+        self.hotspot_rows = hotspot_rows
         self.regression_hotspot_rows = [
             row
             for row in self.hotspot_rows
             if row.get("status") == "regression"
         ]
+        self.not_available_hotspot_rows = [
+            row
+            for row in self.hotspot_rows
+            if row.get("status") == "not_available"
+        ]
+        self.hotspot_display_rows = (
+            self.regression_hotspot_rows[: self.HOTSPOT_TOP_N]
+            + self.not_available_hotspot_rows[: self.HOTSPOT_TOP_N]
+        )
         self._render_diff_cards(self.diff_rows)
         self._render_diff_table(self.diff_rows)
-        self._render_hotspot_table(
-            self.regression_hotspot_rows[: self.HOTSPOT_TOP_N]
-        )
+        self._render_hotspot_table(self.hotspot_display_rows)
 
     def _clear_cards_layout(self):
         while self.diff_cards_layout.count():
@@ -1067,7 +1094,13 @@ class ComparePage(QWidget):
                 row.get("status"), str(row.get("status") or "")
             )
             threshold = row.get("threshold")
-            if row.get("threshold_applicable") is False:
+            if (
+                row.get("status") == "not_available"
+                or row.get("baseline") is None
+                or row.get("current") is None
+            ):
+                threshold_text = "--"
+            elif row.get("baseline_zero") or row.get("threshold_applicable") is False:
                 threshold_text = i18n.translate_text("不适用")
             elif threshold is not None:
                 threshold_text = "{}%".format(format_number(threshold, 1))
@@ -1094,13 +1127,24 @@ class ComparePage(QWidget):
 
     def _render_hotspot_table(self, rows):
         self.hotspot_table.setRowCount(len(rows))
-        self.hotspot_summary_label.setText(
-            i18n.translate_text(
-                "暂无回归热点"
-                if not rows
-                else "回归热点 TopN ({})".format(len(rows))
-            )
+        regression_count = sum(
+            1 for row in rows if row.get("status") == "regression"
         )
+        not_available_count = sum(
+            1 for row in rows if row.get("status") == "not_available"
+        )
+        summary_parts = []
+        if regression_count:
+            summary_parts.append(
+                i18n.translate_text(
+                    "回归热点 TopN ({})".format(regression_count)
+                )
+            )
+        if not_available_count:
+            summary_parts.append(i18n.translate_text("报告未采集/不完整"))
+        if not summary_parts:
+            summary_parts.append(i18n.translate_text("暂无回归热点"))
+        self.hotspot_summary_label.setText(" · ".join(summary_parts))
         for row_index, row in enumerate(rows):
             kind = str(row.get("type") or "")
             type_label = _HOTSPOT_TYPE_LABELS.get(kind, kind)
@@ -1121,10 +1165,15 @@ class ComparePage(QWidget):
                 row.get("unit"),
                 row.get("status"),
             )
+            label_source = (
+                _HOTSPOT_TYPE_LABELS.get(kind, kind)
+                if kind == "report"
+                else str(row.get("label") or _HOTSPOT_TYPE_LABELS.get(kind, kind))
+            )
             values = [
                 str(row.get("scene") or ""),
                 i18n.translate_text(type_label),
-                i18n.translate_text(str(row.get("label") or kind)),
+                i18n.translate_text(label_source),
                 baseline_text,
                 current_text,
                 i18n.translate_text(status_source),
