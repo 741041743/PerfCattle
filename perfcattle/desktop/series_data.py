@@ -482,6 +482,36 @@ def format_measurement(value, unit="", decimals=4):
     return "{} {}".format(text, unit)
 
 
+def format_compare_value(value, unit=""):
+    """Format a KPI value for comparison views using unit-aware rules.
+
+    ``ratio`` values use :func:`format_measurement` percentage output so the
+    compare page and PK table show the same ``80%`` representation.
+    """
+    return format_measurement(value, unit)
+
+
+def format_compare_delta(delta, unit=""):
+    """Format a signed KPI delta; ``ratio`` deltas become percentage points."""
+    number = _as_float(delta)
+    if number is None:
+        return None
+    unit = str(unit or "").strip()
+    if unit == "ratio":
+        number = number * 100.0
+        unit = "%"
+    text = format_number(abs(number), 2)
+    if text == "--":
+        return None
+    sign = "+" if number > 0 else ("-" if number < 0 else "")
+    text = "{}{}".format(sign, text)
+    if not unit:
+        return text
+    if unit in ("%", "°C", "x"):
+        return "{}{}".format(text, unit)
+    return "{} {}".format(text, unit)
+
+
 def _memory_log_values(logs):
     detail = _mapping_of(
         _mapping_of(_mapping_of(logs).get("mem_detail")).get("memory_detail")

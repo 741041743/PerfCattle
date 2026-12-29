@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from dataclasses import asdict
 
 from logzero import logger
 from PySide6.QtCore import QThreadPool, Qt, Signal
@@ -28,6 +29,8 @@ from perfcattle.desktop.model_utils import field as _field, format_size as _fmt_
 from perfcattle.desktop.series_data import (
     METRIC_SPECS,
     extract_metric,
+    format_compare_delta,
+    format_compare_value,
     format_number,
     log_tree,
     metric_spec,
@@ -44,9 +47,10 @@ from perfcattle.desktop.widgets.charts import LineChartWidget
 from perfcattle.desktop.widgets.log_panel import LogPanel
 from perfcattle.desktop.workers import ServiceWorker, format_exception
 from perfcattle.report.captures import capture_path, frame_summary
-from perfcattle.report.presentation import compare_kpis
+from perfcattle.report.presentation import build_presentation, compare_kpis
 
 _KIND_TITLES = {"frame": "帧调试器", "memory": "内存快照", "other": "其他"}
+_PK_MODELS = {"pk", "2-devices", "2-app"}
 _PK_STATUS_LABELS = {
     "improvement": "改善",
     "regression": "退化",
@@ -120,12 +124,52 @@ def _pk_logs_points(report, logs, filename):
     return _parse_pk_log(candidate)
 
 
+def _pk_source_exists(report, logs, filename):
+    stem = filename[:-4] if filename.endswith(".log") else filename
+    if isinstance(logs, dict):
+        for key in (stem, filename):
+            value = logs.get(key)
+            if isinstance(value, dict):
+                value = value.get("points") or value.get("data")
+            if value:
+                return True
+    path = str(_field(report, "path", "") or "")
+    if not path:
+        return False
+    candidate = os.path.join(path, filename)
+    if os.path.isfile(candidate):
+        return True
+    scene_name = str(_field(report, "scene", "") or "")
+    if scene_name and os.path.basename(os.path.normpath(path)) != scene_name:
+        return os.path.isfile(os.path.join(path, scene_name, filename))
+    return False
+
+
+def _has_pk_pairs(report, logs):
+    """Detect PK reports by their paired target log files."""
+    pairs = (
+        ("cpu_app1.log", "cpu_app2.log"),
+        ("mem1.log", "mem2.log"),
+        ("fps1.log", "fps2.log"),
+        ("network1.log", "network2.log"),
+        ("file_read1.log", "file_read2.log"),
+    )
+    for left, right in pairs:
+        if _pk_source_exists(report, logs, left) and _pk_source_exists(
+            report, logs, right
+        ):
+            return True
+    return False
+
+
 def _pk_target_reports(report):
     """Build two synthetic target reports from a PK-mode report.
 
-    The desktop PK report stores ``cpu_app1.log``/``cpu_app2.log`` and similar
-    pairs.  Both targets are mapped onto the normal report presentation model
-    so the shared :func:`compare_kpis` function produces the diff table.
+    Real archived PK reports use ``model`` values ``"2-devices"`` and
+    ``"2-app"`` (plus historical ``"pk"``); paired target log files are also
+    accepted as a fallback when the model metadata is missing/unknown.  Both
+    targets are mapped onto the normal report presentation model so the
+    shared :func:`compare_kpis` function produces the diff table.
     """
     result = _field(report, "result", {}) or {}
     metadata = _field(report, "metadata", {}) or {}
@@ -133,19 +177,29 @@ def _pk_target_reports(report):
         result = {}
     if not isinstance(metadata, dict):
         metadata = {}
-    model = str(result.get("model") or metadata.get("model") or "").lower()
-    if model != "pk":
-        return None
+    model = str(result.get("model") or metadata.get("model") or "").strip().lower()
     logs = _field(report, "logs", {}) or {}
     if not isinstance(logs, dict):
         logs = {}
+    if model in _PK_MODELS:
+        is_pk = True
+    else:
+        is_pk = _has_pk_pairs(report, logs)
+    if not is_pk:
+        return None
+    if model == "2-devices":
+        labels = ("设备 1", "设备 2")
+    elif model == "2-app":
+        labels = ("应用 1", "应用 2")
+    else:
+        labels = ("目标 1", "目标 2")
 
     def points(filename):
         return _pk_logs_points(report, logs, filename)
 
     targets = []
     any_data = False
-    for index, label in ((1, "目标 1"), (2, "目标 2")):
+    for index, label in zip((1, 2), labels):
         target_logs = {}
         cpu = points("cpu_app{}.log".format(index))
         if cpu:
@@ -197,12 +251,42 @@ def _pk_target_reports(report):
     return targets
 
 
-def _format_pk_value(value):
-    if value is None:
-        return i18n.translate_text("未采集")
-    text = format_number(value, 2)
-    return i18n.translate_text("未采集") if text == "--" else text
+def _build_pk_comparison(report):
+    """Build PK presentations and diff rows off the GUI thread."""
+    targets = _pk_target_reports(report)
+    if not targets or len(targets) < 2:
+        return None
+    for target in targets:
+        try:
+            target["presentation"] = asdict(build_presentation(target))
+        except Exception as exc:
+            logger.warning("build PK target presentation failed: %s", exc)
+            target["presentation"] = {}
+    try:
+        rows = compare_kpis(
+            targets, baseline_scene=targets[0].get("scene")
+        )
+    except Exception as exc:
+        logger.warning("compare PK targets failed: %s", exc)
+        return None
+    return {
+        "baseline_scene": targets[0].get("scene") or "",
+        "rows": rows,
+    }
 
+
+def _format_pk_value(value, unit=""):
+    text = format_compare_value(value, unit)
+    if text is None:
+        return i18n.translate_text("未采集")
+    return text
+
+
+def _format_pk_delta(value, unit=""):
+    text = format_compare_delta(value, unit)
+    if text is None:
+        return i18n.translate_text("未采集")
+    return text
 
 
 def _capture_overview(report):
@@ -270,7 +354,7 @@ class AnalysisPage(QWidget):
         self.stats = {}
         self._pending_scene = None
         self.pk_rows = []
-        self._pk_reports = None
+        self._pk_comparison = None
 
         self._build_ui()
         self._connect_controls()
@@ -623,8 +707,8 @@ class AnalysisPage(QWidget):
             try:
                 report = service.load_report(scene)
                 overview = _capture_overview(report)
-                pk_reports = _pk_target_reports(report)
-                return token, True, (report, overview, pk_reports)
+                pk_comparison = _build_pk_comparison(report)
+                return token, True, (report, overview, pk_comparison)
             except Exception as exc:
                 return token, False, format_exception(exc)
 
@@ -644,10 +728,10 @@ class AnalysisPage(QWidget):
             self._clear_report_view()
             return
         report, overview = payload[0], payload[1]
-        pk_reports = payload[2] if len(payload) > 2 else None
-        self._apply_report(report, overview, pk_reports)
+        pk_comparison = payload[2] if len(payload) > 2 else None
+        self._apply_report(report, overview, pk_comparison)
 
-    def _apply_report(self, report, overview, pk_reports=None):
+    def _apply_report(self, report, overview, pk_comparison=None):
         self.current_report = report
         self.current_overview = list(overview or [])
         scene = str(_field(report, "scene", "") or "")
@@ -674,30 +758,26 @@ class AnalysisPage(QWidget):
         self._set_status("已加载报告: {}".format(scene))
         self.reportLoaded.emit(scene)
         self.render_metric()
-        self._render_pk_comparison(pk_reports)
+        self._render_pk_comparison(pk_comparison)
 
-    def _render_pk_comparison(self, pk_reports):
-        self._pk_reports = pk_reports
+    def _render_pk_comparison(self, pk_comparison):
+        self._pk_comparison = pk_comparison
         self.pk_rows = []
         self.pk_diff_table.setRowCount(0)
-        if not pk_reports or len(pk_reports) < 2:
+        if not isinstance(pk_comparison, dict):
             self.pk_summary_label.setText("")
             self.pk_section.setVisible(False)
             return
-        rows = compare_kpis(
-            pk_reports, baseline_scene=pk_reports[0].get("scene")
-        )
-        rows = [
-            row
-            for row in rows
-            if row.get("baseline") is not None or row.get("current") is not None
-        ]
+        rows = list(pk_comparison.get("rows") or [])
+        baseline_scene = pk_comparison.get("baseline_scene") or ""
         self.pk_rows = rows
         self.pk_summary_label.setText(
-            i18n.translate_text(
-                "基线: {} · {} 项".format(
-                    pk_reports[0].get("scene") or "", len(rows)
-                )
+            "{}{}{} · {} {}".format(
+                i18n.translate_text("基线"),
+                ": ",
+                i18n.translate_text(str(baseline_scene)),
+                len(rows),
+                i18n.translate_text("项"),
             )
         )
         self.pk_diff_table.setRowCount(len(rows))
@@ -706,11 +786,13 @@ class AnalysisPage(QWidget):
                 str(row.get("label") or row.get("metric") or "")
             )
             unit = str(row.get("unit") or "")
-            if unit:
-                label = "{} ({})".format(
-                    label, "%" if unit == "ratio" else unit
-                )
             threshold = row.get("threshold")
+            if row.get("threshold_applicable") is False:
+                threshold_text = i18n.translate_text("不适用")
+            elif threshold is not None:
+                threshold_text = "{}%".format(format_number(threshold, 1))
+            else:
+                threshold_text = "--"
             delta = row.get("delta")
             percent = row.get("delta_percent")
             status_source = _PK_STATUS_LABELS.get(
@@ -718,22 +800,17 @@ class AnalysisPage(QWidget):
             )
             values = [
                 label,
-                _format_pk_value(row.get("baseline")),
-                _format_pk_value(row.get("current")),
-                i18n.translate_text("未采集")
-                if delta is None
-                else "{}{}".format(
-                    "+" if float(delta) > 0 else ("-" if float(delta) < 0 else ""),
-                    format_number(abs(float(delta)), 2),
-                ),
-                "--" if percent is None else "{}{}%".format(
+                _format_pk_value(row.get("baseline"), unit),
+                _format_pk_value(row.get("current"), unit),
+                _format_pk_delta(delta, unit),
+                "--"
+                if percent is None
+                else "{}{}%".format(
                     "+" if float(percent) > 0 else "",
                     format_number(percent, 2),
                 ),
                 i18n.translate_text(status_source),
-                "--"
-                if threshold is None
-                else "{}%".format(format_number(threshold, 1)),
+                threshold_text,
             ]
             for column, value in enumerate(values):
                 self.pk_diff_table.setItem(
@@ -799,8 +876,8 @@ class AnalysisPage(QWidget):
     def retranslate(self):
         if self.current_report is not None:
             self.render_metric()
-        if self._pk_reports:
-            self._render_pk_comparison(self._pk_reports)
+        if self._pk_comparison:
+            self._render_pk_comparison(self._pk_comparison)
 
     def render_metric(self):
         key = self.current_metric_key()

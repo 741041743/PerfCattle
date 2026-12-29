@@ -26,7 +26,8 @@ from perfcattle.desktop.model_utils import field as _field
 from perfcattle.desktop.series_data import (
     METRIC_SPECS,
     extract_metric,
-    format_measurement,
+    format_compare_delta,
+    format_compare_value,
     format_number,
     metric_spec,
     metric_title,
@@ -656,6 +657,7 @@ class ComparePage(QWidget):
             return False
         index = self.baseline_combo.findData(scene)
         if index < 0:
+            self._log("[错误] 基线报告不存在: {}".format(scene))
             return False
         if index == self.baseline_combo.currentIndex():
             self._render_comparison()
@@ -704,6 +706,7 @@ class ComparePage(QWidget):
                 cleaned.append(text)
         if len(cleaned) < 2 or len(cleaned) > 8:
             message = "请选择 2-8 个报告进行对比"
+            self._pending_baseline = None
             self._set_status(message)
             self._log("[错误] {}".format(message))
             return
@@ -736,15 +739,18 @@ class ComparePage(QWidget):
 
         worker = self._run_worker(task, on_result=self._on_compare_result)
         if worker is None:
+            self._pending_baseline = None
             self._set_status("服务已关闭")
 
     def _on_compare_result(self, outcome):
         if self._closed:
+            self._pending_baseline = None
             return
         token, ok, payload = outcome
         if token != self._compare_token:
             return
         if not ok:
+            self._pending_baseline = None
             self._set_status("对比失败")
             self._log("[错误] 对比失败: {}".format(payload))
             return
@@ -788,6 +794,8 @@ class ComparePage(QWidget):
         valid_scenes = [scene for scene in scenes if scene in self._reports]
         preferred = self._pending_baseline
         self._pending_baseline = None
+        if preferred and preferred not in valid_scenes:
+            self._log("[错误] 基线报告不存在: {}".format(preferred))
         self._populate_baseline_combo(valid_scenes, preferred=preferred)
         self._update_comparable()
         self._render_compare()
@@ -908,27 +916,16 @@ class ComparePage(QWidget):
         return entries
 
     def _format_kpi_value(self, value, unit=""):
-        if value is None:
-            return i18n.translate_text("未采集")
-        text = format_measurement(value, unit)
+        text = format_compare_value(value, unit)
         if text is None:
             return i18n.translate_text("未采集")
         return text
 
     def _format_delta_value(self, value, unit=""):
-        if value is None:
+        text = format_compare_delta(value, unit)
+        if text is None:
             return i18n.translate_text("未采集")
-        number = format_number(abs(float(value)), 2)
-        if number == "--":
-            return i18n.translate_text("未采集")
-        sign = "+" if float(value) > 0 else ("-" if float(value) < 0 else "")
-        text = "{}{}".format(sign, number)
-        unit = str(unit or "")
-        if not unit:
-            return text
-        if unit in ("%", "°C", "x"):
-            return "{}{}".format(text, unit)
-        return "{} {}".format(text, unit)
+        return text
 
     def _format_percent(self, value):
         if value is None:
@@ -938,23 +935,6 @@ class ComparePage(QWidget):
             return "--"
         sign = "+" if float(value) > 0 else ""
         return "{}{}%".format(sign, number)
-
-    def _format_kpi_number(self, value):
-        if value is None:
-            return i18n.translate_text("未采集")
-        text = format_number(value, 2)
-        if text == "--":
-            return i18n.translate_text("未采集")
-        return text
-
-    def _format_delta_number(self, value):
-        if value is None:
-            return i18n.translate_text("未采集")
-        text = format_number(abs(float(value)), 2)
-        if text == "--":
-            return i18n.translate_text("未采集")
-        sign = "+" if float(value) > 0 else ("-" if float(value) < 0 else "")
-        return "{}{}".format(sign, text)
 
     def _render_comparison(self):
         baseline = self.baseline_scene()
@@ -1073,10 +1053,12 @@ class ComparePage(QWidget):
         self.diff_cards_layout.addStretch(1)
         self.kpi_diff_cards = cards
         self.diff_cards = cards
-        hint = "{} 项".format(len(rows))
+        hint = "{} {}".format(len(rows), i18n.translate_text("项"))
         if baseline_text:
-            hint = "{} · {}".format(baseline_text, hint)
-        self.diff_cards_hint.setText(i18n.translate_text(hint))
+            hint = "{} {} · {}".format(
+                i18n.translate_text("基线"), baseline_text, hint
+            )
+        self.diff_cards_hint.setText(hint)
 
     def _render_diff_table(self, rows):
         self.diff_table.setRowCount(len(rows))
@@ -1085,24 +1067,21 @@ class ComparePage(QWidget):
                 row.get("status"), str(row.get("status") or "")
             )
             threshold = row.get("threshold")
-            threshold_text = (
-                "{}%".format(format_number(threshold, 1))
-                if threshold is not None
-                else "--"
-            )
+            if row.get("threshold_applicable") is False:
+                threshold_text = i18n.translate_text("不适用")
+            elif threshold is not None:
+                threshold_text = "{}%".format(format_number(threshold, 1))
+            else:
+                threshold_text = "--"
             label = i18n.translate_text(
                 str(row.get("label") or row.get("metric") or "")
             )
-            unit = str(row.get("unit") or "")
-            if unit:
-                unit_text = "%" if unit == "ratio" else unit
-                label = "{} ({})".format(label, unit_text)
             values = [
                 str(row.get("scene") or ""),
                 label,
-                self._format_kpi_number(row.get("baseline")),
-                self._format_kpi_number(row.get("current")),
-                self._format_delta_number(row.get("delta")),
+                self._format_kpi_value(row.get("baseline"), row.get("unit")),
+                self._format_kpi_value(row.get("current"), row.get("unit")),
+                self._format_delta_value(row.get("delta"), row.get("unit")),
                 self._format_percent(row.get("delta_percent")),
                 i18n.translate_text(status_source),
                 threshold_text,
@@ -1181,6 +1160,7 @@ class ComparePage(QWidget):
 
     def mark_closed(self):
         self._closed = True
+        self._pending_baseline = None
 
     def close(self):
         self.mark_closed()

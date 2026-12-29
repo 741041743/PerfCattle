@@ -10,6 +10,8 @@ from __future__ import annotations
 import math
 from dataclasses import asdict, dataclass, is_dataclass
 
+from logzero import logger
+
 from perfcattle.report.metric_catalog import (
     DEFAULT_COMPARE_THRESHOLD,
     KPI_COMPARE_RULES,
@@ -1040,6 +1042,32 @@ def _performance_metrics(series):
                 thermal_peak = value
                 thermal_source = sensor
     thermal_peak = _finite(thermal_peak)
+    up_total = (
+        _safe_sum(_values(series["flow_up"]))
+        if series["flow_up"]
+        else None
+    )
+    down_total = (
+        _safe_sum(_values(series["flow_down"]))
+        if series["flow_down"]
+        else None
+    )
+    network_total = None
+    if up_total is not None or down_total is not None:
+        network_total = (up_total or 0.0) + (down_total or 0.0)
+    read_total = (
+        _safe_sum(_values(series["io_read"]))
+        if series["io_read"]
+        else None
+    )
+    write_total = (
+        _safe_sum(_values(series["io_write"]))
+        if series["io_write"]
+        else None
+    )
+    file_io_total = None
+    if read_total is not None or write_total is not None:
+        file_io_total = (read_total or 0.0) + (write_total or 0.0)
     return {
         "fps": fps_stats,
         "fps_slow_count": slow_count,
@@ -1056,6 +1084,12 @@ def _performance_metrics(series):
         "memory_growth": memory_growth,
         "thermal_peak": thermal_peak,
         "thermal_source": thermal_source,
+        "network_total": _round(network_total / 1024.0)
+        if network_total is not None
+        else None,
+        "file_io_total": _round(file_io_total / 1024.0)
+        if file_io_total is not None
+        else None,
     }
 
 
@@ -1122,6 +1156,8 @@ def _performance_kpis(metrics, completeness):
             "thermal_peak", "温度峰值", _round(metrics["thermal_peak"]), "°C",
             thermal_detail,
         ),
+        _kpi("network_total", "网络流量", metrics["network_total"], "MB"),
+        _kpi("file_io_total", "文件 IO", metrics["file_io_total"], "MB"),
     ]
 
 
@@ -1797,7 +1833,7 @@ def _compare_scene(report, fallback=""):
 
 
 def _compare_entries(reports):
-    """Normalise report inputs into ``[(scene, report), ...]``."""
+    """Normalise report inputs into deduplicated ``[(scene, report), ...]``."""
     if reports is None or isinstance(reports, (str, bytes)):
         return []
     if isinstance(reports, dict):
@@ -1812,22 +1848,36 @@ def _compare_entries(reports):
             "report_type",
         }
         if any(key in reports for key in report_keys):
-            return [(_compare_scene(reports), reports)]
-        return [(str(scene), report) for scene, report in reports.items()]
-    try:
-        items = list(reports)
-    except TypeError:
-        return []
-    entries = []
-    for index, item in enumerate(items):
-        if (
-            isinstance(item, (tuple, list))
-            and len(item) == 2
-            and isinstance(item[0], str)
-        ):
-            entries.append((str(item[0]), item[1]))
+            raw_entries = [(_compare_scene(reports), reports)]
         else:
-            entries.append((_compare_scene(item, str(index)), item))
+            raw_entries = [
+                (str(scene), report) for scene, report in reports.items()
+            ]
+    else:
+        try:
+            items = list(reports)
+        except TypeError:
+            return []
+        raw_entries = []
+        for index, item in enumerate(items):
+            if (
+                isinstance(item, (tuple, list))
+                and len(item) == 2
+                and isinstance(item[0], str)
+            ):
+                raw_entries.append((str(item[0]), item[1]))
+            else:
+                raw_entries.append(
+                    (_compare_scene(item, str(index)), item)
+                )
+    entries = []
+    seen = set()
+    for scene, report in raw_entries:
+        if scene in seen:
+            logger.warning("compare: duplicate scene ignored: %s", scene)
+            continue
+        seen.add(scene)
+        entries.append((scene, report))
     return entries
 
 
@@ -1998,10 +2048,12 @@ def compare_kpis(reports, baseline_scene) -> list[dict]:
     Returns one row per ``(current scene, metric)`` with ``baseline``,
     ``current``, ``delta``, ``delta_percent``, ``status`` and ``threshold``.
     Missing data (either side is ``None``/not collected) yields
-    ``status="not_available"`` and never fabricates a zero.  Directions come
-    from :mod:`perfcattle.report.metric_catalog`: FPS/coverage prefer higher
-    values while CPU/GPU/Render time, memory, temperature and Jank prefer lower
-    values.
+    ``status="not_available"`` and never fabricates a zero.  A missing
+    baseline scene is reported explicitly as ``not_available`` rows instead of
+    silently returning an empty list.  Directions come from
+    :mod:`perfcattle.report.metric_catalog`: FPS/coverage prefer higher values
+    while CPU/GPU/Render time, memory, temperature, network, file IO and Jank
+    prefer lower values.
     """
     entries = _compare_entries(reports)
     if not entries:
@@ -2012,14 +2064,22 @@ def compare_kpis(reports, baseline_scene) -> list[dict]:
     baseline_entry = next(
         (entry for entry in entries if entry[0] == scene_text), None
     )
-    if baseline_entry is None:
-        return []
-    base_scene, base_report = baseline_entry
-    base_map = _comparison_kpi_map(_comparison_presentation(base_report))
+    baseline_missing = baseline_entry is None
+    if baseline_missing:
+        logger.warning(
+            "compare_kpis: baseline scene not found: %s", scene_text
+        )
+        base_scene = scene_text
+        base_map = {}
+    else:
+        base_scene, base_report = baseline_entry
+        base_map = _comparison_kpi_map(
+            _comparison_presentation(base_report)
+        )
 
     rows = []
     for scene, report in entries:
-        if scene == base_scene:
+        if not baseline_missing and scene == base_scene:
             continue
         current_map = _comparison_kpi_map(_comparison_presentation(report))
         for metric in _ordered_metric_keys(base_map, current_map):
@@ -2039,6 +2099,11 @@ def compare_kpis(reports, baseline_scene) -> list[dict]:
             )
             direction = kpi_direction(metric)
             threshold = kpi_threshold(metric)
+            threshold_applicable = (
+                baseline_value is not None
+                and current_value is not None
+                and abs(baseline_value) >= 1e-12
+            )
             row = {
                 "metric": metric,
                 "key": metric,
@@ -2055,7 +2120,9 @@ def compare_kpis(reports, baseline_scene) -> list[dict]:
                 "delta_percent": None,
                 "status": COMPARE_STATUS_NOT_AVAILABLE,
                 "threshold": threshold,
+                "threshold_applicable": threshold_applicable,
                 "direction": direction,
+                "baseline_available": not baseline_missing,
             }
             if baseline_value is None or current_value is None:
                 rows.append(row)
@@ -2072,6 +2139,19 @@ def compare_kpis(reports, baseline_scene) -> list[dict]:
 
 
 _RISK_RANK = {"critical": 2, "warning": 1, "info": 0, "good": 0, "ok": 0}
+_HOTSPOT_TYPE_LABELS = {
+    "slow_frame": "低帧率帧",
+    "jank": "Jank",
+    "thermal": "温度",
+    "memory_growth": "内存增长",
+    "memory": "内存",
+    "gpu": "GPU",
+    "unity": "Unity",
+    "frame": "帧",
+    "event": "事件",
+    "capture": "捕获",
+    "anomaly": "异常",
+}
 
 
 def _hotspot_available(presentation):
@@ -2086,46 +2166,81 @@ def _hotspot_available(presentation):
     return True
 
 
-def _hotspot_groups(presentation):
-    groups = {}
-    for item in _sub_list(presentation.get("hotspots")):
-        if not isinstance(item, dict):
-            continue
-        kind = _as_text(item.get("type")) or "hotspot"
-        label = _as_text(item.get("label"))
-        if kind == "thermal":
-            key = "thermal:{}".format(
-                label or _as_text(item.get("source")) or "sensor"
-            )
-        else:
-            key = kind
-        value = _as_float(item.get("value"))
-        risk = _as_text(item.get("risk")).lower() or "warning"
-        group = groups.get(key)
-        if group is None:
-            group = {
-                "type": kind,
-                "label": label or kind,
-                "count": 0,
-                "values": [],
-                "risk_rank": _RISK_RANK.get(risk, 1),
-                "risk": risk,
-                "unit": _as_text(item.get("unit")),
-                "threshold": _as_float(item.get("threshold")),
-            }
-            groups[key] = group
-        group["count"] += 1
-        if value is not None:
-            group["values"].append(value)
-        rank = _RISK_RANK.get(risk, 1)
-        if rank > group["risk_rank"]:
-            group["risk_rank"] = rank
-            group["risk"] = risk
-        if not group["unit"] and _as_text(item.get("unit")):
-            group["unit"] = _as_text(item.get("unit"))
-        if group["threshold"] is None:
-            group["threshold"] = _as_float(item.get("threshold"))
-    for key, group in groups.items():
+def _hotspot_key(kind, label, source=""):
+    if kind == "thermal":
+        return "thermal:{}".format(label or source or "sensor")
+    return kind
+
+
+def _new_hotspot_group(kind, label, unit="", threshold=None):
+    return {
+        "type": kind,
+        "label": label or kind,
+        "count": 0,
+        "values": [],
+        "total": 0.0,
+        "instances": [],
+        "risk_rank": 0,
+        "risk": "",
+        "unit": unit or "",
+        "threshold": threshold,
+    }
+
+
+def _hotspot_group_add(
+    groups,
+    key,
+    kind,
+    label,
+    value=None,
+    risk="warning",
+    unit="",
+    threshold=None,
+    time=None,
+    source="",
+):
+    group = groups.get(key)
+    if group is None:
+        group = _new_hotspot_group(kind, label, unit, threshold)
+        groups[key] = group
+    group["count"] += 1
+    risk_text = _as_text(risk).lower() or "warning"
+    rank = _RISK_RANK.get(risk_text, 1)
+    if rank > group["risk_rank"] or not group["risk"]:
+        group["risk_rank"] = max(group["risk_rank"], rank)
+        group["risk"] = risk_text
+    if value is not None:
+        group["values"].append(value)
+        group["total"] += value
+    if group["threshold"] is None and threshold is not None:
+        group["threshold"] = threshold
+    if not group["unit"] and unit:
+        group["unit"] = unit
+    instance = {
+        "type": kind,
+        "label": label or kind,
+        "value": value,
+        "risk": risk_text,
+        "unit": unit or "",
+        "source": source or kind,
+    }
+    if time is not None:
+        instance["time"] = time
+    if value is not None or time is not None:
+        group["instances"].append(instance)
+
+
+def _hotspot_time_key(value):
+    number = _as_float(value)
+    if number is not None:
+        return (0, number)
+    if value is None:
+        return (2, 0.0)
+    return (1, 0.0)
+
+
+def _finalize_hotspot_groups(groups):
+    for group in groups.values():
         direction = hotspot_direction(group["type"])
         values = group["values"]
         group["worst"] = (
@@ -2133,17 +2248,291 @@ def _hotspot_groups(presentation):
             if values
             else None
         )
+
+        def sort_key(instance):
+            value = instance.get("value")
+            time_value = instance.get("time")
+            if value is None:
+                return (1, 0.0, _hotspot_time_key(time_value))
+            ordered = value if direction == "higher" else -value
+            return (0, ordered, _hotspot_time_key(time_value))
+
+        instances = sorted(group["instances"], key=sort_key)
+        group["instances"] = instances[:10]
+        worst_time = instances[0].get("time") if instances else None
+        group["time"] = worst_time
+        group["worst_time"] = worst_time
     return groups
 
 
-def compare_hotspots(reports, baseline_scene, top_n=None) -> list[dict]:
-    """Compare aggregated hotspot groups against ``baseline_scene``.
+def _hotspot_groups_from_items(presentation):
+    groups = {}
+    for item in _sub_list(presentation.get("hotspots")):
+        if not isinstance(item, dict):
+            continue
+        kind = _as_text(item.get("type")) or "hotspot"
+        label = _as_text(item.get("label"))
+        source = _as_text(item.get("source"))
+        key = _hotspot_key(kind, label, source)
+        _hotspot_group_add(
+            groups,
+            key,
+            kind,
+            label or _HOTSPOT_TYPE_LABELS.get(kind, kind),
+            value=_as_float(item.get("value")),
+            risk=_as_text(item.get("risk")).lower() or "warning",
+            unit=_as_text(item.get("unit")),
+            threshold=_as_float(item.get("threshold")),
+            time=item.get("time"),
+            source=source,
+        )
+    return _finalize_hotspot_groups(groups)
 
-    Hotspot values follow each kind's severity direction (slow-frame FPS is
-    better when higher, Jank/thermal/memory are better when lower).  Rows are
-    sorted with regressions first (largest score first); ``top_n`` slices the
-    result when provided.  Unreadable/incomplete reports yield
-    ``status="not_available"`` instead of treating absent hotspots as zero.
+
+def _chart_points(chart):
+    if not isinstance(chart, dict):
+        return []
+    series = chart.get("series")
+    if not isinstance(series, list):
+        return []
+    result = []
+    for entry in series:
+        if not isinstance(entry, dict):
+            continue
+        name = _as_text(entry.get("name"))
+        for x, y in _point_pairs(entry.get("points")):
+            result.append((name, x, y))
+    return result
+
+
+def _hotspot_groups_from_charts(presentation):
+    """Derive full, untruncated hotspot groups from chart series.
+
+    Presentation ``hotspots`` are capped to 10 entries per type for display;
+    comparing those saturated counts hides regressions such as 10 -> 30 slow
+    frames.  Chart series keep every sample, so the comparison layer counts
+    and locates hotspots from them.  Returns ``None`` when no chart series are
+    available so callers can fall back to the supplied hotspot list.
+    """
+    charts = presentation.get("charts")
+    if not isinstance(charts, dict) or not charts:
+        return None
+    groups = {}
+    used_chart = False
+
+    fps_chart = charts.get("fps")
+    if isinstance(fps_chart, dict) and fps_chart.get("status") == "ok":
+        points = _chart_points(fps_chart)
+        used_chart = True
+        for _name, x, y in points:
+            if y < FPS_WARNING:
+                risk = "critical" if y < FPS_CRITICAL else "warning"
+                _hotspot_group_add(
+                    groups,
+                    "slow_frame",
+                    "slow_frame",
+                    _HOTSPOT_TYPE_LABELS["slow_frame"],
+                    value=y,
+                    risk=risk,
+                    unit="fps",
+                    threshold=FPS_WARNING,
+                    time=x,
+                    source="fps",
+                )
+
+    jank_chart = charts.get("jank")
+    if isinstance(jank_chart, dict) and jank_chart.get("status") == "ok":
+        points = _chart_points(jank_chart)
+        used_chart = True
+        for _name, x, y in points:
+            if y > 0:
+                _hotspot_group_add(
+                    groups,
+                    "jank",
+                    "jank",
+                    _HOTSPOT_TYPE_LABELS["jank"],
+                    value=y,
+                    risk="warning",
+                    unit="次",
+                    time=x,
+                    source="jank",
+                )
+
+    thermal_chart = charts.get("thermal")
+    if isinstance(thermal_chart, dict) and thermal_chart.get("status") == "ok":
+        points = _chart_points(thermal_chart)
+        used_chart = True
+        for name, x, y in points:
+            if y >= THERMAL_WARNING:
+                label = name or "sensor"
+                risk = "critical" if y >= THERMAL_CRITICAL else "warning"
+                _hotspot_group_add(
+                    groups,
+                    _hotspot_key("thermal", label),
+                    "thermal",
+                    label,
+                    value=y,
+                    risk=risk,
+                    unit="°C",
+                    threshold=THERMAL_WARNING,
+                    time=x,
+                    source="thermal",
+                )
+
+    # Preserve non-standard hotspot types supplied by custom presentations.
+    for item in _sub_list(presentation.get("hotspots")):
+        if not isinstance(item, dict):
+            continue
+        kind = _as_text(item.get("type")) or "hotspot"
+        if kind in ("slow_frame", "jank", "thermal"):
+            continue
+        label = _as_text(item.get("label"))
+        source = _as_text(item.get("source"))
+        _hotspot_group_add(
+            groups,
+            _hotspot_key(kind, label, source),
+            kind,
+            label or _HOTSPOT_TYPE_LABELS.get(kind, kind),
+            value=_as_float(item.get("value")),
+            risk=_as_text(item.get("risk")).lower() or "warning",
+            unit=_as_text(item.get("unit")),
+            threshold=_as_float(item.get("threshold")),
+            time=item.get("time"),
+            source=source,
+        )
+    if not used_chart and not groups:
+        return None
+    return _finalize_hotspot_groups(groups)
+
+
+def _hotspot_groups(presentation):
+    chart_groups = _hotspot_groups_from_charts(presentation)
+    if chart_groups is not None:
+        return chart_groups
+    return _hotspot_groups_from_items(presentation)
+
+
+def _hotspot_instances(group):
+    if not group:
+        return []
+    return list(group.get("instances") or [])
+
+
+def _build_hotspot_row(
+    scene,
+    base_scene,
+    base_group,
+    cur_group,
+    base_available,
+    current_available,
+):
+    kind = (cur_group or base_group or {}).get("type") or "hotspot"
+    key = _hotspot_key(
+        kind,
+        (cur_group or base_group or {}).get("label", ""),
+    )
+    if kind == "report":
+        key = "report"
+    label = (
+        (cur_group or {}).get("label")
+        or (base_group or {}).get("label")
+        or _HOTSPOT_TYPE_LABELS.get(kind, kind)
+    )
+    unit = (
+        (cur_group or {}).get("unit")
+        or (base_group or {}).get("unit")
+        or ""
+    )
+    threshold = DEFAULT_COMPARE_THRESHOLD
+    risk = (
+        (cur_group or {}).get("risk")
+        or (base_group or {}).get("risk")
+        or ""
+    )
+    baseline_count = (
+        base_group["count"] if base_group else 0
+    ) if base_available else None
+    current_count = (
+        cur_group["count"] if cur_group else 0
+    ) if current_available else None
+    baseline_value = (
+        base_group["worst"] if base_group else None
+    ) if base_available else None
+    current_value = (
+        cur_group["worst"] if cur_group else None
+    ) if current_available else None
+    row = {
+        "scene": scene,
+        "current_scene": scene,
+        "baseline_scene": base_scene,
+        "type": kind,
+        "kind": kind,
+        "key": key,
+        "label": label,
+        "unit": unit,
+        "baseline_count": baseline_count,
+        "count": current_count,
+        "baseline_value": baseline_value,
+        "value": current_value,
+        "baseline_total": (
+            base_group["total"] if base_group else 0.0
+        ) if base_available else None,
+        "total": (
+            cur_group["total"] if cur_group else 0.0
+        ) if current_available else None,
+        "delta": None,
+        "delta_percent": None,
+        "count_delta": None,
+        "status": COMPARE_STATUS_NOT_AVAILABLE,
+        "threshold": threshold,
+        "risk": risk,
+        "score": 0.0,
+        "value_threshold": (
+            (cur_group or {}).get("threshold")
+            or (base_group or {}).get("threshold")
+        ),
+        "instances": _hotspot_instances(cur_group)
+        if current_available
+        else [],
+        "baseline_instances": _hotspot_instances(base_group)
+        if base_available
+        else [],
+        "time": (cur_group or {}).get("time")
+        if current_available
+        else None,
+        "worst_time": (cur_group or {}).get("worst_time")
+        if current_available
+        else None,
+        "baseline_time": (base_group or {}).get("time")
+        if base_available
+        else None,
+        "baseline_available": base_available,
+        "current_available": current_available,
+        "unavailable_side": (
+            "both"
+            if not base_available and not current_available
+            else (
+                "baseline"
+                if not base_available
+                else ("current" if not current_available else "")
+            )
+        ),
+    }
+    return row
+
+
+def compare_hotspots(reports, baseline_scene, top_n=None) -> list[dict]:
+    """Compare full hotspot groups against ``baseline_scene``.
+
+    Counts and worst values are derived from complete chart series when
+    available (presentation ``hotspots`` are only a truncated display view);
+    display-instance details keep time/label/risk so regressions stay
+    locatable.  Hotspot values follow each kind's severity direction
+    (slow-frame FPS is better when higher, Jank/thermal/memory are better when
+    lower).  A missing or unreadable side produces explicit
+    ``status="not_available"`` rows (report-level when no hotspot keys exist),
+    never a silent empty result.  Rows are sorted with regressions first
+    (largest score first); ``top_n`` slices the result when provided.
     """
     entries = _compare_entries(reports)
     if not entries:
@@ -2154,18 +2543,25 @@ def compare_hotspots(reports, baseline_scene, top_n=None) -> list[dict]:
     baseline_entry = next(
         (entry for entry in entries if entry[0] == scene_text), None
     )
-    if baseline_entry is None:
-        return []
-    base_scene, base_report = baseline_entry
-    base_presentation = _comparison_presentation(base_report)
-    base_available = _hotspot_available(base_presentation)
-    base_groups = (
-        _hotspot_groups(base_presentation) if base_available else {}
-    )
+    baseline_missing = baseline_entry is None
+    if baseline_missing:
+        logger.warning(
+            "compare_hotspots: baseline scene not found: %s", scene_text
+        )
+        base_scene = scene_text
+        base_available = False
+        base_groups = {}
+    else:
+        base_scene, base_report = baseline_entry
+        base_presentation = _comparison_presentation(base_report)
+        base_available = _hotspot_available(base_presentation)
+        base_groups = (
+            _hotspot_groups(base_presentation) if base_available else {}
+        )
 
     rows = []
     for scene, report in entries:
-        if scene == base_scene:
+        if not baseline_missing and scene == base_scene:
             continue
         current_presentation = _comparison_presentation(report)
         current_available = _hotspot_available(current_presentation)
@@ -2178,67 +2574,55 @@ def compare_hotspots(reports, baseline_scene, top_n=None) -> list[dict]:
         for key in current_groups:
             if key not in keys:
                 keys.append(key)
+        if not base_available or not current_available:
+            if keys:
+                for key in keys:
+                    row = _build_hotspot_row(
+                        scene,
+                        base_scene,
+                        base_groups.get(key),
+                        current_groups.get(key),
+                        base_available,
+                        current_available,
+                    )
+                    row["key"] = key
+                    rows.append(row)
+            else:
+                row = _build_hotspot_row(
+                    scene,
+                    base_scene,
+                    None,
+                    None,
+                    base_available,
+                    current_available,
+                )
+                row["type"] = "report"
+                row["kind"] = "report"
+                row["key"] = "report"
+                row["label"] = "report"
+                row["baseline_count"] = None
+                row["count"] = None
+                row["baseline_value"] = None
+                row["value"] = None
+                row["baseline_total"] = None
+                row["total"] = None
+                row["instances"] = []
+                row["baseline_instances"] = []
+                rows.append(row)
+            continue
+
         for key in keys:
             base_group = base_groups.get(key)
             cur_group = current_groups.get(key)
-            kind = (cur_group or base_group or {}).get("type") or "hotspot"
-            label = (
-                (cur_group or {}).get("label")
-                or (base_group or {}).get("label")
-                or kind
+            row = _build_hotspot_row(
+                scene,
+                base_scene,
+                base_group,
+                cur_group,
+                base_available,
+                current_available,
             )
-            unit = (
-                (cur_group or {}).get("unit")
-                or (base_group or {}).get("unit")
-                or ""
-            )
-            threshold = DEFAULT_COMPARE_THRESHOLD
-            risk = (
-                (cur_group or {}).get("risk")
-                or (base_group or {}).get("risk")
-                or ""
-            )
-            row = {
-                "scene": scene,
-                "current_scene": scene,
-                "baseline_scene": base_scene,
-                "type": kind,
-                "kind": kind,
-                "key": key,
-                "label": label,
-                "unit": unit,
-                "baseline_count": (
-                    base_group["count"] if base_group else 0
-                )
-                if base_available
-                else None,
-                "count": (cur_group["count"] if cur_group else 0)
-                if current_available
-                else None,
-                "baseline_value": (
-                    base_group["worst"] if base_group else None
-                )
-                if base_available
-                else None,
-                "value": (cur_group["worst"] if cur_group else None)
-                if current_available
-                else None,
-                "delta": None,
-                "delta_percent": None,
-                "count_delta": None,
-                "status": COMPARE_STATUS_NOT_AVAILABLE,
-                "threshold": threshold,
-                "risk": risk,
-                "score": 0.0,
-                "value_threshold": (
-                    (cur_group or {}).get("threshold")
-                    or (base_group or {}).get("threshold")
-                ),
-            }
-            if not base_available or not current_available:
-                rows.append(row)
-                continue
-
+            row["key"] = key
             base_count = row["baseline_count"]
             cur_count = row["count"]
             count_delta = cur_count - base_count
@@ -2253,34 +2637,36 @@ def compare_hotspots(reports, baseline_scene, top_n=None) -> list[dict]:
                 row["delta"] = delta
                 row["delta_percent"] = delta_percent
 
-            direction = hotspot_direction(kind)
+            direction = hotspot_direction(row["type"])
             value_status = COMPARE_STATUS_UNCHANGED
             if delta is not None:
                 value_status = _compare_status(
-                    delta, delta_percent, direction, threshold
+                    delta, delta_percent, direction, row["threshold"]
                 )
             risk_delta = (
                 (cur_group.get("risk_rank", 0) if cur_group else 0)
                 - (base_group.get("risk_rank", 0) if base_group else 0)
             )
-            status = COMPARE_STATUS_UNCHANGED
-            if count_delta > 0:
+            has_regression = (
+                count_delta > 0
+                or value_status == COMPARE_STATUS_REGRESSION
+                or risk_delta > 0
+            )
+            has_improvement = (
+                count_delta < 0
+                or value_status == COMPARE_STATUS_IMPROVEMENT
+                or risk_delta < 0
+            )
+            if has_regression:
                 status = COMPARE_STATUS_REGRESSION
-            elif count_delta < 0:
+            elif has_improvement:
                 status = COMPARE_STATUS_IMPROVEMENT
-            elif value_status in (
-                COMPARE_STATUS_REGRESSION,
-                COMPARE_STATUS_IMPROVEMENT,
-            ):
-                status = value_status
-            elif risk_delta > 0:
-                status = COMPARE_STATUS_REGRESSION
-            elif risk_delta < 0:
-                status = COMPARE_STATUS_IMPROVEMENT
+            else:
+                status = COMPARE_STATUS_UNCHANGED
             row["status"] = status
             if status == COMPARE_STATUS_REGRESSION:
                 count_part = (
-                    abs(count_delta) * 100.0 if count_delta > 0 else 0.0
+                    abs(count_delta) * 100.0 if count_delta else 0.0
                 )
                 value_part = (
                     abs(delta_percent)

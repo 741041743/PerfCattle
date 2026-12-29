@@ -197,6 +197,7 @@ def test_compare_kpis_zero_baseline_has_no_percent():
     row = next(item for item in rows if item["metric"] == "jank_count")
     assert row["delta"] == 1
     assert row["delta_percent"] is None
+    assert row["threshold_applicable"] is False
     assert row["status"] == "regression"
 
 
@@ -233,6 +234,67 @@ def test_compare_kpis_baseline_can_be_changed():
     assert row["status"] == "improvement"
 
 
+def test_compare_kpis_threshold_boundary_nan_unknown_and_duplicate_scene():
+    boundary = compare_kpis(
+        [
+            report("base", memory_peak=100, coverage=0.8),
+            report("new", memory_peak=105, coverage=0.85),
+        ],
+        baseline_scene="base",
+    )
+    by_metric = {row["metric"]: row for row in boundary}
+    assert by_metric["memory_peak"]["delta_percent"] == 5
+    assert by_metric["memory_peak"]["status"] == "regression"
+    assert by_metric["coverage"]["delta"] == pytest.approx(0.05)
+    assert by_metric["coverage"]["status"] == "improvement"
+
+    below = compare_kpis(
+        [
+            report("base", memory_peak=100),
+            report("new", memory_peak=104.9),
+        ],
+        baseline_scene="base",
+    )
+    assert next(
+        row for row in below if row["metric"] == "memory_peak"
+    )["status"] == "unchanged"
+
+    base = report("base", memory_peak=100)
+    base["presentation"]["kpis"].append(
+        {"key": "custom_metric", "value": 10, "unit": "x"}
+    )
+    new = report("new", memory_peak=float("nan"))
+    new["presentation"]["kpis"].append(
+        {"key": "custom_metric", "value": 20, "unit": "x"}
+    )
+    rows = compare_kpis([base, new], baseline_scene="base")
+    by_metric = {row["metric"]: row for row in rows}
+    assert by_metric["memory_peak"]["status"] == "not_available"
+    assert by_metric["custom_metric"]["delta"] == 10
+    assert by_metric["custom_metric"]["status"] == "changed"
+    assert by_metric["custom_metric"]["label"] == "custom_metric"
+
+    non_numeric = report("new", memory_peak="not-a-number")
+    rows = compare_kpis([base, non_numeric], baseline_scene="base")
+    assert next(
+        row for row in rows if row["metric"] == "memory_peak"
+    )["status"] == "not_available"
+
+    duplicates = compare_kpis(
+        [
+            report("base", memory_peak=100),
+            report("new", memory_peak=110),
+            {"scene": "new", "memory_peak": 200},
+        ],
+        baseline_scene="base",
+    )
+    memory_rows = [
+        row for row in duplicates if row["metric"] == "memory_peak"
+    ]
+    assert len(memory_rows) == 1
+    assert memory_rows[0]["current"] == 110
+
+
 def test_compare_kpis_accepts_report_data_objects_with_presentations():
     base = ReportData(scene="base", presentation=report("base", memory_peak=100)["presentation"])
     new = ReportData(scene="new", presentation=report("new", memory_peak=130)["presentation"])
@@ -264,8 +326,17 @@ def test_compare_kpis_builds_presentation_from_raw_logs():
     assert row["status"] == "regression"
 
 
-def test_compare_kpis_missing_baseline_returns_empty():
-    assert compare_kpis([report("base", memory_peak=100)], baseline_scene="missing") == []
+def test_compare_kpis_missing_baseline_reports_not_available():
+    rows = compare_kpis(
+        [report("base", memory_peak=100)], baseline_scene="missing"
+    )
+    assert rows
+    assert all(row["status"] == "not_available" for row in rows)
+    row = next(item for item in rows if item["metric"] == "memory_peak")
+    assert row["baseline"] is None
+    assert row["current"] == 100
+    assert row["baseline_scene"] == "missing"
+    assert row["baseline_available"] is False
     assert compare_kpis([], baseline_scene="base") == []
 
 
@@ -369,6 +440,116 @@ def test_compare_hotspots_incomplete_baseline_is_not_available():
     rows = compare_hotspots([base, new], baseline_scene="base")
     assert rows
     assert all(row["status"] == "not_available" for row in rows)
+
+
+def test_compare_hotspots_report_level_not_available_when_no_keys():
+    base = report("base")
+    new = {
+        "scene": "new",
+        "presentation": {
+            "report_type": "incomplete",
+            "completeness": {"status": "incomplete"},
+            "kpis": [],
+            "hotspots": [],
+        },
+    }
+    rows = compare_hotspots([base, new], baseline_scene="base")
+    assert rows
+    assert rows[0]["scene"] == "new"
+    assert rows[0]["type"] == "report"
+    assert rows[0]["status"] == "not_available"
+    assert rows[0]["baseline_available"] is True
+    assert rows[0]["current_available"] is False
+
+
+def test_compare_hotspots_missing_baseline_reports_not_available():
+    rows = compare_hotspots(
+        [report("base", hotspots=[_hotspot("jank", 2)])],
+        baseline_scene="missing",
+    )
+    assert rows
+    assert all(row["status"] == "not_available" for row in rows)
+    assert all(row["baseline_available"] is False for row in rows)
+
+
+def test_compare_hotspots_full_series_count_and_instances_not_truncated():
+    def logs(values):
+        return {
+            "fps": {
+                "fps": [
+                    {"x": float(index), "y": value}
+                    for index, value in enumerate(values)
+                ],
+                "jank": [],
+            }
+        }
+
+    base = {
+        "scene": "base",
+        "result": {"app": "demo", "platform": "Android", "model": "normal"},
+        "logs": logs([20.0] * 10),
+        "captures": [],
+    }
+    new = {
+        "scene": "new",
+        "result": {"app": "demo", "platform": "Android", "model": "normal"},
+        "logs": logs([20.0] * 30),
+        "captures": [],
+    }
+    rows = compare_hotspots([base, new], baseline_scene="base")
+    slow = next(row for row in rows if row["type"] == "slow_frame")
+    assert slow["baseline_count"] == 10
+    assert slow["count"] == 30
+    assert slow["count_delta"] == 20
+    assert slow["status"] == "regression"
+    assert slow["instances"]
+    assert "time" in slow["instances"][0]
+    assert slow["time"] is not None
+    assert slow["worst_time"] is not None
+
+
+def test_compare_hotspots_count_drop_with_value_regression_is_regression():
+    base = report(
+        "base",
+        hotspots=[
+            _hotspot("thermal", 45, label="CPU"),
+            _hotspot("thermal", 46, label="CPU"),
+        ],
+    )
+    new = report(
+        "new",
+        hotspots=[
+            _hotspot("thermal", 55, label="CPU", risk="critical"),
+        ],
+    )
+    rows = compare_hotspots([base, new], baseline_scene="base")
+    row = next(row for row in rows if row["type"] == "thermal")
+    assert row["count_delta"] == -1
+    assert row["value"] == 55
+    assert row["status"] == "regression"
+
+
+def test_compare_hotspots_top_n_prefers_regressions():
+    base = report(
+        "base",
+        hotspots=[
+            _hotspot("thermal", 52, label="CPU"),
+            _hotspot("jank", 3),
+        ],
+    )
+    new = report(
+        "new",
+        hotspots=[
+            _hotspot("thermal", 40, label="CPU"),
+            _hotspot("jank", 4),
+        ],
+    )
+    rows = compare_hotspots([base, new], baseline_scene="base", top_n=5)
+    assert rows[0]["status"] == "regression"
+    top = compare_hotspots([base, new], baseline_scene="base", top_n=1)
+    assert len(top) == 1
+    assert top[0]["type"] == "jank"
+    assert top[0]["status"] == "regression"
 
 
 # ------------------------------------------------------------- compare page
@@ -479,8 +660,8 @@ def test_compare_page_shows_baseline_diff_cards_table_and_hotspots():
             None,
         )
         assert memory_row is not None
-        assert "100" in memory_row
-        assert "125" in memory_row
+        assert any("100" in cell for cell in memory_row)
+        assert any("125" in cell for cell in memory_row)
         assert any("退化" in cell or "regression" in cell.lower() for cell in memory_row)
 
         assert page.kpi_diff_cards
@@ -579,30 +760,283 @@ def test_compare_page_diff_labels_translate():
         page.close()
 
 
+def _presentation_report(scene, kpis, hotspots=None):
+    report = _report_data(scene, _logs())
+    report.presentation = {
+        "report_type": "performance",
+        "health": "warning",
+        "completeness": {"status": "complete", "coverage": 1.0},
+        "kpis": list(kpis),
+        "charts": {},
+        "compositions": {},
+        "hotspots": list(hotspots or []),
+        "evidence": [],
+        "recommendations": [],
+        "summary": "",
+    }
+    return report
+
+
+def test_format_compare_helpers_handle_ratio_and_invalid_values():
+    from perfcattle.desktop.series_data import (
+        format_compare_delta,
+        format_compare_value,
+    )
+
+    assert format_compare_value(0.83, "ratio") == "83%"
+    assert format_compare_delta(0.05, "ratio") == "+5%"
+    assert format_compare_delta(-25, "MB") == "-25 MB"
+    assert format_compare_value(float("nan"), "ratio") is None
+    assert format_compare_value(None, "ratio") is None
+    assert format_compare_delta("bad", "ratio") is None
+
+
+def test_compare_page_formats_ratio_values_and_deltas_consistently():
+    service = FakeReportService()
+    service.documents["scene_a"] = _presentation_report(
+        "scene_a",
+        [
+            {
+                "key": "coverage",
+                "label": "覆盖率",
+                "value": 0.80,
+                "unit": "ratio",
+                "status": "ok",
+            },
+            {
+                "key": "memory_peak",
+                "label": "内存峰值",
+                "value": 100,
+                "unit": "MB",
+                "status": "ok",
+            },
+        ],
+    )
+    service.documents["scene_b"] = _presentation_report(
+        "scene_b",
+        [
+            {
+                "key": "coverage",
+                "label": "覆盖率",
+                "value": 0.85,
+                "unit": "ratio",
+                "status": "ok",
+            },
+            {
+                "key": "memory_peak",
+                "label": "内存峰值",
+                "value": 125,
+                "unit": "MB",
+                "status": "ok",
+            },
+        ],
+    )
+    page = ComparePage(service)
+    try:
+        page.compare(["scene_a", "scene_b"])
+        assert _wait_until(lambda: page.diff_table.rowCount() == 2)
+        rows = {}
+        for row in range(page.diff_table.rowCount()):
+            label = page.diff_table.item(row, 1).text()
+            rows[label] = [
+                page.diff_table.item(row, col).text()
+                for col in range(page.diff_table.columnCount())
+            ]
+        coverage = rows["覆盖率"]
+        assert coverage[2] == "80%"
+        assert coverage[3] == "85%"
+        assert coverage[4] == "+5%"
+        assert "+0.05" not in " ".join(coverage)
+        assert "ratio" not in " ".join(coverage)
+
+        coverage_card = next(
+            card
+            for card in page.kpi_diff_cards
+            if card.property("metric") == "coverage"
+        )
+        assert "80% → 85%" in coverage_card.text()
+        assert "+5%" in coverage_card.text()
+        assert "ratio" not in coverage_card.text()
+        assert "+0.05" not in coverage_card.text()
+    finally:
+        page.close()
+
+
+def test_compare_page_zero_baseline_threshold_shows_not_applicable():
+    service = FakeReportService()
+    service.documents["scene_a"] = _presentation_report(
+        "scene_a",
+        [
+            {
+                "key": "jank_count",
+                "label": "Jank 次数",
+                "value": 0,
+                "unit": "次",
+                "status": "ok",
+            }
+        ],
+    )
+    service.documents["scene_b"] = _presentation_report(
+        "scene_b",
+        [
+            {
+                "key": "jank_count",
+                "label": "Jank 次数",
+                "value": 1,
+                "unit": "次",
+                "status": "ok",
+            }
+        ],
+    )
+    page = ComparePage(service)
+    try:
+        page.compare(["scene_a", "scene_b"])
+        assert _wait_until(lambda: page.diff_table.rowCount() == 1)
+        assert page.diff_table.item(0, 4).text() == "+1 次"
+        assert page.diff_table.item(0, 6).text() == "退化"
+        assert page.diff_table.item(0, 7).text() == "不适用"
+    finally:
+        page.close()
+
+
+def test_compare_page_eight_reports_limit_and_pending_baseline_cleanup():
+    service = FakeReportService()
+    scenes = ["scene_{}".format(index) for index in range(8)]
+    for index, scene in enumerate(scenes):
+        service.documents[scene] = _presentation_report(
+            scene,
+            [
+                {
+                    "key": "memory_peak",
+                    "label": "内存峰值",
+                    "value": 100 + index,
+                    "unit": "MB",
+                    "status": "ok",
+                }
+            ],
+        )
+    page = ComparePage(service)
+    try:
+        page.compare(scenes)
+        assert _wait_until(lambda: page.baseline_combo.count() == 8)
+        assert _wait_until(lambda: len(page.diff_rows) == 7)
+        assert len({row["scene"] for row in page.diff_rows}) == 7
+
+        page._pending_baseline = "scene_1"
+        page._on_compare_result(((page._compare_seq,), False, "boom"))
+        assert page._pending_baseline is None
+        page._pending_baseline = "scene_1"
+        page.close()
+        assert page._pending_baseline is None
+    finally:
+        page.close()
+
+
+def test_compare_page_not_available_baseline_logs_missing_scene():
+    service = FakeReportService()
+    service.documents["scene_a"] = _presentation_report(
+        "scene_a",
+        [
+            {
+                "key": "memory_peak",
+                "label": "内存峰值",
+                "value": 100,
+                "unit": "MB",
+                "status": "ok",
+            }
+        ],
+    )
+    service.documents["scene_b"] = _presentation_report(
+        "scene_b",
+        [
+            {
+                "key": "memory_peak",
+                "label": "内存峰值",
+                "value": 120,
+                "unit": "MB",
+                "status": "ok",
+            }
+        ],
+    )
+    page = ComparePage(service)
+    try:
+        page.compare(["scene_a", "scene_b"], baseline="missing_scene")
+        assert _wait_until(lambda: page.baseline_combo.count() == 2)
+        assert _wait_until(lambda: "基线报告不存在" in page.log_panel.text())
+        assert page.baseline_scene() == "scene_a"
+        assert page.set_baseline("missing_scene") is False
+        assert page.log_panel.text().count("基线报告不存在") >= 1
+    finally:
+        page.close()
+
+
+def test_compare_page_diff_hint_translates_item_count():
+    from perfcattle.desktop import i18n
+
+    service = FakeReportService()
+    service.documents["scene_a"] = _presentation_report(
+        "scene_a",
+        [
+            {
+                "key": "memory_peak",
+                "label": "内存峰值",
+                "value": 100,
+                "unit": "MB",
+                "status": "ok",
+            }
+        ],
+    )
+    service.documents["scene_b"] = _presentation_report(
+        "scene_b",
+        [
+            {
+                "key": "memory_peak",
+                "label": "内存峰值",
+                "value": 125,
+                "unit": "MB",
+                "status": "ok",
+            }
+        ],
+    )
+    page = ComparePage(service)
+    try:
+        page.compare(["scene_a", "scene_b"])
+        assert _wait_until(lambda: page.diff_table.rowCount() == 1)
+        i18n.set_language("en")
+        i18n.apply_language(page)
+        assert "item(s)" in page.diff_cards_hint.text()
+        assert "项" not in page.diff_cards_hint.text()
+        assert "Baseline" in page.diff_cards_hint.text()
+    finally:
+        i18n.set_language("cn")
+        page.close()
+
+
 # --------------------------------------------------------- analysis page PK
 
 
-def test_analysis_page_pk_report_uses_unified_comparison(tmp_path):
-    service = FakeReportService()
-    scene_dir = tmp_path / "pk_scene"
-    scene_dir.mkdir()
+def _write_pk_logs(scene_dir, *, network=True, file_io=True):
+    scene_dir.mkdir(parents=True, exist_ok=True)
     (scene_dir / "cpu_app1.log").write_text("10:00:00=10\n10:00:01=20\n", encoding="utf-8")
     (scene_dir / "cpu_app2.log").write_text("10:00:00=30\n10:00:01=40\n", encoding="utf-8")
     (scene_dir / "mem1.log").write_text("10:00:00=100\n10:00:01=110\n", encoding="utf-8")
     (scene_dir / "mem2.log").write_text("10:00:00=130\n10:00:01=140\n", encoding="utf-8")
     (scene_dir / "fps1.log").write_text("10:00:00=60\n10:00:01=60\n", encoding="utf-8")
     (scene_dir / "fps2.log").write_text("10:00:00=55\n10:00:01=58\n", encoding="utf-8")
-    metadata = {
-        "app": "com.demo.game",
-        "platform": "Android",
-        "model": "pk",
-        "devices": "serial-1",
-        "ctime": "2026-01-01-10-00-00",
-    }
+    if network:
+        (scene_dir / "network1.log").write_text("10:00:00=1024\n", encoding="utf-8")
+        (scene_dir / "network2.log").write_text("10:00:00=2048\n", encoding="utf-8")
+    if file_io:
+        (scene_dir / "file_read1.log").write_text("10:00:00=1024\n", encoding="utf-8")
+        (scene_dir / "file_read2.log").write_text("10:00:00=4096\n", encoding="utf-8")
+
+
+def _pk_service(scene_dir, scene, metadata):
+    service = FakeReportService()
     report_data = ReportData(
-        scene="pk_scene",
+        scene=scene,
         path=str(scene_dir),
-        metadata=metadata,
+        metadata=dict(metadata),
         result=dict(metadata),
         logs={},
         captures=[],
@@ -610,13 +1044,27 @@ def test_analysis_page_pk_report_uses_unified_comparison(tmp_path):
     )
     service.reports = [
         ReportInfo(
-            scene="pk_scene",
+            scene=scene,
             app="com.demo.game",
             platform="Android",
             ctime="2026-01-01-10-00-00",
         )
     ]
-    service.documents["pk_scene"] = report_data
+    service.documents[scene] = report_data
+    return service
+
+
+def test_analysis_page_pk_report_uses_unified_comparison(tmp_path):
+    scene_dir = tmp_path / "pk_scene"
+    _write_pk_logs(scene_dir)
+    metadata = {
+        "app": "com.demo.game",
+        "platform": "Android",
+        "model": "pk",
+        "devices": "serial-1",
+        "ctime": "2026-01-01-10-00-00",
+    }
+    service = _pk_service(scene_dir, "pk_scene", metadata)
     page = AnalysisPage(service)
     try:
         page.reload()
@@ -629,4 +1077,203 @@ def test_analysis_page_pk_report_uses_unified_comparison(tmp_path):
         assert any("CPU" in metric or "内存" in metric or "FPS" in metric for metric in metrics)
         assert page.pk_rows
     finally:
+        page.close()
+
+
+@pytest.mark.parametrize("model", ["2-devices", "2-app"])
+def test_analysis_page_pk_real_models_compare_network_and_file_io(
+    tmp_path, model
+):
+    scene_dir = tmp_path / ("pk_" + model.replace("-", "_"))
+    _write_pk_logs(scene_dir)
+    metadata = {
+        "app": "com.demo.game",
+        "platform": "Android",
+        "model": model,
+        "devices": "serial-1",
+        "ctime": "2026-01-01-10-00-00",
+    }
+    service = _pk_service(scene_dir, "pk_scene", metadata)
+    page = AnalysisPage(service)
+    try:
+        page.reload()
+        assert _wait_until(lambda: page.pk_diff_table.rowCount() > 0)
+        assert not page.pk_section.isHidden()
+        rows = {}
+        for row in range(page.pk_diff_table.rowCount()):
+            label = page.pk_diff_table.item(row, 0).text()
+            rows[label] = [
+                page.pk_diff_table.item(row, col).text()
+                for col in range(page.pk_diff_table.columnCount())
+            ]
+        network = next(
+            cells
+            for label, cells in rows.items()
+            if label.startswith("网络流量")
+        )
+        assert network[1] == "1 MB"
+        assert network[2] == "2 MB"
+        assert network[3] == "+1 MB"
+        assert network[5] == "退化"
+
+        file_io = next(
+            cells for label, cells in rows.items() if label.startswith("文件 IO")
+        )
+        assert file_io[1] == "1 MB"
+        assert file_io[2] == "4 MB"
+        assert file_io[3] == "+3 MB"
+        assert file_io[5] == "退化"
+
+        # Metrics missing on both sides stay visible as not collected.
+        gpu_row = next(
+            row for row in page.pk_rows if row["metric"] == "gpu_p95"
+        )
+        assert gpu_row["status"] == "not_available"
+        assert gpu_row["baseline"] is None and gpu_row["current"] is None
+        gpu_cells = next(
+            cells
+            for label, cells in rows.items()
+            if label.startswith("GPU P95")
+        )
+        assert gpu_cells[1] == "未采集"
+        assert gpu_cells[2] == "未采集"
+        assert gpu_cells[5] == "未采集"
+    finally:
+        page.close()
+
+
+def test_analysis_page_pk_detected_from_paired_logs_without_model(tmp_path):
+    scene_dir = tmp_path / "pk_pairs"
+    _write_pk_logs(scene_dir, network=False, file_io=False)
+    metadata = {
+        "app": "com.demo.game",
+        "platform": "Android",
+        "devices": "serial-1",
+        "ctime": "2026-01-01-10-00-00",
+    }
+    service = _pk_service(scene_dir, "pk_pairs", metadata)
+    page = AnalysisPage(service)
+    try:
+        page.reload()
+        assert _wait_until(lambda: page.pk_diff_table.rowCount() > 0)
+        assert not page.pk_section.isHidden()
+        metrics = [
+            page.pk_diff_table.item(row, 0).text()
+            for row in range(page.pk_diff_table.rowCount())
+        ]
+        assert any("CPU" in metric for metric in metrics)
+        assert any("内存" in metric for metric in metrics)
+    finally:
+        page.close()
+
+
+def test_analysis_page_pk_comparison_builds_in_worker_thread(
+    tmp_path, monkeypatch
+):
+    import perfcattle.desktop.pages.analysis_page as analysis_page_module
+
+    compare_threads = []
+    build_threads = []
+    original_compare = analysis_page_module.compare_kpis
+    original_build = analysis_page_module.build_presentation
+
+    def tracked_compare(*args, **kwargs):
+        compare_threads.append(threading.get_ident())
+        return original_compare(*args, **kwargs)
+
+    def tracked_build(*args, **kwargs):
+        build_threads.append(threading.get_ident())
+        return original_build(*args, **kwargs)
+
+    monkeypatch.setattr(
+        analysis_page_module, "compare_kpis", tracked_compare
+    )
+    monkeypatch.setattr(
+        analysis_page_module, "build_presentation", tracked_build
+    )
+    scene_dir = tmp_path / "pk_worker"
+    _write_pk_logs(scene_dir)
+    metadata = {
+        "app": "com.demo.game",
+        "platform": "Android",
+        "model": "2-devices",
+        "devices": "serial-1",
+        "ctime": "2026-01-01-10-00-00",
+    }
+    service = _pk_service(scene_dir, "pk_worker", metadata)
+    page = AnalysisPage(service)
+    try:
+        main_thread = threading.get_ident()
+        page.reload()
+        assert _wait_until(lambda: page.pk_diff_table.rowCount() > 0)
+        assert compare_threads
+        assert all(tid != main_thread for tid in compare_threads)
+        assert build_threads
+        assert all(tid != main_thread for tid in build_threads)
+    finally:
+        page.close()
+
+
+def test_analysis_page_pk_ratio_values_use_percentage_formatting(tmp_path):
+    scene_dir = tmp_path / "pk_ratio"
+    _write_pk_logs(scene_dir, network=False, file_io=False)
+    (scene_dir / "fps2.log").unlink()
+    metadata = {
+        "app": "com.demo.game",
+        "platform": "Android",
+        "model": "2-app",
+        "devices": "serial-1",
+        "ctime": "2026-01-01-10-00-00",
+    }
+    service = _pk_service(scene_dir, "pk_ratio", metadata)
+    page = AnalysisPage(service)
+    try:
+        page.reload()
+        assert _wait_until(lambda: page.pk_diff_table.rowCount() > 0)
+        coverage = next(
+            [
+                page.pk_diff_table.item(row, col).text()
+                for col in range(page.pk_diff_table.columnCount())
+            ]
+            for row in range(page.pk_diff_table.rowCount())
+            if page.pk_diff_table.item(row, 0).text().startswith("覆盖率")
+        )
+        assert coverage[1] == "100%"
+        assert coverage[2] == "66.7%"
+        assert coverage[3] == "-33.33%"
+        assert coverage[5] == "退化"
+    finally:
+        page.close()
+
+
+def test_analysis_page_pk_summary_translates_baseline_and_items(tmp_path):
+    from perfcattle.desktop import i18n
+
+    scene_dir = tmp_path / "pk_i18n"
+    _write_pk_logs(scene_dir)
+    metadata = {
+        "app": "com.demo.game",
+        "platform": "Android",
+        "model": "2-app",
+        "devices": "serial-1",
+        "ctime": "2026-01-01-10-00-00",
+    }
+    service = _pk_service(scene_dir, "pk_i18n", metadata)
+    page = AnalysisPage(service)
+    try:
+        page.reload()
+        assert _wait_until(lambda: page.pk_diff_table.rowCount() > 0)
+        i18n.set_language("en")
+        i18n.apply_language(page)
+        summary = page.pk_summary_label.text()
+        assert "Baseline" in summary
+        assert "item(s)" in summary
+        assert "项" not in summary
+        i18n.set_language("cn")
+        i18n.apply_language(page)
+        summary = page.pk_summary_label.text()
+        assert "基线" in summary
+        assert "项" in summary
+    finally:
+        i18n.set_language("cn")
         page.close()

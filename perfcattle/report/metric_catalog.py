@@ -89,6 +89,8 @@ KPI_COMPARE_RULES = {
     "memory_peak": {"direction": "lower", "threshold": 5.0},
     "memory_growth": {"direction": "lower", "threshold": 5.0},
     "thermal_peak": {"direction": "lower", "threshold": 5.0},
+    "network_total": {"direction": "lower", "threshold": 5.0},
+    "file_io_total": {"direction": "lower", "threshold": 5.0},
     "capture_count": {"direction": "neutral", "threshold": 5.0},
     "capture_complete": {"direction": "higher", "threshold": 5.0},
     "sync_verified": {"direction": "higher", "threshold": 5.0},
@@ -106,6 +108,8 @@ KPI_METRIC_ORDER = (
     "memory_peak",
     "memory_growth",
     "thermal_peak",
+    "network_total",
+    "file_io_total",
     "duration",
     "sample_count",
     "coverage",
@@ -127,6 +131,8 @@ KPI_LABELS = {
     "memory_peak": "内存峰值",
     "memory_growth": "内存增长",
     "thermal_peak": "温度峰值",
+    "network_total": "网络流量",
+    "file_io_total": "文件 IO",
     "capture_count": "捕获数量",
     "capture_complete": "完整捕获",
     "sync_verified": "严格校验",
@@ -143,6 +149,8 @@ KPI_UNITS = {
     "memory_peak": "MB",
     "memory_growth": "MB",
     "thermal_peak": "°C",
+    "network_total": "MB",
+    "file_io_total": "MB",
 }
 
 #: Hotspot kinds use value semantics: slow frames are FPS samples (higher is
