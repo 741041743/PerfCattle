@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 
 from logzero import logger
@@ -43,8 +44,164 @@ from perfcattle.desktop.widgets.charts import LineChartWidget
 from perfcattle.desktop.widgets.log_panel import LogPanel
 from perfcattle.desktop.workers import ServiceWorker, format_exception
 from perfcattle.report.captures import capture_path, frame_summary
+from perfcattle.report.presentation import compare_kpis
 
 _KIND_TITLES = {"frame": "帧调试器", "memory": "内存快照", "other": "其他"}
+_PK_STATUS_LABELS = {
+    "improvement": "改善",
+    "regression": "退化",
+    "unchanged": "未变化",
+    "changed": "变化",
+    "not_available": "未采集",
+}
+
+
+def _parse_pk_log(path):
+    """Parse a PK log file (``HH:MM:SS=value`` lines) into point dicts."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return []
+    points = []
+    for line in lines:
+        line = line.strip()
+        if not line or "=" not in line:
+            continue
+        _timestamp, _sep, raw = line.partition("=")
+        try:
+            value = float(raw.strip())
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(value):
+            continue
+        points.append({"x": float(len(points)), "y": value})
+    return points
+
+
+def _pk_logs_points(report, logs, filename):
+    stem = filename[:-4] if filename.endswith(".log") else filename
+    if isinstance(logs, dict):
+        for key in (stem, filename):
+            value = logs.get(key)
+            if isinstance(value, dict):
+                value = value.get("points") or value.get("data")
+            if isinstance(value, list) and value:
+                points = []
+                for index, item in enumerate(value):
+                    if isinstance(item, dict):
+                        y = item.get("y", item.get("value"))
+                        x = item.get("x", index)
+                    elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                        x, y = item[0], item[1]
+                    else:
+                        x, y = index, item
+                    if isinstance(y, bool):
+                        continue
+                    try:
+                        number = float(y)
+                        x_value = float(x)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(number):
+                        points.append({"x": x_value, "y": number})
+                if points:
+                    return points
+    path = str(_field(report, "path", "") or "")
+    if not path:
+        return []
+    candidate = os.path.join(path, filename)
+    if not os.path.isfile(candidate):
+        scene_name = str(_field(report, "scene", "") or "")
+        if scene_name and os.path.basename(os.path.normpath(path)) != scene_name:
+            candidate = os.path.join(path, scene_name, filename)
+    if not os.path.isfile(candidate):
+        return []
+    return _parse_pk_log(candidate)
+
+
+def _pk_target_reports(report):
+    """Build two synthetic target reports from a PK-mode report.
+
+    The desktop PK report stores ``cpu_app1.log``/``cpu_app2.log`` and similar
+    pairs.  Both targets are mapped onto the normal report presentation model
+    so the shared :func:`compare_kpis` function produces the diff table.
+    """
+    result = _field(report, "result", {}) or {}
+    metadata = _field(report, "metadata", {}) or {}
+    if not isinstance(result, dict):
+        result = {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+    model = str(result.get("model") or metadata.get("model") or "").lower()
+    if model != "pk":
+        return None
+    logs = _field(report, "logs", {}) or {}
+    if not isinstance(logs, dict):
+        logs = {}
+
+    def points(filename):
+        return _pk_logs_points(report, logs, filename)
+
+    targets = []
+    any_data = False
+    for index, label in ((1, "目标 1"), (2, "目标 2")):
+        target_logs = {}
+        cpu = points("cpu_app{}.log".format(index))
+        if cpu:
+            target_logs["cpu"] = {"cpuAppData": cpu}
+            any_data = True
+        mem = points("mem{}.log".format(index))
+        if mem:
+            target_logs["mem"] = {"memTotalData": mem}
+            any_data = True
+        fps = points("fps{}.log".format(index))
+        if fps:
+            target_logs["fps"] = {"fps": fps}
+            any_data = True
+        network = points("network{}.log".format(index))
+        if network:
+            target_logs["flow"] = {"upFlow": network}
+            any_data = True
+        read = points("file_read{}.log".format(index))
+        write = points("file_write{}.log".format(index))
+        if read or write:
+            target_logs["file_io"] = {"read": read, "write": write}
+            any_data = True
+        thermal = {}
+        for sensor in ("cpu", "gpu", "memory", "battery"):
+            sensor_points = points("thermal_{}{}.log".format(sensor, index))
+            if sensor_points:
+                thermal[sensor.upper()] = sensor_points
+        if thermal:
+            target_logs["thermal"] = {"thermal": thermal}
+            any_data = True
+        target_metadata = {
+            "app": metadata.get("app") or result.get("app") or "",
+            "platform": metadata.get("platform") or result.get("platform") or "",
+            "model": "normal",
+            "devices": metadata.get("devices") or result.get("devices") or "",
+        }
+        targets.append(
+            {
+                "scene": label,
+                "metadata": target_metadata,
+                "result": dict(target_metadata),
+                "logs": target_logs,
+                "captures": [],
+                "time_range": {"min": 0.0, "max": 0.0},
+            }
+        )
+    if not any_data:
+        return None
+    return targets
+
+
+def _format_pk_value(value):
+    if value is None:
+        return i18n.translate_text("未采集")
+    text = format_number(value, 2)
+    return i18n.translate_text("未采集") if text == "--" else text
 
 
 
@@ -112,6 +269,8 @@ class AnalysisPage(QWidget):
         self.current_overview = []
         self.stats = {}
         self._pending_scene = None
+        self.pk_rows = []
+        self._pk_reports = None
 
         self._build_ui()
         self._connect_controls()
@@ -184,6 +343,33 @@ class AnalysisPage(QWidget):
         self.stats_label.setObjectName("analysisStatsLabel")
         self.stats_label.setWordWrap(True)
         root.addWidget(self.stats_label)
+
+        self.pk_section = Card(self, margins=(12, 10, 12, 12), spacing=8)
+        self.pk_section.setObjectName("analysisPkSection")
+        pk_header = QHBoxLayout()
+        pk_header.setContentsMargins(0, 0, 0, 0)
+        pk_header.setSpacing(8)
+        pk_title = QLabel("PK 对比", self.pk_section)
+        pk_title.setProperty("role", "sectionTitle")
+        self.pk_summary_label = QLabel("", self.pk_section)
+        self.pk_summary_label.setProperty("role", "sectionSubtitle")
+        pk_header.addWidget(pk_title)
+        pk_header.addStretch(1)
+        pk_header.addWidget(self.pk_summary_label)
+        self.pk_section.layout().addLayout(pk_header)
+        self.pk_diff_table = QTableWidget(0, 7, self.pk_section)
+        self.pk_diff_table.setObjectName("analysisPkTable")
+        self.pk_diff_table.setHorizontalHeaderLabels(
+            ["指标", "基线", "当前", "差值", "变化%", "状态", "阈值"]
+        )
+        self.pk_diff_table.verticalHeader().setVisible(False)
+        self.pk_diff_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.pk_diff_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.pk_diff_table.setAlternatingRowColors(True)
+        self.pk_diff_table.horizontalHeader().setStretchLastSection(True)
+        self.pk_section.layout().addWidget(self.pk_diff_table, 1)
+        self.pk_section.setVisible(False)
+        root.addWidget(self.pk_section, 1)
 
         splitter = QSplitter(Qt.Horizontal, self)
         tree_card = Card(splitter, margins=(12, 10, 12, 12), spacing=8)
@@ -417,6 +603,7 @@ class AnalysisPage(QWidget):
         self.stats_label.setText("暂无数据")
         self.tree.clear()
         self.timeline_table.setRowCount(0)
+        self._render_pk_comparison(None)
 
     def load_scene(self, scene):
         """Load one report scene off the GUI thread and render it."""
@@ -436,7 +623,8 @@ class AnalysisPage(QWidget):
             try:
                 report = service.load_report(scene)
                 overview = _capture_overview(report)
-                return token, True, (report, overview)
+                pk_reports = _pk_target_reports(report)
+                return token, True, (report, overview, pk_reports)
             except Exception as exc:
                 return token, False, format_exception(exc)
 
@@ -455,10 +643,11 @@ class AnalysisPage(QWidget):
             self._log("[错误] 加载报告失败: {}".format(payload))
             self._clear_report_view()
             return
-        report, overview = payload
-        self._apply_report(report, overview)
+        report, overview = payload[0], payload[1]
+        pk_reports = payload[2] if len(payload) > 2 else None
+        self._apply_report(report, overview, pk_reports)
 
-    def _apply_report(self, report, overview):
+    def _apply_report(self, report, overview, pk_reports=None):
         self.current_report = report
         self.current_overview = list(overview or [])
         scene = str(_field(report, "scene", "") or "")
@@ -485,6 +674,73 @@ class AnalysisPage(QWidget):
         self._set_status("已加载报告: {}".format(scene))
         self.reportLoaded.emit(scene)
         self.render_metric()
+        self._render_pk_comparison(pk_reports)
+
+    def _render_pk_comparison(self, pk_reports):
+        self._pk_reports = pk_reports
+        self.pk_rows = []
+        self.pk_diff_table.setRowCount(0)
+        if not pk_reports or len(pk_reports) < 2:
+            self.pk_summary_label.setText("")
+            self.pk_section.setVisible(False)
+            return
+        rows = compare_kpis(
+            pk_reports, baseline_scene=pk_reports[0].get("scene")
+        )
+        rows = [
+            row
+            for row in rows
+            if row.get("baseline") is not None or row.get("current") is not None
+        ]
+        self.pk_rows = rows
+        self.pk_summary_label.setText(
+            i18n.translate_text(
+                "基线: {} · {} 项".format(
+                    pk_reports[0].get("scene") or "", len(rows)
+                )
+            )
+        )
+        self.pk_diff_table.setRowCount(len(rows))
+        for row_index, row in enumerate(rows):
+            label = i18n.translate_text(
+                str(row.get("label") or row.get("metric") or "")
+            )
+            unit = str(row.get("unit") or "")
+            if unit:
+                label = "{} ({})".format(
+                    label, "%" if unit == "ratio" else unit
+                )
+            threshold = row.get("threshold")
+            delta = row.get("delta")
+            percent = row.get("delta_percent")
+            status_source = _PK_STATUS_LABELS.get(
+                row.get("status"), str(row.get("status") or "")
+            )
+            values = [
+                label,
+                _format_pk_value(row.get("baseline")),
+                _format_pk_value(row.get("current")),
+                i18n.translate_text("未采集")
+                if delta is None
+                else "{}{}".format(
+                    "+" if float(delta) > 0 else ("-" if float(delta) < 0 else ""),
+                    format_number(abs(float(delta)), 2),
+                ),
+                "--" if percent is None else "{}{}%".format(
+                    "+" if float(percent) > 0 else "",
+                    format_number(percent, 2),
+                ),
+                i18n.translate_text(status_source),
+                "--"
+                if threshold is None
+                else "{}%".format(format_number(threshold, 1)),
+            ]
+            for column, value in enumerate(values):
+                self.pk_diff_table.setItem(
+                    row_index, column, QTableWidgetItem(str(value))
+                )
+        self.pk_diff_table.resizeColumnsToContents()
+        self.pk_section.setVisible(True)
 
     def _populate_tree(self, logs):
         self.tree.clear()
@@ -543,6 +799,8 @@ class AnalysisPage(QWidget):
     def retranslate(self):
         if self.current_report is not None:
             self.render_metric()
+        if self._pk_reports:
+            self._render_pk_comparison(self._pk_reports)
 
     def render_metric(self):
         key = self.current_metric_key()

@@ -64,3 +64,126 @@ EXTRA_SECTIONS = (
     ("resources", "Unity 渲染资源", "Unity Render Resources"),
     ("gpu", "GPU 扩展", "GPU Details"),
 )
+
+# ---------------------------------------------------------------------------
+# Report KPI comparison rules (Task 6)
+#
+# Shared by the pure comparison functions and the desktop compare page.  A
+# metric's direction describes which delta is good:
+#   "higher"  -> an increase is an improvement (FPS, coverage, capture count)
+#   "lower"   -> an increase is a regression (CPU/GPU/Render time, memory,
+#                thermal, Jank)
+#   "neutral" -> informational metrics that never become regressions
+# ``threshold`` is the minimum relative change (in percent) required before a
+# delta is marked as improvement / regression; tiny noise stays "unchanged".
+KPI_COMPARE_RULES = {
+    "duration": {"direction": "neutral", "threshold": 5.0},
+    "sample_count": {"direction": "neutral", "threshold": 5.0},
+    "coverage": {"direction": "higher", "threshold": 5.0},
+    "fps_avg": {"direction": "higher", "threshold": 5.0},
+    "fps_p1": {"direction": "higher", "threshold": 5.0},
+    "jank_count": {"direction": "lower", "threshold": 5.0},
+    "cpu_p95": {"direction": "lower", "threshold": 5.0},
+    "gpu_p95": {"direction": "lower", "threshold": 5.0},
+    "render_p95": {"direction": "lower", "threshold": 5.0},
+    "memory_peak": {"direction": "lower", "threshold": 5.0},
+    "memory_growth": {"direction": "lower", "threshold": 5.0},
+    "thermal_peak": {"direction": "lower", "threshold": 5.0},
+    "capture_count": {"direction": "neutral", "threshold": 5.0},
+    "capture_complete": {"direction": "higher", "threshold": 5.0},
+    "sync_verified": {"direction": "higher", "threshold": 5.0},
+}
+DEFAULT_COMPARE_THRESHOLD = 5.0
+
+#: Preferred display order for KPI diff tables / cards.
+KPI_METRIC_ORDER = (
+    "fps_avg",
+    "fps_p1",
+    "jank_count",
+    "cpu_p95",
+    "gpu_p95",
+    "render_p95",
+    "memory_peak",
+    "memory_growth",
+    "thermal_peak",
+    "duration",
+    "sample_count",
+    "coverage",
+    "capture_count",
+    "capture_complete",
+    "sync_verified",
+)
+
+KPI_LABELS = {
+    "duration": "采集时长",
+    "sample_count": "样本数",
+    "coverage": "覆盖率",
+    "fps_avg": "平均 FPS",
+    "fps_p1": "FPS 1% Low",
+    "jank_count": "Jank 次数",
+    "cpu_p95": "CPU P95",
+    "gpu_p95": "GPU P95",
+    "render_p95": "Render P95",
+    "memory_peak": "内存峰值",
+    "memory_growth": "内存增长",
+    "thermal_peak": "温度峰值",
+    "capture_count": "捕获数量",
+    "capture_complete": "完整捕获",
+    "sync_verified": "严格校验",
+}
+
+KPI_UNITS = {
+    "duration": "s",
+    "sample_count": "个",
+    "coverage": "ratio",
+    "fps_avg": "fps",
+    "fps_p1": "fps",
+    "jank_count": "次",
+    "render_p95": "ms",
+    "memory_peak": "MB",
+    "memory_growth": "MB",
+    "thermal_peak": "°C",
+}
+
+#: Hotspot kinds use value semantics: slow frames are FPS samples (higher is
+#: better), while Jank / thermal / memory / GPU hotspots worsen when they grow.
+HOTSPOT_DIRECTIONS = {
+    "slow_frame": "higher",
+    "jank": "lower",
+    "thermal": "lower",
+    "memory_growth": "lower",
+    "memory": "lower",
+    "gpu": "lower",
+    "unity": "lower",
+    "frame": "lower",
+    "event": "lower",
+    "capture": "lower",
+    "anomaly": "lower",
+}
+
+
+def kpi_direction(key):
+    rule = KPI_COMPARE_RULES.get(str(key or ""))
+    if rule:
+        return rule["direction"]
+    return "neutral"
+
+
+def kpi_threshold(key):
+    rule = KPI_COMPARE_RULES.get(str(key or ""))
+    if rule:
+        return float(rule["threshold"])
+    return DEFAULT_COMPARE_THRESHOLD
+
+
+def kpi_label(key):
+    text = str(key or "")
+    return KPI_LABELS.get(text, text)
+
+
+def kpi_unit(key):
+    return KPI_UNITS.get(str(key or ""), "")
+
+
+def hotspot_direction(kind):
+    return HOTSPOT_DIRECTIONS.get(str(kind or ""), "lower")

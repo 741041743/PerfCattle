@@ -10,6 +10,19 @@ from __future__ import annotations
 import math
 from dataclasses import asdict, dataclass, is_dataclass
 
+from perfcattle.report.metric_catalog import (
+    DEFAULT_COMPARE_THRESHOLD,
+    KPI_COMPARE_RULES,
+    KPI_LABELS,
+    KPI_METRIC_ORDER,
+    KPI_UNITS,
+    hotspot_direction,
+    kpi_direction,
+    kpi_label,
+    kpi_threshold,
+    kpi_unit,
+)
+
 REPORT_TYPES = (
     "unified_frame",
     "gpu_frame",
@@ -1758,3 +1771,553 @@ def build_presentation(report) -> ReportPresentation:
         recommendations=recommendations,
         summary=report_summary_text(report_type, completeness, health),
     )
+
+
+# --------------------------------------------------------------- comparison
+
+COMPARE_STATUS_IMPROVEMENT = "improvement"
+COMPARE_STATUS_REGRESSION = "regression"
+COMPARE_STATUS_UNCHANGED = "unchanged"
+COMPARE_STATUS_CHANGED = "changed"
+COMPARE_STATUS_NOT_AVAILABLE = "not_available"
+
+
+def _compare_scene(report, fallback=""):
+    if isinstance(report, dict):
+        for key in ("scene", "name", "id"):
+            value = report.get(key)
+            if value not in (None, ""):
+                return str(value)
+        return str(fallback)
+    for key in ("scene", "name", "id"):
+        value = getattr(report, key, None)
+        if value not in (None, ""):
+            return str(value)
+    return str(fallback)
+
+
+def _compare_entries(reports):
+    """Normalise report inputs into ``[(scene, report), ...]``."""
+    if reports is None or isinstance(reports, (str, bytes)):
+        return []
+    if isinstance(reports, dict):
+        report_keys = {
+            "scene",
+            "presentation",
+            "kpis",
+            "logs",
+            "result",
+            "metadata",
+            "hotspots",
+            "report_type",
+        }
+        if any(key in reports for key in report_keys):
+            return [(_compare_scene(reports), reports)]
+        return [(str(scene), report) for scene, report in reports.items()]
+    try:
+        items = list(reports)
+    except TypeError:
+        return []
+    entries = []
+    for index, item in enumerate(items):
+        if (
+            isinstance(item, (tuple, list))
+            and len(item) == 2
+            and isinstance(item[0], str)
+        ):
+            entries.append((str(item[0]), item[1]))
+        else:
+            entries.append((_compare_scene(item, str(index)), item))
+    return entries
+
+
+def _presentation_mapping(value):
+    if value is None:
+        return {}
+    data = _presentation_dict(value)
+    return data if isinstance(data, dict) else {}
+
+
+def _comparison_presentation(report):
+    """Return a presentation-like dict for any supported report shape."""
+    candidate = None
+    if isinstance(report, dict):
+        candidate = report.get("presentation")
+    else:
+        candidate = getattr(report, "presentation", None)
+    presentation = _presentation_mapping(candidate)
+    if presentation and any(
+        key in presentation
+        for key in ("report_type", "kpis", "completeness", "hotspots")
+    ):
+        return presentation
+
+    raw = report if isinstance(report, dict) else None
+    if raw is None:
+        raw = _mapping(report)
+    if not isinstance(raw, dict):
+        raw = {}
+
+    if "presentation" in raw and isinstance(raw.get("presentation"), dict):
+        presentation = _presentation_mapping(raw.get("presentation"))
+        if presentation:
+            return presentation
+
+    has_direct = any(key in raw for key in ("kpis", "hotspots", "report_type"))
+    direct_kpis = {}
+    for key in list(KPI_COMPARE_RULES) + list(KPI_LABELS):
+        if key in raw and key not in ("kpis", "hotspots", "report_type"):
+            direct_kpis[key] = raw.get(key)
+    if has_direct or direct_kpis:
+        kpis = raw.get("kpis")
+        if kpis is None and direct_kpis:
+            kpis = [
+                {
+                    "key": key,
+                    "value": value,
+                    "label": kpi_label(key),
+                    "unit": kpi_unit(key),
+                }
+                for key, value in direct_kpis.items()
+            ]
+        presentation = {
+            "report_type": raw.get("report_type")
+            or (
+                "performance"
+                if direct_kpis
+                or raw.get("kpis") is not None
+                or raw.get("hotspots") is not None
+                else ""
+            ),
+            "kpis": kpis if kpis is not None else [],
+            "hotspots": raw.get("hotspots") if raw.get("hotspots") is not None else [],
+            "completeness": raw.get("completeness")
+            if isinstance(raw.get("completeness"), dict)
+            else {"status": "complete"},
+        }
+        # Objects/dicts carrying raw logs should still be analysed when no
+        # explicit kpi list was supplied.
+        if kpis is None and (
+            raw.get("logs") or raw.get("result") or raw.get("metadata")
+        ):
+            try:
+                built = _presentation_dict(build_presentation(raw))
+                if built:
+                    return built
+            except Exception:
+                pass
+        return presentation
+
+    if any(key in raw for key in ("logs", "result", "metadata", "captures")):
+        try:
+            built = _presentation_dict(build_presentation(raw))
+            if built:
+                return built
+        except Exception:
+            pass
+    return {}
+
+
+def _comparison_kpi_map(presentation):
+    """Extract ``key -> {value, label, unit}`` with missing values as ``None``."""
+    if not isinstance(presentation, dict) or not presentation:
+        return {}
+    raw = presentation.get("kpis")
+    entries = _kpi_entries(raw)
+    result = {}
+    for key, item in entries.items():
+        item = item if isinstance(item, dict) else {}
+        status = _as_text(item.get("status")).lower()
+        value = None
+        if status not in ("not_collected", "not_available"):
+            value = _as_float(item.get("value"))
+            if value is None and status == "" and item.get("value") is None:
+                value = None
+        label = _as_text(item.get("label")) or kpi_label(key)
+        unit = _as_text(item.get("unit")) or kpi_unit(key)
+        result[str(key)] = {"value": value, "label": label, "unit": unit}
+    return result
+
+
+def _ordered_metric_keys(*maps):
+    seen = []
+    for mapping in maps:
+        for key in mapping:
+            if key not in seen:
+                seen.append(str(key))
+    order = {key: index for index, key in enumerate(KPI_METRIC_ORDER)}
+    return sorted(
+        seen,
+        key=lambda key: (
+            0 if key in order else 1,
+            order.get(key, 0),
+            key,
+        ),
+    )
+
+
+def _compare_status(delta, delta_percent, direction, threshold):
+    try:
+        threshold = float(threshold)
+    except (TypeError, ValueError):
+        threshold = DEFAULT_COMPARE_THRESHOLD
+    if delta is None:
+        return COMPARE_STATUS_NOT_AVAILABLE
+    if delta == 0:
+        return COMPARE_STATUS_UNCHANGED
+    if delta_percent is not None and abs(delta_percent) < abs(threshold):
+        return COMPARE_STATUS_UNCHANGED
+    if direction == "neutral":
+        return COMPARE_STATUS_CHANGED
+    if direction == "higher":
+        return (
+            COMPARE_STATUS_IMPROVEMENT
+            if delta > 0
+            else COMPARE_STATUS_REGRESSION
+        )
+    if direction == "lower":
+        return (
+            COMPARE_STATUS_IMPROVEMENT
+            if delta < 0
+            else COMPARE_STATUS_REGRESSION
+        )
+    return COMPARE_STATUS_CHANGED
+
+
+def _delta_percent(delta, baseline):
+    if delta is None or baseline is None:
+        return None
+    if abs(baseline) < 1e-12:
+        return None
+    return _round(delta / abs(baseline) * 100.0, 2)
+
+
+def compare_kpis(reports, baseline_scene) -> list[dict]:
+    """Compare numeric KPIs of every report against ``baseline_scene``.
+
+    Returns one row per ``(current scene, metric)`` with ``baseline``,
+    ``current``, ``delta``, ``delta_percent``, ``status`` and ``threshold``.
+    Missing data (either side is ``None``/not collected) yields
+    ``status="not_available"`` and never fabricates a zero.  Directions come
+    from :mod:`perfcattle.report.metric_catalog`: FPS/coverage prefer higher
+    values while CPU/GPU/Render time, memory, temperature and Jank prefer lower
+    values.
+    """
+    entries = _compare_entries(reports)
+    if not entries:
+        return []
+    scene_text = _as_text(baseline_scene)
+    if not scene_text:
+        scene_text = entries[0][0]
+    baseline_entry = next(
+        (entry for entry in entries if entry[0] == scene_text), None
+    )
+    if baseline_entry is None:
+        return []
+    base_scene, base_report = baseline_entry
+    base_map = _comparison_kpi_map(_comparison_presentation(base_report))
+
+    rows = []
+    for scene, report in entries:
+        if scene == base_scene:
+            continue
+        current_map = _comparison_kpi_map(_comparison_presentation(report))
+        for metric in _ordered_metric_keys(base_map, current_map):
+            base_item = base_map.get(metric) or {}
+            cur_item = current_map.get(metric) or {}
+            baseline_value = base_item.get("value")
+            current_value = cur_item.get("value")
+            label = (
+                cur_item.get("label")
+                if cur_item.get("label") not in (None, "")
+                else base_item.get("label") or kpi_label(metric)
+            )
+            unit = (
+                cur_item.get("unit")
+                if cur_item.get("unit") not in (None, "")
+                else base_item.get("unit") or kpi_unit(metric)
+            )
+            direction = kpi_direction(metric)
+            threshold = kpi_threshold(metric)
+            row = {
+                "metric": metric,
+                "key": metric,
+                "label": label,
+                "unit": unit,
+                "scene": scene,
+                "current_scene": scene,
+                "baseline_scene": base_scene,
+                "baseline": baseline_value,
+                "baseline_value": baseline_value,
+                "current": current_value,
+                "value": current_value,
+                "delta": None,
+                "delta_percent": None,
+                "status": COMPARE_STATUS_NOT_AVAILABLE,
+                "threshold": threshold,
+                "direction": direction,
+            }
+            if baseline_value is None or current_value is None:
+                rows.append(row)
+                continue
+            delta = _round(current_value - baseline_value, 4)
+            delta_percent = _delta_percent(delta, baseline_value)
+            row["delta"] = delta
+            row["delta_percent"] = delta_percent
+            row["status"] = _compare_status(
+                delta, delta_percent, direction, threshold
+            )
+            rows.append(row)
+    return rows
+
+
+_RISK_RANK = {"critical": 2, "warning": 1, "info": 0, "good": 0, "ok": 0}
+
+
+def _hotspot_available(presentation):
+    if not isinstance(presentation, dict) or not presentation:
+        return False
+    report_type = _as_text(presentation.get("report_type"))
+    if not report_type or report_type == "incomplete":
+        return False
+    completeness = _sub_dict(presentation.get("completeness"))
+    if _as_text(completeness.get("status")) == "incomplete":
+        return False
+    return True
+
+
+def _hotspot_groups(presentation):
+    groups = {}
+    for item in _sub_list(presentation.get("hotspots")):
+        if not isinstance(item, dict):
+            continue
+        kind = _as_text(item.get("type")) or "hotspot"
+        label = _as_text(item.get("label"))
+        if kind == "thermal":
+            key = "thermal:{}".format(
+                label or _as_text(item.get("source")) or "sensor"
+            )
+        else:
+            key = kind
+        value = _as_float(item.get("value"))
+        risk = _as_text(item.get("risk")).lower() or "warning"
+        group = groups.get(key)
+        if group is None:
+            group = {
+                "type": kind,
+                "label": label or kind,
+                "count": 0,
+                "values": [],
+                "risk_rank": _RISK_RANK.get(risk, 1),
+                "risk": risk,
+                "unit": _as_text(item.get("unit")),
+                "threshold": _as_float(item.get("threshold")),
+            }
+            groups[key] = group
+        group["count"] += 1
+        if value is not None:
+            group["values"].append(value)
+        rank = _RISK_RANK.get(risk, 1)
+        if rank > group["risk_rank"]:
+            group["risk_rank"] = rank
+            group["risk"] = risk
+        if not group["unit"] and _as_text(item.get("unit")):
+            group["unit"] = _as_text(item.get("unit"))
+        if group["threshold"] is None:
+            group["threshold"] = _as_float(item.get("threshold"))
+    for key, group in groups.items():
+        direction = hotspot_direction(group["type"])
+        values = group["values"]
+        group["worst"] = (
+            (min(values) if direction == "higher" else max(values))
+            if values
+            else None
+        )
+    return groups
+
+
+def compare_hotspots(reports, baseline_scene, top_n=None) -> list[dict]:
+    """Compare aggregated hotspot groups against ``baseline_scene``.
+
+    Hotspot values follow each kind's severity direction (slow-frame FPS is
+    better when higher, Jank/thermal/memory are better when lower).  Rows are
+    sorted with regressions first (largest score first); ``top_n`` slices the
+    result when provided.  Unreadable/incomplete reports yield
+    ``status="not_available"`` instead of treating absent hotspots as zero.
+    """
+    entries = _compare_entries(reports)
+    if not entries:
+        return []
+    scene_text = _as_text(baseline_scene)
+    if not scene_text:
+        scene_text = entries[0][0]
+    baseline_entry = next(
+        (entry for entry in entries if entry[0] == scene_text), None
+    )
+    if baseline_entry is None:
+        return []
+    base_scene, base_report = baseline_entry
+    base_presentation = _comparison_presentation(base_report)
+    base_available = _hotspot_available(base_presentation)
+    base_groups = (
+        _hotspot_groups(base_presentation) if base_available else {}
+    )
+
+    rows = []
+    for scene, report in entries:
+        if scene == base_scene:
+            continue
+        current_presentation = _comparison_presentation(report)
+        current_available = _hotspot_available(current_presentation)
+        current_groups = (
+            _hotspot_groups(current_presentation)
+            if current_available
+            else {}
+        )
+        keys = list(base_groups)
+        for key in current_groups:
+            if key not in keys:
+                keys.append(key)
+        for key in keys:
+            base_group = base_groups.get(key)
+            cur_group = current_groups.get(key)
+            kind = (cur_group or base_group or {}).get("type") or "hotspot"
+            label = (
+                (cur_group or {}).get("label")
+                or (base_group or {}).get("label")
+                or kind
+            )
+            unit = (
+                (cur_group or {}).get("unit")
+                or (base_group or {}).get("unit")
+                or ""
+            )
+            threshold = DEFAULT_COMPARE_THRESHOLD
+            risk = (
+                (cur_group or {}).get("risk")
+                or (base_group or {}).get("risk")
+                or ""
+            )
+            row = {
+                "scene": scene,
+                "current_scene": scene,
+                "baseline_scene": base_scene,
+                "type": kind,
+                "kind": kind,
+                "key": key,
+                "label": label,
+                "unit": unit,
+                "baseline_count": (
+                    base_group["count"] if base_group else 0
+                )
+                if base_available
+                else None,
+                "count": (cur_group["count"] if cur_group else 0)
+                if current_available
+                else None,
+                "baseline_value": (
+                    base_group["worst"] if base_group else None
+                )
+                if base_available
+                else None,
+                "value": (cur_group["worst"] if cur_group else None)
+                if current_available
+                else None,
+                "delta": None,
+                "delta_percent": None,
+                "count_delta": None,
+                "status": COMPARE_STATUS_NOT_AVAILABLE,
+                "threshold": threshold,
+                "risk": risk,
+                "score": 0.0,
+                "value_threshold": (
+                    (cur_group or {}).get("threshold")
+                    or (base_group or {}).get("threshold")
+                ),
+            }
+            if not base_available or not current_available:
+                rows.append(row)
+                continue
+
+            base_count = row["baseline_count"]
+            cur_count = row["count"]
+            count_delta = cur_count - base_count
+            row["count_delta"] = count_delta
+            base_value = row["baseline_value"]
+            cur_value = row["value"]
+            delta = None
+            delta_percent = None
+            if base_value is not None and cur_value is not None:
+                delta = _round(cur_value - base_value, 4)
+                delta_percent = _delta_percent(delta, base_value)
+                row["delta"] = delta
+                row["delta_percent"] = delta_percent
+
+            direction = hotspot_direction(kind)
+            value_status = COMPARE_STATUS_UNCHANGED
+            if delta is not None:
+                value_status = _compare_status(
+                    delta, delta_percent, direction, threshold
+                )
+            risk_delta = (
+                (cur_group.get("risk_rank", 0) if cur_group else 0)
+                - (base_group.get("risk_rank", 0) if base_group else 0)
+            )
+            status = COMPARE_STATUS_UNCHANGED
+            if count_delta > 0:
+                status = COMPARE_STATUS_REGRESSION
+            elif count_delta < 0:
+                status = COMPARE_STATUS_IMPROVEMENT
+            elif value_status in (
+                COMPARE_STATUS_REGRESSION,
+                COMPARE_STATUS_IMPROVEMENT,
+            ):
+                status = value_status
+            elif risk_delta > 0:
+                status = COMPARE_STATUS_REGRESSION
+            elif risk_delta < 0:
+                status = COMPARE_STATUS_IMPROVEMENT
+            row["status"] = status
+            if status == COMPARE_STATUS_REGRESSION:
+                count_part = (
+                    abs(count_delta) * 100.0 if count_delta > 0 else 0.0
+                )
+                value_part = (
+                    abs(delta_percent)
+                    if delta_percent is not None
+                    else (abs(delta) if delta else 0.0)
+                )
+                score = count_part + value_part
+                if risk_delta > 0:
+                    score += 25.0 * risk_delta
+                if score <= 0:
+                    score = 1.0
+                row["score"] = _round(score, 2)
+            rows.append(row)
+
+    status_order = {
+        COMPARE_STATUS_REGRESSION: 0,
+        COMPARE_STATUS_IMPROVEMENT: 1,
+        COMPARE_STATUS_CHANGED: 1,
+        COMPARE_STATUS_UNCHANGED: 2,
+        COMPARE_STATUS_NOT_AVAILABLE: 3,
+    }
+    rows.sort(
+        key=lambda item: (
+            status_order.get(item.get("status"), 9),
+            -float(item.get("score") or 0.0),
+            item.get("scene", ""),
+            item.get("type", ""),
+            item.get("label", ""),
+        )
+    )
+    if top_n is not None:
+        try:
+            limit = int(top_n)
+        except (TypeError, ValueError):
+            limit = None
+        if limit is not None:
+            if limit <= 0:
+                return []
+            rows = rows[:limit]
+    return rows
