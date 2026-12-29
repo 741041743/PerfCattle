@@ -210,6 +210,7 @@ class ReportEvidencePanel(QWidget):
                 "missing",
                 "invalid",
                 "failed",
+                "error",
                 "unavailable",
             )
             available = not blocked

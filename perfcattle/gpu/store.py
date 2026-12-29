@@ -295,16 +295,15 @@ def _lightweight_entry_from_directory(
             )
         )
     files_ok = binary_ok and sidecar_ok
-    manifest_declares_state = bool(
-        raw and ("complete" in raw or "valid" in raw)
+    manifest_declares_complete = bool(raw and "complete" in raw)
+    verified = bool(
+        files_ok and manifest_declares_complete and not errors
     )
-    verified = bool(files_ok and manifest_declares_state and not errors)
     manifest_valid = (
         (raw.get("valid") is not False)
         and not (isinstance(raw_errors, list) and raw_errors)
     )
     valid = bool(files_ok and manifest_valid and not errors)
-    complete = bool(valid and raw.get("complete") is True)
     summary = (
         dict(raw.get("summary"))
         if isinstance(raw.get("summary"), dict)
@@ -333,7 +332,6 @@ def _lightweight_entry_from_directory(
         "kind": "gpu",
         "path": relative,
         "api": str(raw.get("api") or summary.get("api") or ""),
-        "complete": complete,
         "created_at": str(raw.get("created_at") or ""),
         "summary": summary,
         "event_count": raw.get(
@@ -349,6 +347,8 @@ def _lightweight_entry_from_directory(
         "has_thumbnail": has_thumbnail,
         "thumbnail": dict(thumbnail) if has_thumbnail else None,
     }
+    if not files_ok or manifest_declares_complete:
+        entry["complete"] = bool(valid and raw.get("complete") is True)
     for key in (
         "exe",
         "args",

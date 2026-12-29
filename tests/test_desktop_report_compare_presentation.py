@@ -1760,3 +1760,164 @@ def test_compare_page_english_units_are_translated():
     finally:
         i18n.set_language("cn")
         page.close()
+
+
+def test_compare_page_worker_none_does_not_recurse(monkeypatch):
+    service = FakeReportService()
+    service.documents["scene_a"] = _report_data("scene_a", _logs(fps=60.0))
+    service.documents["scene_b"] = _report_data("scene_b", _logs(fps=50.0))
+    page = ComparePage(service, worker_runner=lambda *a, **k: None)
+    try:
+        page._reports = {
+            "scene_a": service.documents["scene_a"],
+            "scene_b": service.documents["scene_b"],
+        }
+        page._compare_scenes = ["scene_a", "scene_b"]
+        page._populate_baseline_combo(["scene_a", "scene_b"])
+        page.compare(["scene_a", "scene_b"])
+        assert page.status_label.text() in ("服务已关闭", "对比失败")
+        # Cache miss must not recurse when the worker runner returns None.
+        page._render_comparison()
+        assert page.status_label.text() in ("服务已关闭", "对比失败")
+        assert page.diff_rows == []
+    finally:
+        page.close()
+
+
+def test_compare_page_closed_service_does_not_dispatch_worker():
+    service = FakeReportService()
+    service.documents["scene_a"] = _report_data("scene_a", _logs(fps=60.0))
+    service.documents["scene_b"] = _report_data("scene_b", _logs(fps=50.0))
+    page = ComparePage(service)
+    try:
+        page._reports = {
+            "scene_a": service.documents["scene_a"],
+            "scene_b": service.documents["scene_b"],
+        }
+        page._compare_scenes = ["scene_a", "scene_b"]
+        page._populate_baseline_combo(["scene_a", "scene_b"])
+        service.is_closed = True
+        page._render_comparison()
+        assert "服务已关闭" in page.status_label.text()
+        assert page.diff_rows == []
+        assert page.hotspot_rows == []
+    finally:
+        page.close()
+
+
+def test_compare_page_main_worker_exception_reports_failure(monkeypatch):
+    import perfcattle.desktop.pages.compare_page as compare_page_module
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("compare exploded")
+
+    monkeypatch.setattr(compare_page_module, "compare_kpis", boom)
+    service = FakeReportService()
+    service.documents["scene_a"] = _report_data("scene_a", _logs(fps=60.0))
+    service.documents["scene_b"] = _report_data("scene_b", _logs(fps=50.0))
+    page = ComparePage(service)
+    try:
+        page.compare(["scene_a", "scene_b"])
+        assert _wait_until(lambda: "对比失败" in page.status_label.text())
+        assert "compare exploded" in page.log_panel.text()
+        assert page._pending_baseline is None
+    finally:
+        page.close()
+
+
+def test_compare_page_recompare_keeps_non_first_baseline_without_cache_miss(
+    monkeypatch,
+):
+    import perfcattle.desktop.pages.compare_page as compare_page_module
+
+    calls = {"kpi": 0, "hotspot": 0}
+    original_kpi = compare_page_module.compare_kpis
+    original_hotspot = compare_page_module.compare_hotspots
+
+    def tracked_kpi(*args, **kwargs):
+        calls["kpi"] += 1
+        return original_kpi(*args, **kwargs)
+
+    def tracked_hotspot(*args, **kwargs):
+        calls["hotspot"] += 1
+        return original_hotspot(*args, **kwargs)
+
+    monkeypatch.setattr(compare_page_module, "compare_kpis", tracked_kpi)
+    monkeypatch.setattr(
+        compare_page_module, "compare_hotspots", tracked_hotspot
+    )
+    service = FakeReportService()
+    service.documents["scene_a"] = _report_data(
+        "scene_a", _logs(fps=60.0, mem=100.0)
+    )
+    service.documents["scene_b"] = _report_data(
+        "scene_b", _logs(fps=50.0, mem=125.0)
+    )
+    page = ComparePage(service)
+    try:
+        page.compare(["scene_a", "scene_b"])
+        assert _wait_until(lambda: page.diff_table.rowCount() > 0)
+        index = page.baseline_combo.findData("scene_b")
+        assert index >= 0
+        page.baseline_combo.setCurrentIndex(index)
+        assert _wait_until(
+            lambda: page.baseline_scene() == "scene_b"
+            and any(row["scene"] == "scene_a" for row in page.diff_rows)
+        )
+        calls_before = dict(calls)
+
+        page.compare(["scene_a", "scene_b"])
+        assert _wait_until(
+            lambda: page.baseline_scene() == "scene_b"
+            and any(
+                row.get("metric") == "memory_peak"
+                and row.get("status") == "improvement"
+                for row in page.diff_rows
+            )
+        )
+        # Recompare computes exactly once using the retained baseline.
+        assert calls["kpi"] == calls_before["kpi"] + 1
+        assert calls["hotspot"] == calls_before["hotspot"] + 1
+        time.sleep(0.05)
+        QApplication.processEvents()
+        assert calls["kpi"] == calls_before["kpi"] + 1
+        assert service.load_calls[-2:] == ["scene_a", "scene_b"]
+    finally:
+        page.close()
+
+
+def test_compare_hotspots_adds_missing_channel_row_when_other_keys_exist():
+    base = {
+        "scene": "base",
+        "result": {"app": "demo", "platform": "Android", "model": "normal"},
+        "logs": {
+            "cpu": {"cpuAppData": [{"x": 0, "y": 10.0}]},
+            "mem": {"memTotalData": [{"x": 0, "y": 100.0}]},
+            "fps": {
+                "fps": [{"x": float(i), "y": 60.0} for i in range(5)],
+                "jank": [{"x": 0.0, "y": 0.0}],
+            },
+            "thermal": {
+                "thermal": {"CPU": [{"x": 0.0, "y": 52.0}]}
+            },
+        },
+        "captures": [],
+    }
+    current = {
+        "scene": "new",
+        "result": {"app": "demo", "platform": "Android", "model": "normal"},
+        "logs": {
+            "cpu": {"cpuAppData": [{"x": 0, "y": 10.0}]},
+            "mem": {"memTotalData": [{"x": 0, "y": 100.0}]},
+            "thermal": {
+                "thermal": {"CPU": [{"x": 0.0, "y": 40.0}]}
+            },
+        },
+        "captures": [],
+    }
+    rows = compare_hotspots([base, current], baseline_scene="base")
+    assert any(row["type"] == "thermal" for row in rows)
+    slow = next(row for row in rows if row["type"] == "slow_frame")
+    assert slow["status"] == "not_available"
+    assert slow["current_available"] is False
+    assert slow["score"] is None

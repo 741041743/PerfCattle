@@ -573,6 +573,12 @@ class DesktopService(QObject):
         if self._closed:
             return
         self._closed = True
+        mark_core_closed = getattr(self._core, "mark_closed", None)
+        if callable(mark_core_closed):
+            try:
+                mark_core_closed()
+            except Exception:
+                logger.exception("failed to mark core service closed")
         unsubscribe = self._unsubscribe
         self._unsubscribe = None
         if callable(unsubscribe):

@@ -941,3 +941,45 @@ def test_report_evidence_panel_rejects_paths_when_base_dir_is_empty_string(
         assert "路径超出报告目录" in panel.buttons()[0].toolTip()
     finally:
         panel.close()
+
+
+def test_line_chart_without_series_ignores_reference_lines():
+    chart = LineChartWidget()
+    try:
+        chart.set_series([])
+        chart.set_reference_lines(
+            [
+                {"value": 60.0, "label": "60 FPS"},
+                {"value": 30.0, "label": "30 FPS"},
+            ]
+        )
+        assert chart.has_data() is False
+        assert chart._bounds() is None
+        chart.resize(480, 320)
+        chart.show()
+        QApplication.processEvents()
+        assert not chart.grab().isNull()
+        assert chart._annotation_pixels == []
+        assert chart._series_pixels == []
+    finally:
+        chart.close()
+
+
+def test_report_evidence_panel_blocks_error_status(tmp_path):
+    existing = tmp_path / "frame.json"
+    existing.write_text("{}", encoding="utf-8")
+    panel = ReportEvidencePanel()
+    try:
+        panel.set_evidence(
+            [
+                {
+                    "kind": "capture",
+                    "label": "errored",
+                    "path": str(existing),
+                    "status": "error",
+                }
+            ]
+        )
+        assert panel.buttons()[0].isEnabled() is False
+    finally:
+        panel.close()

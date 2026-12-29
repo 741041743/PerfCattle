@@ -1091,13 +1091,6 @@ def test_reports_page_card_enriches_real_metrics_from_load_report(
         reports = service.list_reports()
         assert reports[0].fps_p1 is None
         assert reports[0].anomaly_count is None
-        page._apply_reports(reports)
-        assert calls == []
-        assert page.card_view.rowCount() == 0
-
-        page.toggle_view("card")
-        card = page.card_view.card_for("scene_real")
-        assert card is not None
         expected_fps = format_metric(kpis["fps_p1"]["value"])
         expected_cpu = format_metric(
             kpis["cpu_p95"]["value"], kpis["cpu_p95"]["unit"]
@@ -1105,11 +1098,19 @@ def test_reports_page_card_enriches_real_metrics_from_load_report(
         expected_mem = format_metric(
             kpis["memory_peak"]["value"], kpis["memory_peak"]["unit"]
         )
+        page._apply_reports(reports)
+        assert page.card_view.rowCount() == 0
         assert _wait_until(
-            lambda: expected_fps in card.text()
-            and expected_cpu in card.text()
-            and expected_mem in card.text()
+            lambda: calls == ["scene_real"]
+            and len(page._card_enrichment_cache) == 1
+            and not page._card_enrich_pending
+            and not page._card_enrich_inflight
         )
+        assert page.table.table.item(0, 8).text() == str(expected_anomaly)
+
+        page.toggle_view("card")
+        card = page.card_view.card_for("scene_real")
+        assert card is not None
         text = card.text()
         assert "FPS P1%: {}".format(expected_fps) in text
         assert "CPU P95: {}".format(expected_cpu) in text
@@ -1472,7 +1473,9 @@ def test_reports_page_card_footer_shows_remaining_and_load_more(tmp_path):
             )
             for index in range(3)
         ])
-        assert page.card_footer.isHidden()
+        # Table view exposes the same enrichment footer/load-more controls.
+        assert not page.card_footer.isHidden()
+        assert "2" in page.card_enrich_status_label.text()
         page.toggle_view("card")
         assert not page.card_footer.isHidden()
         assert "2" in page.card_enrich_status_label.text()
@@ -2877,5 +2880,48 @@ def test_reports_page_enrichment_builds_presentation_in_worker_thread(
         )
         assert build_threads
         assert all(tid != main_thread for tid in build_threads)
+    finally:
+        page.close()
+
+
+def test_reports_page_table_view_footer_loads_more_and_finishes(tmp_path):
+    service = FakeReportService(tmp_path)
+    for index in range(4):
+        report = _report_data("scene_{}".format(index), logs={})
+        report.presentation = _card_presentation(
+            fps=20.0 + index, report_type="performance"
+        )
+        service.documents["scene_{}".format(index)] = report
+    page = ReportsPage(service)
+    page.CARD_ENRICH_BATCH_SIZE = 2
+    try:
+        page._apply_reports([
+            ReportInfo(
+                scene="scene_{}".format(index),
+                ctime="t-{}".format(index),
+                report_type="performance",
+            )
+            for index in range(4)
+        ])
+        assert page.view_mode == "table"
+        assert not page.card_footer.isHidden()
+        assert _wait_until(
+            lambda: len(page._card_enrichment_cache) == 2
+            and not page._card_enrich_pending
+            and not page._card_enrich_inflight
+        )
+        assert not page.card_footer.isHidden()
+        assert "2" in page.card_enrich_status_label.text()
+        page.load_more_button.click()
+        assert _wait_until(
+            lambda: len(page._card_enrichment_cache) == 4
+            and not page._card_enrich_pending
+            and not page._card_enrich_inflight
+        )
+        assert _wait_until(lambda: page.card_footer.isHidden())
+        assert all(
+            page.table.table.item(row, 8).text() != "未采集"
+            for row in range(page.table.rowCount())
+        )
     finally:
         page.close()

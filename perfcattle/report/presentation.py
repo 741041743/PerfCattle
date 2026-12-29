@@ -899,6 +899,8 @@ def card_enrichment_from_report(report) -> dict | None:
     dictionaries. Falls back to ``build_presentation`` when no presentation
     was attached. Returns ``None`` if nothing usable can be derived.
     """
+    if report is None:
+        return None
     if isinstance(report, dict):
         candidate = report.get("presentation")
     else:
@@ -2524,6 +2526,39 @@ def _hotspot_instances(group):
     return list(group.get("instances") or [])
 
 
+def _build_standard_channel_row(
+    scene,
+    base_scene,
+    standard_kind,
+    base_available,
+    current_available,
+):
+    row = _build_hotspot_row(
+        scene,
+        base_scene,
+        None,
+        None,
+        base_available,
+        current_available,
+    )
+    row["type"] = standard_kind
+    row["kind"] = standard_kind
+    row["key"] = standard_kind
+    row["label"] = _HOTSPOT_TYPE_LABELS.get(standard_kind, standard_kind)
+    row["score"] = None
+    row["risk"] = ""
+    return row
+
+
+def _standard_kind_in_keys(kind, keys):
+    if kind == "thermal":
+        return any(
+            key == "thermal" or str(key).startswith("thermal:")
+            for key in keys
+        )
+    return kind in keys
+
+
 def _build_hotspot_row(
     scene,
     base_scene,
@@ -2700,42 +2735,36 @@ def compare_hotspots(reports, baseline_scene, top_n=None) -> list[dict]:
             row["baseline_instances"] = []
             rows.append(row)
             continue
-        if not keys:
-            channel_rows = []
-            for standard_kind in ("slow_frame", "jank", "thermal"):
-                base_kind_available = (
-                    base_available
-                    and _hotspot_key_available(base_presentation, standard_kind)
+        channel_rows = []
+        for standard_kind in ("slow_frame", "jank", "thermal"):
+            base_kind_available = (
+                base_available
+                and _hotspot_key_available(base_presentation, standard_kind)
+            )
+            current_kind_available = (
+                current_available
+                and _hotspot_key_available(
+                    current_presentation, standard_kind
                 )
-                current_kind_available = (
-                    current_available
-                    and _hotspot_key_available(
-                        current_presentation, standard_kind
-                    )
-                )
-                if base_kind_available == current_kind_available:
-                    continue
-                channel_row = _build_hotspot_row(
+            )
+            if base_kind_available == current_kind_available:
+                continue
+            if _standard_kind_in_keys(standard_kind, keys):
+                continue
+            channel_rows.append(
+                _build_standard_channel_row(
                     scene,
                     base_scene,
-                    None,
-                    None,
+                    standard_kind,
                     base_kind_available,
                     current_kind_available,
                 )
-                channel_row["type"] = standard_kind
-                channel_row["kind"] = standard_kind
-                channel_row["key"] = standard_kind
-                channel_row["label"] = _HOTSPOT_TYPE_LABELS.get(
-                    standard_kind, standard_kind
-                )
-                channel_row["score"] = None
-                channel_row["risk"] = ""
-                channel_rows.append(channel_row)
+            )
+        if not keys:
             if channel_rows:
                 rows.extend(channel_rows)
-                continue
             continue
+        rows.extend(channel_rows)
 
         for key in keys:
             base_group = base_groups.get(key)

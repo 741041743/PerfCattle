@@ -3072,3 +3072,99 @@ def test_list_reports_empty_and_corrupt_logs_do_not_look_complete_or_good(
     assert info.completeness["channels"]["memory"] is False
     assert info.health != "good"
     assert info.health == detail.presentation["health"]
+
+
+def test_list_reports_gpu_without_manifest_or_old_manifest_is_unverified(
+    tmp_path,
+):
+    from tests.gpu_capture_helpers import write_capture_files
+
+    report_dir = tmp_path / "report"
+    doc = {
+        "format": "perfcattle-gpu-capture",
+        "format_version": 1,
+        "api": "d3d11",
+        "adapter": {"vendor_id": 1, "device_id": 2, "description": "GPU"},
+        "frame": {"index": 0, "begin_ns": 0, "end_ns": 1000},
+        "resources": [],
+        "events": [
+            {
+                "index": 0,
+                "kind": "draw",
+                "name": "Draw",
+                "timestamp_ns": 1,
+                "details": {"index_count": 3},
+            }
+        ],
+        "warnings": [],
+        "complete": True,
+    }
+    for scene, write_manifest in (
+        ("scene_no_manifest", None),
+        ("scene_old_manifest", {"version": 1, "captures": [{"name": "cap_one", "path": "gpu/cap_one/capture.json"}]}),
+    ):
+        scene_dir = report_dir / scene
+        scene_dir.mkdir(parents=True)
+        (scene_dir / "result.json").write_text(
+            json.dumps(
+                {
+                    "app": "demo",
+                    "platform": "Windows",
+                    "model": "gpu",
+                    "devices": "local",
+                    "ctime": "2026-03-01-00-00-00",
+                    "video": 0,
+                    "cores": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        write_capture_files(scene_dir / "gpu" / "cap_one", doc)
+        if write_manifest is not None:
+            (scene_dir / "gpu" / "manifest.json").write_text(
+                json.dumps(write_manifest), encoding="utf-8"
+            )
+    service, _, _, _ = make_service(tmp_path, store=_real_store(report_dir))
+    reports = {item.scene: item for item in service.list_reports()}
+    for scene in ("scene_no_manifest", "scene_old_manifest"):
+        info = reports[scene]
+        assert info.report_type == "gpu_frame", scene
+        validation = info.completeness["capture_validation"]
+        assert validation["status"] == "unverified", (scene, validation)
+        assert validation["invalid"] == 0, (scene, validation)
+        assert validation["unverified"] == 1, (scene, validation)
+        assert info.health == "warning", (scene, info.health)
+
+
+def test_list_reports_retry_stops_immediately_when_service_closed(
+    tmp_path, monkeypatch
+):
+    report_dir = tmp_path / "report"
+    _write_scene(report_dir, "scene_closed")
+    base_store = _real_store(report_dir)
+    original_read = base_store.read_result
+    attempts = {"count": 0}
+
+    def failing_read(scene):
+        attempts["count"] += 1
+        raise OSError("temporarily locked")
+
+    base_store.read_result = failing_read
+    service, _, _, _ = make_service(tmp_path, store=base_store)
+    service.mark_closed()
+    warnings = []
+
+    class _Logger:
+        def warning(self, fmt, *args):
+            warnings.append(fmt % args if args else fmt)
+
+        def debug(self, *_args, **_kwargs):
+            pass
+
+        def info(self, *_args, **_kwargs):
+            pass
+
+    monkeypatch.setattr(service_module, "logger", _Logger())
+    assert service.list_reports() == []
+    assert attempts["count"] == 1
+    assert warnings

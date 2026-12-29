@@ -929,3 +929,7 @@ def test_thermal_reference_labels_translate_to_english():
         assert all(item["label"] not in ("warning", "critical") for item in refs)
     finally:
         i18n.set_language("cn")
+
+
+def test_card_enrichment_from_none_marks_failure():
+    assert card_enrichment_from_report(None) is None

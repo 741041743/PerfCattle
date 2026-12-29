@@ -414,11 +414,12 @@ class LineChartWidget(QWidget):
             for x, y in points:
                 xs.append(x)
                 ys.append(y)
-        for line in self._reference_lines:
-            if line["orientation"] == "horizontal":
-                ys.append(line["y"])
-            else:
-                xs.append(line["x"])
+        if self._series:
+            for line in self._reference_lines:
+                if line["orientation"] == "horizontal":
+                    ys.append(line["y"])
+                else:
+                    xs.append(line["x"])
         for point in self._annotations:
             xs.append(point["x"])
             ys.append(point["y"])
@@ -620,7 +621,7 @@ class LineChartWidget(QWidget):
                 painter.restore()
 
             # Optional reference lines (drawn behind the data series).
-            for line in self._reference_lines:
+            for line in (self._reference_lines if has_series else ()):
                 color = QColor(line["color"])
                 pen = QPen(color)
                 pen.setWidthF(1.2)

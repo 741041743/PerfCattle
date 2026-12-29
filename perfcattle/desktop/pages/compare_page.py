@@ -118,6 +118,76 @@ def _with_scene(report, scene):
     return {"scene": scene}
 
 
+def _compare_worker_task(cleaned, service, token, preferred_baseline):
+    """Worker-side report loading, validation and comparison computation."""
+    try:
+        reports = {}
+        errors = {}
+        for scene in cleaned:
+            try:
+                reports[scene] = service.load_report(scene)
+            except Exception as exc:
+                errors[scene] = format_exception(exc)
+        valid_reports = {}
+        mismatched = set()
+        reference = None
+        for scene in cleaned:
+            report = reports.get(scene)
+            if report is None:
+                continue
+            app, platform = _report_app_platform(report)
+            if reference is None and (app or platform):
+                reference = (app, platform)
+            if reference is not None:
+                ref_app, ref_platform = reference
+                if (
+                    ref_app and app and app != ref_app
+                ) or (
+                    ref_platform and platform and platform != ref_platform
+                ):
+                    errors[scene] = "应用或平台不一致，已跳过"
+                    mismatched.add(scene)
+                    continue
+            valid_reports[scene] = report
+        valid_scenes = [
+            scene for scene in cleaned if scene in valid_reports
+        ]
+        baseline_scene = (
+            preferred_baseline
+            if preferred_baseline and preferred_baseline in valid_scenes
+            else (valid_scenes[0] if valid_scenes else "")
+        )
+        entries = [
+            (scene, _with_scene(valid_reports[scene], scene))
+            for scene in valid_scenes
+        ]
+        diff_rows = []
+        hotspot_rows = []
+        cache_key = None
+        if baseline_scene:
+            diff_rows = compare_kpis(entries, baseline_scene)
+            hotspot_rows = compare_hotspots(entries, baseline_scene)
+            cache_key = (
+                tuple(scene for scene, _report in entries),
+                baseline_scene,
+            )
+        return token, True, {
+            "scenes": list(cleaned),
+            "reports": reports,
+            "errors": errors,
+            "mismatched": sorted(mismatched),
+            "valid_reports": valid_reports,
+            "valid_scenes": valid_scenes,
+            "preferred": preferred_baseline,
+            "baseline": baseline_scene,
+            "diff_rows": diff_rows,
+            "hotspot_rows": hotspot_rows,
+            "cache_key": cache_key,
+        }
+    except Exception as exc:
+        return token, False, format_exception(exc)
+
+
 class _DiffCard(QFrame):
     """Compact KPI diff tile with a plain-text summary for tests/a11y."""
 
@@ -173,6 +243,7 @@ class ComparePage(QWidget):
         self.kpi_diff_cards = []
         self.diff_cards = []
         self._comparison_cache = {}
+        self._pending_comparison_key = None
         self.HOTSPOT_TOP_N = 10
         self.DIFF_CARD_LIMIT = 12
 
@@ -697,12 +768,29 @@ class ComparePage(QWidget):
         if self._reports:
             self._request_comparison_for_baseline()
 
+    def _clear_comparison_view(self):
+        self.diff_rows = []
+        self.kpi_diff_rows = []
+        self.hotspot_rows = []
+        self.regression_hotspot_rows = []
+        self.not_available_hotspot_rows = []
+        self.hotspot_display_rows = []
+        self._render_diff_cards([])
+        self._render_diff_table([])
+        self._render_hotspot_table([])
+
     def _request_comparison_for_baseline(self):
+        if self._closed or self._service_closed():
+            self._set_status("服务已关闭")
+            return
         baseline = self.baseline_scene()
         if not baseline or not self._reports:
-            self._render_comparison()
+            self._clear_comparison_view()
             return
         entries = self._comparison_entries()
+        if not entries:
+            self._clear_comparison_view()
+            return
         cache_key = (
             tuple(scene for scene, _report in entries),
             baseline,
@@ -710,9 +798,15 @@ class ComparePage(QWidget):
         if cache_key in self._comparison_cache:
             self._render_comparison()
             return
+        if (
+            self._pending_comparison_key == cache_key
+            and self._compare_token is not None
+        ):
+            return
         self._compare_seq += 1
         token = (self._compare_seq,)
         self._compare_token = token
+        self._pending_comparison_key = cache_key
 
         def task():
             try:
@@ -729,7 +823,14 @@ class ComparePage(QWidget):
             task, on_result=self._on_baseline_comparison_result
         )
         if worker is None:
-            self._render_comparison()
+            self._pending_comparison_key = None
+            if self._closed or self._service_closed():
+                self._set_status("服务已关闭")
+                self._log("服务已关闭，无法执行对比")
+            else:
+                self._set_status("对比失败")
+                self._log("[错误] 对比失败")
+            return
 
     def _on_baseline_comparison_result(self, outcome):
         if self._closed:
@@ -737,6 +838,7 @@ class ComparePage(QWidget):
         token, ok, payload = outcome
         if token != self._compare_token:
             return
+        self._pending_comparison_key = None
         if not ok:
             self._set_status("对比失败")
             self._log("[错误] 对比失败: {}".format(payload))
@@ -778,7 +880,11 @@ class ComparePage(QWidget):
                     self._syncing = False
         if baseline is not None:
             self._pending_baseline = str(baseline).strip() or None
-        pending_baseline = self._pending_baseline
+        preferred_baseline = (
+            self._pending_baseline
+            if self._pending_baseline is not None
+            else self.baseline_scene()
+        )
         self._compare_seq += 1
         token = (self._compare_seq,)
         self._compare_token = token
@@ -787,75 +893,20 @@ class ComparePage(QWidget):
         self._log("开始对比: {}".format(", ".join(cleaned)))
 
         def task():
-            reports = {}
-            errors = {}
-            for scene in cleaned:
-                try:
-                    reports[scene] = service.load_report(scene)
-                except Exception as exc:
-                    errors[scene] = format_exception(exc)
-            valid_reports = {}
-            mismatched = set()
-            reference = None
-            for scene in cleaned:
-                report = reports.get(scene)
-                if report is None:
-                    continue
-                app, platform = _report_app_platform(report)
-                if reference is None and (app or platform):
-                    reference = (app, platform)
-                if reference is not None:
-                    ref_app, ref_platform = reference
-                    if (
-                        ref_app and app and app != ref_app
-                    ) or (
-                        ref_platform and platform and platform != ref_platform
-                    ):
-                        errors[scene] = "应用或平台不一致，已跳过"
-                        mismatched.add(scene)
-                        continue
-                valid_reports[scene] = report
-            valid_scenes = [
-                scene for scene in cleaned if scene in valid_reports
-            ]
-            preferred = pending_baseline
-            baseline_scene = (
-                preferred
-                if preferred and preferred in valid_scenes
-                else (valid_scenes[0] if valid_scenes else "")
+            return _compare_worker_task(
+                cleaned, service, token, preferred_baseline
             )
-            entries = [
-                (scene, _with_scene(valid_reports[scene], scene))
-                for scene in valid_scenes
-            ]
-            diff_rows = []
-            hotspot_rows = []
-            cache_key = None
-            if baseline_scene:
-                diff_rows = compare_kpis(entries, baseline_scene)
-                hotspot_rows = compare_hotspots(entries, baseline_scene)
-                cache_key = (
-                    tuple(scene for scene, _report in entries),
-                    baseline_scene,
-                )
-            return token, True, {
-                "scenes": list(cleaned),
-                "reports": reports,
-                "errors": errors,
-                "mismatched": sorted(mismatched),
-                "valid_reports": valid_reports,
-                "valid_scenes": valid_scenes,
-                "preferred": preferred,
-                "baseline": baseline_scene,
-                "diff_rows": diff_rows,
-                "hotspot_rows": hotspot_rows,
-                "cache_key": cache_key,
-            }
 
         worker = self._run_worker(task, on_result=self._on_compare_result)
         if worker is None:
             self._pending_baseline = None
-            self._set_status("服务已关闭")
+            if self._closed or self._service_closed():
+                self._set_status("服务已关闭")
+                self._log("服务已关闭，无法执行对比")
+            else:
+                self._set_status("对比失败")
+                self._log("[错误] 对比失败")
+            return
 
     def _on_compare_result(self, outcome):
         if self._closed:
@@ -903,6 +954,7 @@ class ComparePage(QWidget):
         self._reports = valid_reports
         self._errors = errors
         self._comparison_cache = {}
+        self._pending_comparison_key = None
         for scene in scenes:
             message = errors.get(scene)
             if message:
@@ -1065,25 +1117,21 @@ class ComparePage(QWidget):
     def _render_comparison(self):
         baseline = self.baseline_scene()
         if not baseline:
-            self.diff_rows = []
-            self.kpi_diff_rows = []
-            self.hotspot_rows = []
-            self.regression_hotspot_rows = []
-            self.not_available_hotspot_rows = []
-            self.hotspot_display_rows = []
-            self._render_diff_cards([])
-            self._render_diff_table([])
-            self._render_hotspot_table([])
+            self._clear_comparison_view()
             return
         entries = self._comparison_entries()
+        if not entries:
+            self._clear_comparison_view()
+            return
         cache_key = (
             tuple(scene for scene, _report in entries),
             baseline,
         )
         cached = self._comparison_cache.get(cache_key)
         if cached is None:
-            # Comparison computations run in worker tasks; a cache miss here
-            # only schedules them instead of blocking the GUI thread.
+            # Comparison computations run in worker tasks; clear any previous
+            # baseline rows first so old results never masquerade as new ones.
+            self._clear_comparison_view()
             self._request_comparison_for_baseline()
             return
         diff_rows, hotspot_rows = cached

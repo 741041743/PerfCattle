@@ -1022,6 +1022,7 @@ class PerfCattleService:
         )
         self.events = event_bus if event_bus is not None else EventBus()
         self._lock = threading.RLock()
+        self._closed = False
         self._gpu_controller = gpu_controller
         self._gpu_callback_bound = False
         self._gpu_shutdown_done = False
@@ -1043,6 +1044,17 @@ class PerfCattleService:
         self._session_info = None
         self._last_report = None
         self._target = None
+
+    @property
+    def is_closed(self):
+        return bool(self._closed)
+
+    def mark_closed(self):
+        """Mark the facade closed so bounded scan retries stop early."""
+        self._closed = True
+
+    def close(self):
+        self.mark_closed()
 
     # ------------------------------------------------------------ events
 
@@ -2410,7 +2422,7 @@ class PerfCattleService:
                 last_error = exc
                 if attempt >= attempts - 1:
                     raise
-                if bool(getattr(self, "is_closed", False)):
+                if self.is_closed:
                     raise
                 time.sleep(delay)
         if last_error is not None:

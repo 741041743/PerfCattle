@@ -722,6 +722,10 @@ class ReportDetailPage(QWidget):
             self._sections_refresh_timer.start(0)
 
     def _flush_presentation_refresh(self):
+        try:
+            self._sections_refresh_timer.stop()
+        except Exception:
+            pass
         if self._closed or self._presentation is None or self.report is None:
             return
         try:
@@ -2440,6 +2444,10 @@ class ReportDetailPage(QWidget):
         loader = self.capture_detail.loader
         self.capture_detail.show_loading(name)
         self._log("加载抓取: {}".format(name))
+        # Immediately refresh so sections never show the previous capture
+        # while the newly selected capture is loading.
+        self._schedule_presentation_refresh()
+        self._flush_presentation_refresh()
 
         def task():
             try:
@@ -2456,6 +2464,7 @@ class ReportDetailPage(QWidget):
         if worker is None:
             self._capture_token = None
             self.capture_detail.show_error("服务已关闭")
+            self._schedule_presentation_refresh()
 
     def _on_capture_result(self, outcome):
         if self._closed:
@@ -2468,8 +2477,13 @@ class ReportDetailPage(QWidget):
             pending = self._pending_capture_seek
             if pending and pending.get("capture_name") in (None, name):
                 self._pending_capture_seek = None
+            self._capture_documents.pop(name, None)
+            self._capture_paths.pop(name, None)
+            self._capture_kinds.pop(name, None)
             self.capture_detail.show_error(str(payload))
             self._log("[错误] {}".format(payload))
+            self._schedule_presentation_refresh()
+            self._flush_presentation_refresh()
             return
         kind, data, path = payload
         self._capture_documents[name] = data

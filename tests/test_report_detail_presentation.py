@@ -1733,6 +1733,8 @@ def test_memory_prefetch_refreshes_sections_once_per_batch(tmp_path, qtbot):
     page = ReportDetailPage(FakeReportService(tmp_path))
     try:
         page.set_report(report)
+        assert qtbot.wait_until(lambda: not page._workers)
+        qtbot.process()
         count = {"value": 0}
         original = page._build_presentation_sections
 
@@ -1751,5 +1753,29 @@ def test_memory_prefetch_refreshes_sections_once_per_batch(tmp_path, qtbot):
         assert count["value"] == 0
         qtbot.process()
         assert count["value"] == 1
+    finally:
+        page.close()
+
+
+def test_capture_switch_failure_clears_stale_capture_sections(tmp_path, qtbot):
+    report = _unity_multi_capture_report(tmp_path)
+    report.captures = [
+        {"kind": "frame", "name": "first.frame-debugger.json", "size": 1024},
+        {"kind": "frame", "name": "missing.frame-debugger.json", "size": 1},
+    ]
+    page = ReportDetailPage(FakeReportService(tmp_path))
+    try:
+        page.set_report(report)
+        assert qtbot.wait_until(
+            lambda: page.current_capture_name == "first.frame-debugger.json"
+            and page.capture_detail.kind == "frame"
+            and "First Event" in _table_text(page)
+        )
+        assert page._select_capture("missing.frame-debugger.json") is True
+        assert qtbot.wait_until(
+            lambda: page.current_capture_name == "missing.frame-debugger.json"
+            and bool(page.capture_detail.error)
+            and "First Event" not in _table_text(page)
+        )
     finally:
         page.close()

@@ -496,7 +496,7 @@ class ReportsPage(QWidget):
         footer = getattr(self, "card_footer", None)
         if footer is None:
             return
-        if self.view_mode != "card" or self._closed:
+        if self._closed:
             footer.setVisible(False)
             return
         pending_keys = {
@@ -533,7 +533,7 @@ class ReportsPage(QWidget):
             footer.setVisible(False)
 
     def _load_more_card_enrichment(self, _checked=False):
-        if self.view_mode != "card" or self._closed:
+        if self._closed:
             return
         self._schedule_card_enrichment(self._filtered_reports())
 
