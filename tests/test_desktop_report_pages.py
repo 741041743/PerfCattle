@@ -348,6 +348,42 @@ def _synthetic_logs():
     }
 
 
+def _card_presentation(
+    fps=33.0,
+    cpu=55.0,
+    mem=256.0,
+    *,
+    report_type="gpu_frame",
+    health="warning",
+    hotspots=None,
+    summary="补全摘要",
+    status="complete",
+    sample_count=1,
+    channels=None,
+):
+    return {
+        "report_type": report_type,
+        "health": health,
+        "completeness": {
+            "status": status,
+            "coverage": 1.0,
+            "sample_count": sample_count,
+            "channels": channels if channels is not None else {},
+        },
+        "kpis": [
+            {"key": "fps_p1", "value": fps, "unit": "fps"},
+            {"key": "cpu_p95", "value": cpu, "unit": "%"},
+            {"key": "memory_peak", "value": mem, "unit": "MB"},
+        ],
+        "charts": {},
+        "compositions": {},
+        "hotspots": hotspots if hotspots is not None else [{}],
+        "evidence": [],
+        "recommendations": [],
+        "summary": summary,
+    }
+
+
 def _report_data(scene, scene_dir=None, captures=None, logs=None, metadata=None):
     if metadata is None:
         metadata = {
@@ -1270,6 +1306,303 @@ def test_reports_page_card_view_rebuilds_lazily_for_many_reports(tmp_path):
         page.toggle_view("card")
         assert page.card_view.rowCount() == 10
         assert len(page.card_view.cards) == 10
+    finally:
+        page.close()
+
+
+def test_reports_page_card_incomplete_enrichment_keeps_uncollected(tmp_path):
+    service = FakeReportService(tmp_path)
+    service.documents["scene_empty"] = _report_data("scene_empty", logs={})
+    page = ReportsPage(service)
+    try:
+        page._apply_reports([
+            ReportInfo(
+                scene="scene_empty",
+                app="com.demo.game",
+                platform="Android",
+                report_type="performance",
+                health="incomplete",
+                anomaly_count=None,
+                completeness={"status": "incomplete"},
+            )
+        ])
+        page.toggle_view("card")
+        card = page.card_view.card_for("scene_empty")
+        assert "异常数: 未采集" in card.text()
+        assert _wait_until(lambda: service.load_calls == ["scene_empty"])
+        assert _wait_until(
+            lambda: not page._card_enrich_pending
+            and not page._card_enrich_inflight
+        )
+        enrichment = next(iter(page._card_enrichment_cache.values()))
+        assert enrichment["anomaly_count"] is None
+        assert enrichment["fps_p1"] is None
+        assert "异常数: 未采集" in card.text()
+    finally:
+        page.close()
+
+
+def test_reports_page_card_enrichment_limits_batch_and_concurrency(tmp_path):
+    class _Runner:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, fn, *, on_result=None, on_error=None):
+            self.calls.append((fn, on_result))
+            return object()
+
+    service = FakeReportService(tmp_path)
+    reports = [
+        ReportInfo(
+            scene="scene_{:02d}".format(index),
+            app="com.demo.game",
+            platform="Android",
+            ctime="2026-01-01-00-00-{:02d}".format(index),
+        )
+        for index in range(30)
+    ]
+    runner = _Runner()
+    page = ReportsPage(service, worker_runner=runner)
+    try:
+        page._apply_reports(reports)
+        page.toggle_view("card")
+        assert len(page.card_view.cards) == 30
+        assert len(runner.calls) == 2
+        assert len(page._card_enrich_inflight) == 2
+        assert len(page._card_enrich_pending) == (
+            page.CARD_ENRICH_BATCH_SIZE - 2
+        )
+
+        started = []
+        index = 0
+        max_inflight = 0
+        while index < len(runner.calls):
+            fn, on_result = runner.calls[index]
+            index += 1
+            outcome = fn()
+            started.append(outcome[0][1])
+            on_result(outcome)
+            max_inflight = max(
+                max_inflight, len(page._card_enrich_inflight)
+            )
+        assert max_inflight <= page.CARD_ENRICH_CONCURRENCY
+        assert len(started) == page.CARD_ENRICH_BATCH_SIZE
+        assert len(set(started)) == page.CARD_ENRICH_BATCH_SIZE
+        assert len(service.load_calls) == page.CARD_ENRICH_BATCH_SIZE
+        assert page._card_enrich_pending == []
+        assert page._card_enrich_inflight == set()
+    finally:
+        page.close()
+
+
+def test_reports_page_card_enrichment_keeps_inflight_and_caches_stale_token(
+    tmp_path,
+):
+    class _Runner:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, fn, *, on_result=None, on_error=None):
+            self.calls.append((fn, on_result))
+            return object()
+
+    service = FakeReportService(tmp_path)
+    report_a = _report_data("scene_a", logs={})
+    report_a.presentation = _card_presentation(fps=33.0)
+    report_b = _report_data("scene_b", logs={})
+    report_b.presentation = _card_presentation(fps=44.0, hotspots=[])
+    service.documents["scene_a"] = report_a
+    service.documents["scene_b"] = report_b
+    runner = _Runner()
+    page = ReportsPage(service, worker_runner=runner)
+    try:
+        page._apply_reports([
+            ReportInfo(scene="scene_a", ctime="t-a"),
+            ReportInfo(scene="scene_b", ctime="t-b"),
+        ])
+        page.toggle_view("card")
+        assert len(runner.calls) == 2
+        assert len(page._card_enrich_inflight) == 2
+        token_before = page._card_enrich_token
+
+        page.toggle_view("table")
+        assert len(page._card_enrich_inflight) == 2
+        assert page._card_enrich_pending == []
+        page.toggle_view("card")
+        assert page._card_enrich_token != token_before
+        assert len(runner.calls) == 2
+        assert len(page._card_enrich_inflight) == 2
+
+        fn_a, on_result_a = runner.calls[0]
+        outcome_a = fn_a()
+        assert outcome_a[0][1] == "scene_a"
+        on_result_a(outcome_a)
+        assert len(page._card_enrich_inflight) == 1
+        card_a = page.card_view.card_for("scene_a")
+        assert "33" not in card_a.text()
+
+        page.toggle_view("table")
+        page.toggle_view("card")
+        card_a = page.card_view.card_for("scene_a")
+        assert "33" in card_a.text()
+        assert len(runner.calls) == 2
+
+        fn_b, on_result_b = runner.calls[1]
+        outcome_b = fn_b()
+        assert outcome_b[0][1] == "scene_b"
+        on_result_b(outcome_b)
+        assert page._card_enrich_inflight == set()
+        card_b = page.card_view.card_for("scene_b")
+        assert "44" not in card_b.text()
+
+        page.toggle_view("table")
+        page.toggle_view("card")
+        assert "44" in page.card_view.card_for("scene_b").text()
+        assert len(runner.calls) == 2
+        assert service.load_calls == ["scene_a", "scene_b"]
+    finally:
+        page.close()
+
+
+def test_reports_page_card_enrichment_close_cleans_inflight(tmp_path):
+    class _Runner:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, fn, *, on_result=None, on_error=None):
+            self.calls.append((fn, on_result))
+            return object()
+
+    service = FakeReportService(tmp_path)
+    service.documents["scene_a"] = _report_data("scene_a", logs={})
+    service.documents["scene_b"] = _report_data("scene_b", logs={})
+    runner = _Runner()
+    page = ReportsPage(service, worker_runner=runner)
+    page._apply_reports([
+        ReportInfo(scene="scene_a", ctime="t-a"),
+        ReportInfo(scene="scene_b", ctime="t-b"),
+        ReportInfo(scene="scene_c", ctime="t-c"),
+    ])
+    page.toggle_view("card")
+    assert len(runner.calls) == 2
+    inflight_before = set(page._card_enrich_inflight)
+    page.close()
+    assert page._card_enrich_pending == []
+    assert page._card_enrich_inflight == inflight_before
+    for fn, on_result in list(runner.calls):
+        on_result(fn())
+    assert page._card_enrich_inflight == set()
+    assert len(runner.calls) == 2
+
+
+def test_reports_page_card_enrichment_retries_after_failure(tmp_path):
+    service = FakeReportService(tmp_path)
+    service.load_errors["scene_a"] = RuntimeError("transient")
+    page = ReportsPage(service)
+    try:
+        page._apply_reports([
+            ReportInfo(
+                scene="scene_a",
+                app="com.demo.game",
+                platform="Android",
+                ctime="t-a",
+                report_type="gpu_frame",
+                health="warning",
+            )
+        ])
+        page.toggle_view("card")
+        assert _wait_until(lambda: service.load_calls == ["scene_a"])
+        assert _wait_until(
+            lambda: not page._card_enrich_pending
+            and not page._card_enrich_inflight
+        )
+        assert page._card_enrich_failed
+        card = page.card_view.card_for("scene_a")
+        assert "FPS P1%: 未采集" in card.text()
+
+        service.load_errors.pop("scene_a")
+        report = _report_data("scene_a", logs={})
+        report.presentation = _card_presentation(fps=33.0)
+        service.documents["scene_a"] = report
+        page.toggle_view("table")
+        page.toggle_view("card")
+        assert _wait_until(
+            lambda: "33" in page.card_view.card_for("scene_a").text()
+        )
+        assert service.load_calls == ["scene_a", "scene_a"]
+    finally:
+        page.close()
+
+
+def test_reports_page_card_enrichment_keeps_list_metadata(tmp_path):
+    service = FakeReportService(tmp_path)
+    report = _report_data("scene_a", logs={})
+    report.presentation = _card_presentation(
+        report_type="gpu_frame",
+        health="critical",
+        summary="补全摘要",
+    )
+    service.documents["scene_a"] = report
+    page = ReportsPage(service)
+    try:
+        page._apply_reports([
+            ReportInfo(
+                scene="scene_a",
+                app="com.demo.game",
+                platform="Android",
+                ctime="t-a",
+                report_type="performance",
+                health="good",
+                summary="列表摘要",
+                completeness={"status": "complete", "coverage": 1.0},
+            )
+        ])
+        page.set_type_filter("performance")
+        page.set_health_filter("good")
+        page.toggle_view("card")
+        assert _wait_until(
+            lambda: "33" in page.card_view.card_for("scene_a").text()
+        )
+        text = page.card_view.card_for("scene_a").text()
+        assert "普通性能" in text
+        assert "良好" in text
+        assert "列表摘要" in text
+        assert "GPU 抓帧" not in text
+        assert "严重" not in text
+        assert "补全摘要" not in text
+        assert page.report_type_filter == "performance"
+        assert page.health_filter == "good"
+        page.toggle_view("table")
+        assert page.table.rowCount() == 1
+    finally:
+        page.close()
+
+
+def test_reports_page_reload_clears_failed_and_prunes_cache(tmp_path):
+    service = FakeReportService(tmp_path)
+    page = ReportsPage(
+        service, worker_runner=lambda fn, **kw: object()
+    )
+    try:
+        page._apply_reports([
+            ReportInfo(scene="scene_a", ctime="t-a"),
+            ReportInfo(scene="scene_b", ctime="t-b"),
+        ])
+        from perfcattle.desktop.pages.reports_page import ReportsPage as _Page
+
+        key_a = _Page._card_cache_key(page.reports[0])
+        key_b = _Page._card_cache_key(page.reports[1])
+        page._card_enrichment_cache[key_a] = {"fps_p1": 1.0}
+        page._card_enrichment_cache[key_b] = {"fps_p1": 2.0}
+        page._card_enrich_failed.update({key_a, key_b})
+        token_before = page._card_enrich_token
+
+        page._apply_reports([ReportInfo(scene="scene_a", ctime="t-a")])
+
+        assert page._card_enrich_token > token_before
+        assert page._card_enrich_failed == set()
+        assert key_a in page._card_enrichment_cache
+        assert key_b not in page._card_enrichment_cache
     finally:
         page.close()
 

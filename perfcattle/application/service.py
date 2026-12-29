@@ -87,6 +87,7 @@ from perfcattle.report.captures import (
 from perfcattle.report.manager import ReportStore
 from perfcattle.report.presentation import (
     build_presentation,
+    card_kpi_metrics,
     classify_report,
     report_completeness,
 )
@@ -2193,11 +2194,7 @@ class PerfCattleService:
             "captures": captures,
             "log_files": log_files,
         }
-        fps_p1 = None
-        cpu_p95 = None
-        cpu_p95_unit = ""
-        memory_peak = None
-        memory_peak_unit = ""
+        card_metrics = card_kpi_metrics({})
         # List summaries do not read report logs, so hotspot/anomaly analysis
         # has not run yet. Keep ``None`` instead of claiming a false zero.
         anomaly_count = None
@@ -2206,35 +2203,7 @@ class PerfCattleService:
             report_type = presentation.report_type
             health = presentation.health
             completeness = dict(presentation.completeness)
-            kpi_map = {
-                str(item.get("key") or ""): item
-                for item in (getattr(presentation, "kpis", None) or [])
-                if isinstance(item, dict)
-            }
-
-            def kpi_value(key):
-                value = (kpi_map.get(key) or {}).get("value")
-                if value is None or isinstance(value, bool):
-                    return None
-                try:
-                    number = float(value)
-                except (TypeError, ValueError):
-                    return None
-                return number if math.isfinite(number) else None
-
-            fps_p1 = kpi_value("fps_p1")
-            cpu_p95 = kpi_value("cpu_p95")
-            cpu_p95_unit = (
-                str((kpi_map.get("cpu_p95") or {}).get("unit") or "")
-                if cpu_p95 is not None
-                else ""
-            )
-            memory_peak = kpi_value("memory_peak")
-            memory_peak_unit = (
-                str((kpi_map.get("memory_peak") or {}).get("unit") or "")
-                if memory_peak is not None
-                else ""
-            )
+            card_metrics = card_kpi_metrics(presentation)
         except Exception as exc:
             logger.debug("light report summary failed for %s: %s", scene, exc)
             report_type = classify_report(light)
@@ -2249,11 +2218,11 @@ class PerfCattleService:
             "summary": self._report_summary_text(
                 report_type, completeness
             ),
-            "fps_p1": fps_p1,
-            "cpu_p95": cpu_p95,
-            "cpu_p95_unit": cpu_p95_unit,
-            "memory_peak": memory_peak,
-            "memory_peak_unit": memory_peak_unit,
+            "fps_p1": card_metrics["fps_p1"],
+            "cpu_p95": card_metrics["cpu_p95"],
+            "cpu_p95_unit": card_metrics["cpu_p95_unit"],
+            "memory_peak": card_metrics["memory_peak"],
+            "memory_peak_unit": card_metrics["memory_peak_unit"],
         }
 
     def _report_info_from_scene(self, scene, fallback=None):

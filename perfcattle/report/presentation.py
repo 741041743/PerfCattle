@@ -732,6 +732,134 @@ def report_completeness(report) -> dict:
     return _incomplete_completeness(data, report_type)
 
 
+# ------------------------------------------------------- card list helpers
+
+
+def _presentation_dict(value):
+    if isinstance(value, dict):
+        return value
+    if value is None:
+        return {}
+    if is_dataclass(value) and not isinstance(value, type):
+        try:
+            return asdict(value)
+        except Exception:
+            pass
+    if hasattr(value, "__dict__"):
+        try:
+            return dict(vars(value))
+        except Exception:
+            pass
+    return {}
+
+
+def card_kpi_metrics(presentation) -> dict:
+    """Extract display-only card KPI fields from a presentation model."""
+    data = _presentation_dict(presentation)
+    kpis = {
+        str(item.get("key") or ""): item
+        for item in (data.get("kpis") or [])
+        if isinstance(item, dict)
+    }
+
+    def number(key):
+        raw = (kpis.get(key) or {}).get("value")
+        return _finite(raw)
+
+    def unit(key, value):
+        if value is None:
+            return ""
+        return str((kpis.get(key) or {}).get("unit") or "")
+
+    fps_p1 = number("fps_p1")
+    cpu_p95 = number("cpu_p95")
+    memory_peak = number("memory_peak")
+    return {
+        "fps_p1": fps_p1,
+        "cpu_p95": cpu_p95,
+        "cpu_p95_unit": unit("cpu_p95", cpu_p95),
+        "memory_peak": memory_peak,
+        "memory_peak_unit": unit("memory_peak", memory_peak),
+    }
+
+
+def card_anomaly_count(presentation) -> int | None:
+    """Return analyzed anomaly count, or ``None`` when analysis did not run.
+
+    Only reports whose analysis actually parsed data (performance logs or
+    capture-type validation) produce a number. Incomplete reports and
+    performance reports without parsed logs/hotspots stay uncollected so the
+    UI can distinguish a known zero from missing analysis.
+    """
+    data = _presentation_dict(presentation)
+    report_type = str(data.get("report_type") or "")
+    if report_type == "incomplete":
+        return None
+    completeness = data.get("completeness")
+    completeness = completeness if isinstance(completeness, dict) else {}
+    hotspots = data.get("hotspots")
+    hotspots = hotspots if isinstance(hotspots, list) else []
+    validation = completeness.get("capture_validation")
+    validation = validation if isinstance(validation, dict) else {}
+    try:
+        invalid = max(0, int(validation.get("invalid") or 0))
+    except (TypeError, ValueError):
+        invalid = 0
+    count = len(hotspots) + invalid
+    if report_type == "performance":
+        if str(completeness.get("status") or "") not in (
+            "partial",
+            "complete",
+        ):
+            return None
+        if completeness.get("sample_count") is None:
+            return None
+        channels = completeness.get("channels")
+        channels = channels if isinstance(channels, dict) else {}
+        has_channel = any(bool(value) for value in channels.values())
+        if not has_channel and not hotspots:
+            return None
+        return count
+    if report_type in CAPTURE_TYPES:
+        return count
+    return None
+
+
+def card_enrichment_from_report(report) -> dict | None:
+    """Derive display-only card KPI/anomaly overrides from a loaded report.
+
+    Accepts ``ReportData``-like objects (with a ``presentation`` mapping) or
+    dictionaries. Falls back to ``build_presentation`` when no presentation
+    was attached. Returns ``None`` if nothing usable can be derived.
+    """
+    if isinstance(report, dict):
+        candidate = report.get("presentation")
+    else:
+        candidate = getattr(report, "presentation", None)
+    presentation = None
+    if candidate:
+        candidate = _presentation_dict(candidate)
+        if candidate:
+            presentation = candidate
+    if not presentation:
+        data = report if isinstance(report, dict) else _mapping(report)
+        try:
+            built = build_presentation(data)
+            presentation = _presentation_dict(built)
+        except Exception:
+            presentation = None
+    if not isinstance(presentation, dict) or not presentation:
+        return None
+    if not any(
+        key in presentation
+        for key in ("report_type", "kpis", "hotspots", "completeness")
+    ):
+        return None
+    enrichment = card_kpi_metrics(presentation)
+    enrichment["anomaly_count"] = card_anomaly_count(presentation)
+    return enrichment
+
+
 # --------------------------------------------------------------- perf analysis
 
 

@@ -6,6 +6,9 @@ import pytest
 from perfcattle.report.presentation import (
     ReportPresentation,
     build_presentation,
+    card_anomaly_count,
+    card_enrichment_from_report,
+    card_kpi_metrics,
     classify_report,
     health_state,
     report_completeness,
@@ -723,3 +726,96 @@ def test_result_is_serializable_and_dataclass_is_frozen():
     assert payload["report_type"] == "performance"
     with pytest.raises(FrozenInstanceError):
         presentation.health = "good"
+
+
+def test_card_anomaly_count_only_reports_when_analysis_ran():
+    assert card_anomaly_count({
+        "report_type": "incomplete",
+        "completeness": {"status": "complete"},
+        "hotspots": [{}, {}],
+    }) is None
+    assert card_anomaly_count({
+        "report_type": "performance",
+        "completeness": {
+            "status": "incomplete",
+            "sample_count": None,
+            "channels": {},
+        },
+        "hotspots": [],
+    }) is None
+    assert card_anomaly_count({
+        "report_type": "performance",
+        "completeness": {
+            "status": "complete",
+            "sample_count": None,
+            "channels": {"cpu": True},
+        },
+        "hotspots": [],
+    }) is None
+    assert card_anomaly_count({
+        "report_type": "performance",
+        "completeness": {
+            "status": "complete",
+            "sample_count": 10,
+            "channels": {"cpu": True},
+        },
+        "hotspots": [],
+    }) == 0
+    assert card_anomaly_count({
+        "report_type": "performance",
+        "completeness": {
+            "status": "partial",
+            "sample_count": 10,
+            "channels": {"cpu": True},
+            "capture_validation": {"invalid": 1},
+        },
+        "hotspots": [{}],
+    }) == 2
+    assert card_anomaly_count({
+        "report_type": "gpu_frame",
+        "completeness": {"status": "incomplete"},
+        "hotspots": [],
+    }) == 0
+
+
+def test_card_enrichment_helpers_extract_display_fields_only():
+    presentation = {
+        "report_type": "performance",
+        "health": "warning",
+        "summary": "补全摘要",
+        "completeness": {
+            "status": "complete",
+            "sample_count": 2,
+            "channels": {"cpu": True},
+        },
+        "kpis": [
+            {"key": "fps_p1", "value": 28.5, "unit": "fps"},
+            {"key": "cpu_p95", "value": 62.0, "unit": "%"},
+            {"key": "memory_peak", "value": 512.0, "unit": "MB"},
+        ],
+        "hotspots": [],
+    }
+    metrics = card_kpi_metrics(presentation)
+    assert metrics == {
+        "fps_p1": 28.5,
+        "cpu_p95": 62.0,
+        "cpu_p95_unit": "%",
+        "memory_peak": 512.0,
+        "memory_peak_unit": "MB",
+    }
+    enrichment = card_enrichment_from_report(
+        {"presentation": presentation}
+    )
+    assert set(enrichment) == {
+        "fps_p1",
+        "cpu_p95",
+        "cpu_p95_unit",
+        "memory_peak",
+        "memory_peak_unit",
+        "anomaly_count",
+    }
+    assert enrichment["anomaly_count"] == 0
+    assert "report_type" not in enrichment
+    assert "health" not in enrichment
+    assert "summary" not in enrichment
+    assert "completeness" not in enrichment

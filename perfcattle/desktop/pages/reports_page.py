@@ -1,7 +1,6 @@
 """Reports page: archived report list with reload, open and ZIP export."""
 from __future__ import annotations
 
-import math
 import os
 from dataclasses import replace as dataclass_replace
 
@@ -38,6 +37,7 @@ from perfcattle.desktop.widgets.report_table import (
     report_type_choices,
 )
 from perfcattle.desktop.workers import ServiceWorker, format_exception
+from perfcattle.report.presentation import card_enrichment_from_report
 
 
 class ReportsPage(QWidget):
@@ -48,6 +48,7 @@ class ReportsPage(QWidget):
     reportExported = Signal(str)
     reportChanged = Signal(object)
     CARD_ENRICH_CONCURRENCY = 2
+    CARD_ENRICH_BATCH_SIZE = 12
 
     def __init__(
         self,
@@ -80,6 +81,7 @@ class ReportsPage(QWidget):
         self._card_dirty = True
         self._card_enrichment_cache = {}
         self._card_enrich_failed = set()
+        self._card_enrich_keys = set()
         self._card_enrich_pending = []
         self._card_enrich_inflight = set()
         self._card_enrich_token = 0
@@ -275,17 +277,56 @@ class ReportsPage(QWidget):
     # ------------------------------------------------------- card enrichment
 
     @staticmethod
+    def _path_fingerprint(path):
+        if not path:
+            return (None, None)
+        try:
+            root = os.stat(path)
+            total_size = root.st_size
+            latest = root.st_mtime_ns
+        except OSError:
+            return (None, None)
+        try:
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        stat = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    total_size += stat.st_size
+                    if stat.st_mtime_ns > latest:
+                        latest = stat.st_mtime_ns
+        except OSError:
+            pass
+        return (total_size, latest)
+
+    @staticmethod
     def _card_cache_key(report):
         scene = str(ReportsPage._report_value(report, "scene") or "")
         ctime = str(ReportsPage._report_value(report, "ctime") or "")
         path = str(ReportsPage._report_value(report, "path") or "")
-        mtime = None
-        if path:
+        size, latest = ReportsPage._path_fingerprint(path)
+        return (scene, ctime, size, latest)
+
+    def _prepare_card_cache_after_reload(self, reports):
+        valid_keys = set()
+        for report in reports:
             try:
-                mtime = os.path.getmtime(path)
-            except OSError:
-                mtime = None
-        return (scene, ctime, mtime)
+                valid_keys.add(self._card_cache_key(report))
+            except Exception:
+                continue
+        self._card_enrich_keys = valid_keys
+        self._card_enrich_token += 1
+        self._card_enrich_pending = []
+        self._card_enrich_failed.clear()
+        if self._card_enrichment_cache:
+            self._card_enrichment_cache = {
+                key: value
+                for key, value in self._card_enrichment_cache.items()
+                if key in valid_keys
+            }
 
     def _with_cached_enrichment(self, report):
         if not self._card_enrichment_cache:
@@ -337,7 +378,6 @@ class ReportsPage(QWidget):
     def _deactivate_card_enrichment(self):
         self._card_enrich_token += 1
         self._card_enrich_pending = []
-        self._card_enrich_inflight.clear()
 
     def _schedule_card_enrichment(self, reports):
         if (
@@ -348,7 +388,16 @@ class ReportsPage(QWidget):
             return
         if not hasattr(self._service, "load_report"):
             return
-        pending = []
+        report_keys = set()
+        for report in reports:
+            report_keys.add(self._card_cache_key(report))
+        # A fresh schedule/activation may retry earlier failures, but fresh
+        # scenes are queued first so persistent failures do not starve them.
+        previous_failed = set(self._card_enrich_failed)
+        if previous_failed:
+            self._card_enrich_failed.difference_update(report_keys)
+        fresh = []
+        retries = []
         seen = set()
         for report in reports:
             scene = str(self._report_value(report, "scene") or "")
@@ -360,12 +409,18 @@ class ReportsPage(QWidget):
             seen.add(key)
             if (
                 key in self._card_enrichment_cache
-                or key in self._card_enrich_failed
                 or key in self._card_enrich_inflight
             ):
                 continue
-            pending.append((scene, key))
-        self._card_enrich_pending = pending
+            if key in previous_failed:
+                retries.append((scene, key))
+            else:
+                fresh.append((scene, key))
+        budget = max(
+            0,
+            self.CARD_ENRICH_BATCH_SIZE - len(self._card_enrich_inflight),
+        )
+        self._card_enrich_pending = (fresh + retries)[:budget]
         self._pump_card_enrichment()
 
     def _pump_card_enrichment(self):
@@ -404,22 +459,26 @@ class ReportsPage(QWidget):
         return True
 
     def _on_card_enrich_result(self, outcome):
-        if self._closed:
-            return
         token, scene, key = outcome[0]
         ok, payload = outcome[1], outcome[2]
         self._card_enrich_inflight.discard(key)
-        if token != self._card_enrich_token:
+        if self._closed:
             return
         if ok:
-            enrichment = self._enrichment_from_report(payload)
+            enrichment = card_enrichment_from_report(payload)
             if enrichment is None:
-                self._card_enrich_failed.add(key)
-            else:
+                if key in self._card_enrich_keys:
+                    self._card_enrich_failed.add(key)
+            elif key in self._card_enrich_keys:
                 self._card_enrichment_cache[key] = enrichment
-                self._update_visible_card(scene, key, enrichment)
-        else:
+                if token == self._card_enrich_token:
+                    self._update_visible_card(scene, key, enrichment)
+        elif key in self._card_enrich_keys:
             self._card_enrich_failed.add(key)
+        if token != self._card_enrich_token:
+            # Stale results only warm the cache; never touch current UI.
+            self._pump_card_enrichment()
+            return
         self._pump_card_enrichment()
 
     def _update_visible_card(self, scene, key, enrichment):
@@ -435,106 +494,6 @@ class ReportsPage(QWidget):
                 scene, self._with_enrichment(report, cached)
             )
             break
-
-    @staticmethod
-    def _enrichment_from_report(payload):
-        presentation = None
-        data = {}
-        if isinstance(payload, dict):
-            data = payload
-            candidate = payload.get("presentation")
-            if isinstance(candidate, dict):
-                presentation = candidate
-        else:
-            candidate = getattr(payload, "presentation", None)
-            if isinstance(candidate, dict):
-                presentation = candidate
-            elif candidate is not None and hasattr(candidate, "__dict__"):
-                try:
-                    presentation = dict(vars(candidate))
-                except Exception:
-                    presentation = None
-            to_dict = getattr(payload, "to_dict", None)
-            if callable(to_dict):
-                try:
-                    converted = to_dict()
-                    if isinstance(converted, dict):
-                        data = converted
-                except Exception:
-                    data = {}
-        if not presentation:
-            try:
-                from dataclasses import asdict as _asdict
-                from perfcattle.report.presentation import build_presentation
-
-                built = build_presentation(data)
-                if hasattr(built, "__dataclass_fields__"):
-                    presentation = _asdict(built)
-                elif isinstance(built, dict):
-                    presentation = built
-            except Exception:
-                presentation = None
-        if not isinstance(presentation, dict) or not presentation:
-            return None
-        if not any(
-            key in presentation
-            for key in ("report_type", "kpis", "hotspots", "completeness")
-        ):
-            return None
-        completeness = presentation.get("completeness")
-        if not isinstance(completeness, dict):
-            completeness = {}
-        kpi_map = {
-            str(item.get("key") or ""): item
-            for item in (presentation.get("kpis") or [])
-            if isinstance(item, dict)
-        }
-
-        def kpi_number(key):
-            value = (kpi_map.get(key) or {}).get("value")
-            if value is None or isinstance(value, bool):
-                return None
-            try:
-                number = float(value)
-            except (TypeError, ValueError):
-                return None
-            return number if math.isfinite(number) else None
-
-        def kpi_unit(key, value):
-            if value is None:
-                return ""
-            return str((kpi_map.get(key) or {}).get("unit") or "")
-
-        fps_p1 = kpi_number("fps_p1")
-        cpu_p95 = kpi_number("cpu_p95")
-        memory_peak = kpi_number("memory_peak")
-        hotspots = presentation.get("hotspots")
-        hotspots = hotspots if isinstance(hotspots, list) else []
-        validation = completeness.get("capture_validation")
-        validation = validation if isinstance(validation, dict) else {}
-        try:
-            invalid = int(validation.get("invalid") or 0)
-        except (TypeError, ValueError):
-            invalid = 0
-        enrichment = {
-            "anomaly_count": len(hotspots) + max(0, invalid),
-            "completeness": completeness,
-            "fps_p1": fps_p1,
-            "cpu_p95": cpu_p95,
-            "cpu_p95_unit": kpi_unit("cpu_p95", cpu_p95),
-            "memory_peak": memory_peak,
-            "memory_peak_unit": kpi_unit("memory_peak", memory_peak),
-        }
-        report_type = str(presentation.get("report_type") or "")
-        if report_type:
-            enrichment["report_type"] = report_type
-        health = str(presentation.get("health") or "")
-        if health:
-            enrichment["health"] = health
-        summary = str(presentation.get("summary") or "")
-        if summary:
-            enrichment["summary"] = summary
-        return enrichment
 
     def _update_count_label(self, visible, total):
         if not total:
@@ -779,6 +738,7 @@ class ReportsPage(QWidget):
     def _apply_reports(self, reports):
         reports = list(reports or [])
         self.reports = reports
+        self._prepare_card_cache_after_reload(reports)
         filter_text = self.filter_edit.text()
         selected = self.selected_scene()
         if self.filter_edit.text() != filter_text:
