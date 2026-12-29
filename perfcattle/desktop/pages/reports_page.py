@@ -199,6 +199,18 @@ class ReportsPage(QWidget):
         self.view_stack.addWidget(self.table)
         self.view_stack.addWidget(self.card_view)
         self.table_card.layout().addWidget(self.view_stack, 1)
+        self.card_footer = QWidget(self.table_card)
+        footer_layout = QHBoxLayout(self.card_footer)
+        footer_layout.setContentsMargins(0, 0, 0, 0)
+        footer_layout.setSpacing(8)
+        self.card_enrich_status_label = QLabel("", self.card_footer)
+        self.card_enrich_status_label.setProperty("role", "muted")
+        self.load_more_button = QPushButton("加载更多", self.card_footer)
+        self.load_more_button.setObjectName("reportsLoadMoreButton")
+        footer_layout.addWidget(self.card_enrich_status_label, 1)
+        footer_layout.addWidget(self.load_more_button)
+        self.card_footer.setVisible(False)
+        self.table_card.layout().addWidget(self.card_footer)
         root.addWidget(self.table_card, 3)
 
         self.log_panel = (
@@ -273,42 +285,18 @@ class ReportsPage(QWidget):
             self._update_count_label(len(filtered), len(self.reports))
         else:
             self._update_count_label(len(self.reports), len(self.reports))
+        self._update_card_footer()
 
     # ------------------------------------------------------- card enrichment
-
-    @staticmethod
-    def _path_fingerprint(path):
-        if not path:
-            return (None, None)
-        try:
-            root = os.stat(path)
-            total_size = root.st_size
-            latest = root.st_mtime_ns
-        except OSError:
-            return (None, None)
-        try:
-            with os.scandir(path) as entries:
-                for entry in entries:
-                    try:
-                        if not entry.is_file(follow_symlinks=False):
-                            continue
-                        stat = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    total_size += stat.st_size
-                    if stat.st_mtime_ns > latest:
-                        latest = stat.st_mtime_ns
-        except OSError:
-            pass
-        return (total_size, latest)
 
     @staticmethod
     def _card_cache_key(report):
         scene = str(ReportsPage._report_value(report, "scene") or "")
         ctime = str(ReportsPage._report_value(report, "ctime") or "")
-        path = str(ReportsPage._report_value(report, "path") or "")
-        size, latest = ReportsPage._path_fingerprint(path)
-        return (scene, ctime, size, latest)
+        fingerprint = str(
+            ReportsPage._report_value(report, "fingerprint") or ""
+        )
+        return (scene, ctime, fingerprint)
 
     def _prepare_card_cache_after_reload(self, reports):
         valid_keys = set()
@@ -388,14 +376,7 @@ class ReportsPage(QWidget):
             return
         if not hasattr(self._service, "load_report"):
             return
-        report_keys = set()
-        for report in reports:
-            report_keys.add(self._card_cache_key(report))
-        # A fresh schedule/activation may retry earlier failures, but fresh
-        # scenes are queued first so persistent failures do not starve them.
         previous_failed = set(self._card_enrich_failed)
-        if previous_failed:
-            self._card_enrich_failed.difference_update(report_keys)
         fresh = []
         retries = []
         seen = set()
@@ -420,8 +401,14 @@ class ReportsPage(QWidget):
             0,
             self.CARD_ENRICH_BATCH_SIZE - len(self._card_enrich_inflight),
         )
-        self._card_enrich_pending = (fresh + retries)[:budget]
+        selected = (fresh + retries)[:budget]
+        # Only selected retry keys leave the failed set; keys truncated by
+        # the batch budget keep their marker for the next activation.
+        for _scene, key in selected:
+            self._card_enrich_failed.discard(key)
+        self._card_enrich_pending = selected
         self._pump_card_enrichment()
+        self._update_card_footer()
 
     def _pump_card_enrichment(self):
         while (
@@ -459,7 +446,7 @@ class ReportsPage(QWidget):
         return True
 
     def _on_card_enrich_result(self, outcome):
-        token, scene, key = outcome[0]
+        _token, scene, key = outcome[0]
         ok, payload = outcome[1], outcome[2]
         self._card_enrich_inflight.discard(key)
         if self._closed:
@@ -471,15 +458,13 @@ class ReportsPage(QWidget):
                     self._card_enrich_failed.add(key)
             elif key in self._card_enrich_keys:
                 self._card_enrichment_cache[key] = enrichment
-                if token == self._card_enrich_token:
-                    self._update_visible_card(scene, key, enrichment)
+                # Old-token results may still refresh a currently visible,
+                # valid card; hidden views only receive the cache update.
+                self._update_visible_card(scene, key, enrichment)
         elif key in self._card_enrich_keys:
             self._card_enrich_failed.add(key)
-        if token != self._card_enrich_token:
-            # Stale results only warm the cache; never touch current UI.
-            self._pump_card_enrichment()
-            return
         self._pump_card_enrichment()
+        self._update_card_footer()
 
     def _update_visible_card(self, scene, key, enrichment):
         if self.view_mode != "card":
@@ -494,6 +479,54 @@ class ReportsPage(QWidget):
                 scene, self._with_enrichment(report, cached)
             )
             break
+
+    def _update_card_footer(self):
+        footer = getattr(self, "card_footer", None)
+        if footer is None:
+            return
+        if self.view_mode != "card" or self._closed:
+            footer.setVisible(False)
+            return
+        pending_keys = {
+            key for _scene, key in self._card_enrich_pending
+        }
+        missing = 0
+        seen = set()
+        for report in self._filtered_reports():
+            scene = str(self._report_value(report, "scene") or "")
+            if not scene:
+                continue
+            key = self._card_cache_key(report)
+            if key in seen:
+                continue
+            seen.add(key)
+            if (
+                key in self._card_enrichment_cache
+                or key in pending_keys
+                or key in self._card_enrich_inflight
+            ):
+                continue
+            missing += 1
+        if missing:
+            self.card_enrich_status_label.setText(
+                i18n.tr(
+                    "还有 {} 个报告未补全指标".format(missing),
+                    "{} report(s) still need metric enrichment".format(
+                        missing
+                    ),
+                )
+            )
+            footer.setVisible(True)
+        else:
+            footer.setVisible(False)
+
+    def _load_more_card_enrichment(self, _checked=False):
+        if self.view_mode != "card" or self._closed:
+            return
+        self._schedule_card_enrichment(self._filtered_reports())
+
+    def retranslate(self):
+        self._update_card_footer()
 
     def _update_count_label(self, visible, total):
         if not total:
@@ -551,6 +584,9 @@ class ReportsPage(QWidget):
         )
         self.card_view_button.clicked.connect(
             lambda _checked=False: self.toggle_view("card")
+        )
+        self.load_more_button.clicked.connect(
+            self._load_more_card_enrichment
         )
 
     def _on_table_selection_changed(self, scene):

@@ -2107,10 +2107,25 @@ def test_list_reports_exposes_lightweight_presentation_summary(tmp_path):
     assert perf.cpu_p95_unit == ""
     assert perf.memory_peak is None
     assert perf.memory_peak_unit == ""
+    assert perf.fingerprint
 
     gpu = reports["scene_gpu"]
     assert gpu.report_type == "gpu_frame"
     assert gpu.to_dict()["report_type"] == "gpu_frame"
+
+
+def test_list_reports_fingerprint_covers_capture_subdirs(tmp_path):
+    report_dir = tmp_path / "report"
+    scene_dir = _write_scene(report_dir, "scene_a")
+    service, _, _, _ = make_service(tmp_path, store=_real_store(report_dir))
+
+    first = service.list_reports()[0].fingerprint
+    assert first
+    gpu_dir = scene_dir / "gpu"
+    gpu_dir.mkdir()
+    (gpu_dir / "frame.bin").write_bytes(b"abc")
+    second = service.list_reports()[0].fingerprint
+    assert second != first
 
 
 def test_list_reports_extracts_card_metrics_from_presentation(tmp_path, monkeypatch):

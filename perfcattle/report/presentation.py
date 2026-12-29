@@ -821,6 +821,26 @@ def card_anomaly_count(presentation) -> int | None:
             return None
         return count
     if report_type in CAPTURE_TYPES:
+        if not isinstance(completeness.get("capture_validation"), dict):
+            return None
+        if not completeness.get("capture_validation"):
+            return None
+        status = str(validation.get("status") or "")
+        if status in ("", "not_collected", "not_applicable"):
+            return None
+        try:
+            total = int(validation.get("total"))
+        except (TypeError, ValueError):
+            return None
+        if total <= 0:
+            return None
+        capture_count = completeness.get("capture_count")
+        if capture_count is not None:
+            try:
+                if int(capture_count) <= 0:
+                    return None
+            except (TypeError, ValueError):
+                return None
         return count
     return None
 

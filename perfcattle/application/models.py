@@ -170,6 +170,7 @@ class ReportInfo:
     cpu_p95_unit: str = ""
     memory_peak: float | None = None
     memory_peak_unit: str = ""
+    fingerprint: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)

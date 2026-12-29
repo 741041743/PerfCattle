@@ -280,6 +280,7 @@ TEXTS = {
     "全部健康度": "All Health",
     "表格视图": "Table View",
     "卡片视图": "Card View",
+    "加载更多": "Load More",
     "异常数": "Anomalies",
     "FPS P1%": "FPS P1%",
     "CPU P95": "CPU P95",

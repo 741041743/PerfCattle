@@ -773,9 +773,43 @@ def test_card_anomaly_count_only_reports_when_analysis_ran():
     }) == 2
     assert card_anomaly_count({
         "report_type": "gpu_frame",
-        "completeness": {"status": "incomplete"},
+        "completeness": {
+            "status": "incomplete",
+            "capture_count": 0,
+            "capture_validation": {
+                "status": "not_collected",
+                "total": 0,
+                "invalid": 0,
+            },
+        },
+        "hotspots": [],
+    }) is None
+    assert card_anomaly_count({
+        "report_type": "gpu_frame",
+        "completeness": {
+            "status": "complete",
+            "capture_count": 1,
+            "capture_validation": {
+                "status": "ok",
+                "total": 1,
+                "invalid": 0,
+            },
+        },
         "hotspots": [],
     }) == 0
+    assert card_anomaly_count({
+        "report_type": "memory",
+        "completeness": {
+            "status": "incomplete",
+            "capture_count": 2,
+            "capture_validation": {
+                "status": "partial",
+                "total": 2,
+                "invalid": 1,
+            },
+        },
+        "hotspots": [],
+    }) == 1
 
 
 def test_card_enrichment_helpers_extract_display_fields_only():

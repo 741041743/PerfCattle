@@ -765,6 +765,49 @@ def _as_str(value):
     return "" if value is None else str(value)
 
 
+def _report_fingerprint(path):
+    """Build a cheap directory fingerprint used for report card caches.
+
+    Runs in the service worker (never on the GUI thread) and covers all
+    top-level files as well as capture subdirectories (gpu/unity/unified/...).
+    """
+    if not path or not os.path.isdir(path):
+        return ""
+    try:
+        root_stat = os.stat(path)
+    except OSError:
+        return ""
+    total_files = 0
+    total_size = 0
+    latest_ns = int(root_stat.st_mtime_ns)
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        stat = entry.stat(follow_symlinks=False)
+                        if entry.is_dir(follow_symlinks=False):
+                            if stat.st_mtime_ns > latest_ns:
+                                latest_ns = stat.st_mtime_ns
+                            stack.append(entry.path)
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    total_files += 1
+                    total_size += int(stat.st_size)
+                    if stat.st_mtime_ns > latest_ns:
+                        latest_ns = stat.st_mtime_ns
+        except OSError:
+            continue
+    return "{}:{}:{}".format(total_files, total_size, latest_ns)
+
+
 class _UnifiedUnityAdapter:
     """Adapter from the unified coordinator to :class:`UnityCapture`."""
 
@@ -2179,6 +2222,7 @@ class PerfCattleService:
 
     def _light_report_summary(self, scene, scene_path, result):
         metadata = report_metadata_from_result(result)
+        fingerprint = _report_fingerprint(scene_path)
         captures = self._light_captures_for_summary(
             self._report_dir(), scene, scene_path
         )
@@ -2223,6 +2267,7 @@ class PerfCattleService:
             "cpu_p95_unit": card_metrics["cpu_p95_unit"],
             "memory_peak": card_metrics["memory_peak"],
             "memory_peak_unit": card_metrics["memory_peak_unit"],
+            "fingerprint": fingerprint,
         }
 
     def _report_info_from_scene(self, scene, fallback=None):

@@ -786,6 +786,7 @@ def test_report_info_card_metric_fields_have_compatible_defaults():
     assert info.cpu_p95_unit == ""
     assert info.memory_peak is None
     assert info.memory_peak_unit == ""
+    assert info.fingerprint == ""
 
     payload = info.to_dict()
     assert payload["scene"] == "scene_a"
@@ -797,6 +798,7 @@ def test_report_info_card_metric_fields_have_compatible_defaults():
     assert payload["cpu_p95_unit"] == ""
     assert payload["memory_peak"] is None
     assert payload["memory_peak_unit"] == ""
+    assert payload["fingerprint"] == ""
 
 
 def test_reports_page_filters_by_report_type_health_and_keyword(tmp_path):
@@ -1032,6 +1034,7 @@ def test_reports_page_card_view_and_filter_labels_translate(tmp_path):
         assert page.health_combo.itemText(0) == "All Health"
         assert page.table_view_button.text() == "Table View"
         assert page.card_view_button.text() == "Card View"
+        assert page.load_more_button.text() == "Load More"
         assert page.table.table.horizontalHeaderItem(8).text() == "Anomalies"
         assert page.table.table.horizontalHeaderItem(9).text() == "Completeness"
 
@@ -1310,6 +1313,187 @@ def test_reports_page_card_view_rebuilds_lazily_for_many_reports(tmp_path):
         page.close()
 
 
+def test_reports_page_no_capture_capture_reports_stay_uncollected(
+    tmp_path, monkeypatch
+):
+    report_dir = tmp_path / "report"
+    for scene, model, ctime in (
+        ("scene_gpu", "gpu", "2026-01-02-10-00-00"),
+        ("scene_mem", "memory", "2026-01-01-10-00-00"),
+    ):
+        scene_dir = report_dir / scene
+        scene_dir.mkdir(parents=True)
+        (scene_dir / "result.json").write_text(
+            json.dumps({
+                "app": "com.demo.game",
+                "platform": "Android",
+                "model": model,
+                "devices": "serial-1",
+                "ctime": ctime,
+            }),
+            encoding="utf-8",
+        )
+    service = _real_service(tmp_path, monkeypatch)
+    reports = service.list_reports()
+    by_scene = {info.scene: info for info in reports}
+    assert by_scene["scene_gpu"].report_type == "gpu_frame"
+    assert by_scene["scene_mem"].report_type == "memory"
+    assert by_scene["scene_gpu"].anomaly_count is None
+    assert by_scene["scene_mem"].anomaly_count is None
+
+    page = ReportsPage(service)
+    try:
+        page._apply_reports(reports)
+        row_by_scene = {
+            page.table.table.item(row, 0).text(): row
+            for row in range(page.table.rowCount())
+        }
+        assert page.table.table.item(
+            row_by_scene["scene_gpu"], 8
+        ).text() == "未采集"
+        assert page.table.table.item(
+            row_by_scene["scene_mem"], 8
+        ).text() == "未采集"
+
+        page.toggle_view("card")
+        for scene in ("scene_gpu", "scene_mem"):
+            card = page.card_view.card_for(scene)
+            assert card is not None
+            assert "异常数: 未采集" in card.text()
+        assert _wait_until(
+            lambda: len(page._card_enrichment_cache) == 2
+            and not page._card_enrich_pending
+            and not page._card_enrich_inflight
+        )
+        for scene in ("scene_gpu", "scene_mem"):
+            assert "异常数: 未采集" in page.card_view.card_for(scene).text()
+        for enrichment in page._card_enrichment_cache.values():
+            assert enrichment["anomaly_count"] is None
+    finally:
+        page.close()
+
+
+def test_reports_page_filters_and_card_toggle_do_not_scan_filesystem(
+    tmp_path, monkeypatch
+):
+    import os as real_os
+    from perfcattle.desktop.pages import reports_page as reports_page_module
+
+    report_dir = tmp_path / "report"
+    scene_dir = report_dir / "scene_real"
+    _write_result(scene_dir, "scene_real", app="com.demo.game", platform="Android")
+    _write_logs(scene_dir)
+    service = _real_service(tmp_path, monkeypatch)
+    reports = service.list_reports()
+    assert reports[0].fingerprint
+    page = ReportsPage(service)
+    try:
+        page._apply_reports(reports)
+        calls = []
+
+        class _GuardedOS:
+            def __getattr__(self, name):
+                if name in ("scandir", "stat", "listdir"):
+                    calls.append(name)
+                    raise AssertionError(
+                        "GUI thread filesystem scan: {}".format(name)
+                    )
+                return getattr(real_os, name)
+
+        monkeypatch.setattr(reports_page_module, "os", _GuardedOS())
+        page.set_type_filter("performance")
+        page.set_health_filter("good")
+        page.filter_edit.setText("scene")
+        page.toggle_view("card")
+        assert _wait_until(
+            lambda: len(page._card_enrichment_cache) == 1
+            and not page._card_enrich_pending
+            and not page._card_enrich_inflight
+        )
+        card = page.card_view.card_for("scene_real")
+        assert "FPS P1%" in card.text()
+        page.toggle_view("table")
+        page.toggle_view("card")
+        page.filter_edit.setText("")
+        page.set_type_filter("")
+        page.set_health_filter("")
+        assert _wait_until(lambda: page.card_view.rowCount() == 1)
+        assert calls == []
+    finally:
+        page.close()
+
+
+def test_reports_page_card_enrichment_keeps_failed_markers_for_truncated_batch(
+    tmp_path,
+):
+    service = FakeReportService(tmp_path)
+    reports = [
+        ReportInfo(
+            scene="scene_{:02d}".format(index),
+            ctime="2026-01-01-00-00-{:02d}".format(index),
+        )
+        for index in range(20)
+    ]
+    page = ReportsPage(
+        service, worker_runner=lambda fn, **kw: object()
+    )
+    try:
+        page._apply_reports(reports)
+        page.view_mode = "card"
+        page._card_enrich_inflight = set()
+        page._card_enrich_pending = []
+        keys = [page._card_cache_key(report) for report in reports]
+        page._card_enrich_failed = set(keys)
+        page._schedule_card_enrichment(reports)
+        assert page._card_enrich_failed == set(keys[12:])
+        assert len(page._card_enrich_inflight) == 2
+        assert len(page._card_enrich_pending) == 10
+    finally:
+        page.close()
+
+
+def test_reports_page_card_footer_shows_remaining_and_load_more(tmp_path):
+    service = FakeReportService(tmp_path)
+    for index in range(3):
+        report = _report_data("scene_{}".format(index), logs={})
+        report.presentation = _card_presentation(fps=10.0 + index)
+        service.documents["scene_{}".format(index)] = report
+    page = ReportsPage(service)
+    page.CARD_ENRICH_BATCH_SIZE = 1
+    try:
+        page._apply_reports([
+            ReportInfo(
+                scene="scene_{}".format(index),
+                ctime="t-{}".format(index),
+            )
+            for index in range(3)
+        ])
+        assert page.card_footer.isHidden()
+        page.toggle_view("card")
+        assert not page.card_footer.isHidden()
+        assert "2" in page.card_enrich_status_label.text()
+
+        assert _wait_until(
+            lambda: "10" in page.card_view.card_for("scene_0").text()
+        )
+        assert not page.card_footer.isHidden()
+        assert "2" in page.card_enrich_status_label.text()
+
+        page.load_more_button.click()
+        assert _wait_until(
+            lambda: "11" in page.card_view.card_for("scene_1").text()
+        )
+        assert "1" in page.card_enrich_status_label.text()
+
+        page.load_more_button.click()
+        assert _wait_until(
+            lambda: "12" in page.card_view.card_for("scene_2").text()
+        )
+        assert _wait_until(lambda: page.card_footer.isHidden())
+    finally:
+        page.close()
+
+
 def test_reports_page_card_incomplete_enrichment_keeps_uncollected(tmp_path):
     service = FakeReportService(tmp_path)
     service.documents["scene_empty"] = _report_data("scene_empty", logs={})
@@ -1438,13 +1622,14 @@ def test_reports_page_card_enrichment_keeps_inflight_and_caches_stale_token(
         assert outcome_a[0][1] == "scene_a"
         on_result_a(outcome_a)
         assert len(page._card_enrich_inflight) == 1
+        # Stale token still refreshes the currently visible valid card.
         card_a = page.card_view.card_for("scene_a")
-        assert "33" not in card_a.text()
+        assert "33" in card_a.text()
+        assert len(runner.calls) == 2
 
         page.toggle_view("table")
         page.toggle_view("card")
-        card_a = page.card_view.card_for("scene_a")
-        assert "33" in card_a.text()
+        assert "33" in page.card_view.card_for("scene_a").text()
         assert len(runner.calls) == 2
 
         fn_b, on_result_b = runner.calls[1]
@@ -1453,7 +1638,7 @@ def test_reports_page_card_enrichment_keeps_inflight_and_caches_stale_token(
         on_result_b(outcome_b)
         assert page._card_enrich_inflight == set()
         card_b = page.card_view.card_for("scene_b")
-        assert "44" not in card_b.text()
+        assert "44" in card_b.text()
 
         page.toggle_view("table")
         page.toggle_view("card")
