@@ -1,5 +1,6 @@
 #include "gles_capture_state.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <utility>
@@ -186,8 +187,6 @@ void GlesCaptureState::reset_render_state_locked() {
   sample_alpha_to_coverage_ = false;
   sample_coverage_ = false;
   rasterizer_discard_ = false;
-  indirect_buffer_ = 0;
-  indirect_buffers_.clear();
 }
 
 nlohmann::json GlesCaptureState::render_state_json_locked() const {
@@ -243,9 +242,6 @@ nlohmann::json GlesCaptureState::render_state_json_locked() const {
 
 void GlesCaptureState::reset_bindings_locked() {
   program_id_ = 0;
-  array_buffer_ = 0;
-  element_array_buffer_ = 0;
-  bound_buffers_.clear();
   read_framebuffer_ = 0;
   draw_framebuffer_ = 0;
   viewport_x_ = 0;
@@ -267,6 +263,9 @@ void GlesCaptureState::clear_capture_state_locked() {
   next_resource_id_ = 1;
   reset_bindings_locked();
   indirect_buffers_.clear();
+  inputs_.clear();
+  current_.clear();
+  snapshot_bytes_ = 0;
   context_id_ = 0;
   thumbnail_recorded_ = false;
   require_frame_work_for_first_present_ = false;
@@ -319,8 +318,7 @@ uint32_t GlesCaptureState::register_resource(uint64_t key,
     key_to_id_[key] = id;
   }
   resources_[id] = stored;
-
-  if (active_ && writer_) {
+  if (stored.kind != "buffer" && active_ && writer_) {
     std::string injected;
     if (take_injected_failure_locked(injected)) {
       set_write_failure_locked(injected);
@@ -338,10 +336,9 @@ uint32_t GlesCaptureState::register_or_update_resource(
     const auto it = key_to_id_.find(key);
     if (it != key_to_id_.end()) {
       uint32_t id = it->second;
-      if (!(active_ && writer_)) {
-        ResourceRecord stored = record;
-        stored.id = id;
-        resources_[id] = stored;
+      if (!active_ || record.kind == "buffer") {
+        resources_[id] = record;
+        resources_[id].id = id;
       }
       return id;
     }
@@ -356,7 +353,7 @@ uint32_t GlesCaptureState::register_or_update_resource(
     key_to_id_[key] = id;
   }
   resources_[id] = stored;
-  if (active_ && writer_) {
+  if (stored.kind != "buffer" && active_ && writer_) {
     std::string injected;
     if (take_injected_failure_locked(injected)) {
       set_write_failure_locked(injected);
@@ -374,6 +371,32 @@ uint32_t GlesCaptureState::find_resource(uint64_t key) const {
   std::lock_guard<std::mutex> lock(mutex_);
   const auto it = key_to_id_.find(key);
   return it == key_to_id_.end() ? 0u : it->second;
+}
+
+void GlesCaptureState::delete_resource(uint64_t key) {
+  if (key == 0u) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto it = key_to_id_.find(key);
+  if (it == key_to_id_.end()) {
+    return;
+  }
+  const auto id = it->second;
+  if (!active_) resources_.erase(id);
+  auto snap = indirect_buffers_.find(id);
+  if (snap != indirect_buffers_.end()) {
+    snapshot_bytes_ -= snap->second.size();
+    indirect_buffers_.erase(snap);
+  }
+  for (auto& ctx : inputs_) {
+    for (auto& binding : ctx.second.buffers) if (binding.second == id) binding.second = 0;
+    for (auto& vao : ctx.second.arrays) {
+      if (vao.second.element == id) vao.second.element = 0;
+      for (auto& a : vao.second.attributes) if (a.second.buffer == id) a.second.buffer = 0;
+    }
+  }
+  key_to_id_.erase(it);
 }
 
 bool GlesCaptureState::begin_capture(
@@ -406,6 +429,7 @@ bool GlesCaptureState::begin_capture(
     writer->set_adapter(adapter_);
   }
   for (const auto& entry : resources_) {
+    if (entry.second.kind == "buffer") continue;
     if (!writer->write_resource(entry.second)) {
       set_error_locked(writer->last_error());
       writer->finish(false);
@@ -431,6 +455,14 @@ bool GlesCaptureState::begin_capture(
   return true;
 }
 
+// Both streams are append-only: emit each buffer generation once at finish.
+void GlesCaptureState::flush_buffers_locked() {
+  for (const auto& entry : resources_) {
+    if (entry.second.kind == "buffer" && !writer_->write_resource(entry.second))
+      set_write_failure_locked(writer_->last_error());
+  }
+}
+
 void GlesCaptureState::finish_incomplete_locked(const std::string& warning) {
   if (active_ && writer_) {
     std::string injected;
@@ -446,6 +478,7 @@ void GlesCaptureState::finish_incomplete_locked(const std::string& warning) {
       }
       writer_->set_frame(FrameInfo{frame_index_, frame_begin_ns_, end_ns});
     }
+    flush_buffers_locked();
     if (!writer_->finish(false)) {
       set_write_failure_locked(writer_->last_error());
     }
@@ -522,6 +555,7 @@ std::string GlesCaptureState::last_error() const {
 
 void GlesCaptureState::bind_context(uint64_t context_id) {
   std::lock_guard<std::mutex> lock(mutex_);
+  current_[std::this_thread::get_id()] = context_id;
   if (context_id != context_id_) {
     reset_bindings_locked();
     context_id_ = context_id;
@@ -535,18 +569,66 @@ void GlesCaptureState::bind_program(uint32_t program_id) {
 
 void GlesCaptureState::bind_buffer(uint32_t target, uint32_t buffer_id) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (buffer_id == 0u) {
-    bound_buffers_.erase(target);
-  } else {
-    bound_buffers_[target] = buffer_id;
+  auto& ctx = inputs();
+  ctx.buffers[target] = buffer_id;
+  if (target == kGlElementArrayBuffer) ctx.arrays[ctx.vao].element = buffer_id;
+}
+
+void GlesCaptureState::bind_vertex_array(uint32_t name) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto& ctx = inputs();
+  ctx.vao = name;
+  ctx.buffers[kGlElementArrayBuffer] = ctx.arrays[name].element;
+}
+
+void GlesCaptureState::delete_vertex_array(uint32_t name) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto& ctx = inputs();
+  ctx.arrays.erase(name);
+  if (ctx.vao == name) {
+    ctx.vao = 0;
+    ctx.buffers[kGlElementArrayBuffer] = ctx.arrays[0].element;
   }
-  if (target == kGlArrayBuffer) {
-    array_buffer_ = buffer_id;
-  } else if (target == kGlElementArrayBuffer) {
-    element_array_buffer_ = buffer_id;
-  } else if (target == kGlDrawIndirectBuffer) {
-    indirect_buffer_ = buffer_id;
+}
+
+void GlesCaptureState::update_attribute(uint32_t slot, Attribute a, Field field) {
+  if (slot >= 32) return;
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto& ctx = inputs();
+  auto& old = ctx.arrays[ctx.vao].attributes[slot];
+  if (field == Field::Enabled) old.enabled = a.enabled;
+  else if (field == Field::Divisor) old.divisor = a.divisor;
+  else {
+    a.enabled = old.enabled;
+    a.divisor = old.divisor;
+    a.buffer = ctx.buffers[kGlArrayBuffer];
+    old = a;
   }
+}
+
+GlesCaptureState::VertexArray GlesCaptureState::vertex_array() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto& ctx = inputs();
+  return ctx.arrays[ctx.vao];
+}
+
+uint32_t GlesCaptureState::bound_buffer(uint32_t target) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return inputs().buffers[target];
+}
+
+void GlesCaptureState::set_buffer_length(uint32_t id, uint64_t length) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = resources_.find(id);
+  if (it == resources_.end()) return;
+  it->second.length = length;
+  it->second.details["byte_size"] = length;
+}
+
+void GlesCaptureState::set_draw_geometry(nlohmann::json geometry, uint32_t position) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  inputs().geometry = std::move(geometry);
+  inputs().position = position;
 }
 
 void GlesCaptureState::bind_framebuffer(uint32_t target,
@@ -711,25 +793,36 @@ void GlesCaptureState::record_buffer_data(uint32_t target, const void* data,
                                           size_t size, uint64_t offset,
                                           bool replace) {
   std::lock_guard<std::mutex> lock(mutex_);
-  const auto bound = bound_buffers_.find(target);
-  if (bound == bound_buffers_.end() || bound->second == 0u) {
-    return;
+  const auto id = inputs().buffers[target];
+  if (!id) return;
+  if (replace && resources_.count(id)) {
+    resources_[id].length = size;
+    resources_[id].details["byte_size"] = size;
   }
-  const uint32_t buffer_id = bound->second;
-  if (offset > kMaxIndirectBufferBytes ||
-      size > kMaxIndirectBufferBytes - offset) {
-    indirect_buffers_.erase(buffer_id);
-    return;
+  auto& buffer = indirect_buffers_[id];
+  snapshot_bytes_ -= buffer.size();
+  if (replace || !data) std::vector<uint8_t>().swap(buffer);
+  // Only retain a contiguous observed prefix. Never fill gaps with zeroes.
+  if (data && offset <= buffer.size() && offset < kMaxIndirectBufferBytes) {
+    const size_t take = std::min(size, kMaxIndirectBufferBytes - size_t(offset));
+    const size_t end = size_t(offset) + take;
+    if (snapshot_bytes_ + end > 8u * 1024u * 1024u) {
+      std::vector<uint8_t>().swap(buffer);
+    } else {
+      if (buffer.size() < end) buffer.resize(end);
+      if (take) std::memcpy(buffer.data() + offset, data, take);
+    }
   }
-  std::vector<uint8_t>& buffer = indirect_buffers_[buffer_id];
-  if (replace) {
-    buffer.assign(static_cast<size_t>(offset) + size, 0u);
-  } else if (buffer.size() < static_cast<size_t>(offset) + size) {
-    buffer.resize(static_cast<size_t>(offset) + size, 0u);
-  }
-  if (data != nullptr && size > 0u) {
-    std::memcpy(buffer.data() + static_cast<size_t>(offset), data, size);
-  }
+  snapshot_bytes_ += buffer.size();
+}
+
+bool GlesCaptureState::read_snapshot(uint32_t id, uint64_t offset, size_t bytes, void* out) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = indirect_buffers_.find(id);
+  if (!out || it == indirect_buffers_.end() || offset > it->second.size() ||
+      bytes > it->second.size() - offset) return false;
+  std::memcpy(out, it->second.data() + offset, bytes);
+  return true;
 }
 
 uint64_t GlesCaptureState::start_event_locked(
@@ -746,6 +839,17 @@ uint64_t GlesCaptureState::start_event_locked(
   if (!frame_started_) {
     frame_started_ = true;
     frame_begin_ns_ = ts;
+  }
+  if (kind == "draw") {
+    auto& ctx = inputs();
+    if (!ctx.geometry.is_null()) {
+      details["geometry"] = std::move(ctx.geometry);
+      if (ctx.position) details["array_buffer"] = ctx.position;
+    } else {
+      details["geometry"] = {{"status", "unavailable"}, {"reason", "no vertex layout supplied"},
+          {"positions", nlohmann::json::array()}, {"indices", nlohmann::json::array()},
+          {"attributes", nlohmann::json::array()}};
+    }
   }
   EventRecord event;
   event.index = event_index_++;
@@ -767,13 +871,14 @@ uint64_t GlesCaptureState::start_event_locked(
 
 nlohmann::json GlesCaptureState::binding_details_locked() const {
   nlohmann::json details = nlohmann::json::object();
-  details["context"] = context_id_;
+  details["context"] = current_[std::this_thread::get_id()];
+  details["vertex_array"] = inputs().vao;
   details["program"] = program_id_;
-  details["array_buffer"] = array_buffer_;
-  details["element_array_buffer"] = element_array_buffer_;
+  details["array_buffer"] = inputs().buffers[kGlArrayBuffer];
+  details["element_array_buffer"] = inputs().buffers[kGlElementArrayBuffer];
   details["framebuffer"] = draw_framebuffer_;
   details["read_framebuffer"] = read_framebuffer_;
-  details["draw_indirect_buffer"] = indirect_buffer_;
+  details["draw_indirect_buffer"] = inputs().buffers[kGlDrawIndirectBuffer];
   details["viewport"] = nlohmann::json::array(
       {viewport_x_, viewport_y_, viewport_width_, viewport_height_});
   details["render_state"] = render_state_json_locked();
@@ -862,8 +967,8 @@ int32_t GlesCaptureState::record_draw_elements(const char* name, uint32_t mode,
 
 bool GlesCaptureState::has_indirect_buffer_snapshot() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (indirect_buffer_ == 0u) return false;
-  const auto it = indirect_buffers_.find(indirect_buffer_);
+  if (inputs().buffers[kGlDrawIndirectBuffer] == 0u) return false;
+  const auto it = indirect_buffers_.find(inputs().buffers[kGlDrawIndirectBuffer]);
   return it != indirect_buffers_.end() && !it->second.empty();
 }
 
@@ -871,33 +976,10 @@ void GlesCaptureState::copy_buffer_data(uint32_t read_target,
                                        uint32_t write_target,
                                        uint64_t read_offset,
                                        uint64_t write_offset, size_t size) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  const auto source_bound = bound_buffers_.find(read_target);
-  const auto dest_bound = bound_buffers_.find(write_target);
-  if (source_bound == bound_buffers_.end() ||
-      dest_bound == bound_buffers_.end() || source_bound->second == 0u ||
-      dest_bound->second == 0u || size == 0u) {
-    return;
-  }
-  const auto source = indirect_buffers_.find(source_bound->second);
-  if (source == indirect_buffers_.end() ||
-      read_offset > source->second.size() ||
-      size > source->second.size() - read_offset) {
-    return;
-  }
-  if (write_offset > kMaxIndirectBufferBytes ||
-      size > kMaxIndirectBufferBytes - write_offset) {
-    return;
-  }
-  std::vector<uint8_t>& dest = indirect_buffers_[dest_bound->second];
-  const size_t end =
-      static_cast<size_t>(write_offset) + static_cast<size_t>(size);
-  if (dest.size() < end) {
-    dest.resize(end, 0u);
-  }
-  std::memcpy(dest.data() + static_cast<size_t>(write_offset),
-              source->second.data() + static_cast<size_t>(read_offset),
-              static_cast<size_t>(size));
+  if (!size) return;
+  std::vector<uint8_t> bytes(std::min(size, kMaxIndirectBufferBytes));
+  bool known = read_snapshot(bound_buffer(read_target), read_offset, bytes.size(), bytes.data());
+  record_buffer_data(write_target, known ? bytes.data() : nullptr, bytes.size(), write_offset, false);
 }
 
 int32_t GlesCaptureState::record_draw_arrays_indirect(const char* name,
@@ -912,9 +994,9 @@ int32_t GlesCaptureState::record_draw_arrays_indirect(const char* name,
   uint32_t first = 0u;
   uint32_t base_instance = 0u;
   bool args_known = false;
-  const auto it = indirect_buffers_.find(indirect_buffer_);
-  if (indirect_buffer_ != 0u && it != indirect_buffers_.end() &&
-      offset + 16u <= it->second.size()) {
+  const auto it = indirect_buffers_.find(inputs().buffers[kGlDrawIndirectBuffer]);
+  if (inputs().buffers[kGlDrawIndirectBuffer] != 0u && it != indirect_buffers_.end() &&
+      offset <= it->second.size() && 16u <= it->second.size() - offset) {
     const uint8_t* raw = it->second.data() + static_cast<size_t>(offset);
     count = static_cast<uint32_t>(raw[0]) |
             (static_cast<uint32_t>(raw[1]) << 8) |
@@ -974,9 +1056,9 @@ int32_t GlesCaptureState::record_draw_elements_indirect(const char* name,
   uint32_t base_vertex = 0u;
   uint32_t base_instance = 0u;
   bool args_known = false;
-  const auto it = indirect_buffers_.find(indirect_buffer_);
-  if (indirect_buffer_ != 0u && it != indirect_buffers_.end() &&
-      offset + 20u <= it->second.size()) {
+  const auto it = indirect_buffers_.find(inputs().buffers[kGlDrawIndirectBuffer]);
+  if (inputs().buffers[kGlDrawIndirectBuffer] != 0u && it != indirect_buffers_.end() &&
+      offset <= it->second.size() && 20u <= it->second.size() - offset) {
     const uint8_t* raw = it->second.data() + static_cast<size_t>(offset);
     auto read_u32 = [raw](size_t index) -> uint32_t {
       const uint8_t* p = raw + index * 4u;
@@ -1060,6 +1142,7 @@ void GlesCaptureState::record_present(const char* name, uint32_t surface_id,
     --remaining_frames_;
   }
   if (remaining_frames_ == 0u) {
+    flush_buffers_locked();
     const bool requested_complete = !write_failed_;
     if (!writer_->finish(requested_complete)) {
       set_write_failure_locked(writer_->last_error());

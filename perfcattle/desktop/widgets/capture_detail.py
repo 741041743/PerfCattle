@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
@@ -10,6 +11,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -18,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from perfcattle.desktop import i18n
+from perfcattle.desktop.widgets.geometry_preview import GeometryPreview
 from perfcattle.desktop.model_utils import format_int as _fmt_int
 from perfcattle.desktop.widgets.gpu_capture_detail import GpuCaptureDetail
 from perfcattle.gpu.schema import (
@@ -324,6 +327,20 @@ class CaptureDetail(QWidget):
         self.notes_label.setHidden(True)
         layout.addWidget(self.notes_label)
 
+        self.event_search = QLineEdit(self)
+        self.event_search.setObjectName("captureEventSearch")
+        self.event_search.setPlaceholderText("搜索事件路径、Mesh、纹理名…")
+        self.event_search.textChanged.connect(self._filter_event_rows)
+        layout.addWidget(self.event_search)
+
+        self.event_detail_table = _make_table(self)
+        self.event_detail_table.setObjectName("captureEventDetailTable")
+        self.geometry_preview = GeometryPreview(self)
+        self.geometry_preview.setObjectName("captureGeometryPreview")
+        self.geometry_preview.setWordWrap(True)
+        layout.addWidget(self.event_detail_table)
+        layout.addWidget(self.geometry_preview)
+
         self.tabs = QTabWidget(self)
         self.tabs.setObjectName("captureTabs")
         layout.addWidget(self.tabs, 1)
@@ -356,6 +373,9 @@ class CaptureDetail(QWidget):
         self._scene = None
         self.status_label.setText("请选择抓取文件")
         self.summary_label.setText("")
+        self.event_search.clear()
+        _fill_table(self.event_detail_table, ["字段", "值"], [])
+        self.geometry_preview.set_geometry(None)
         self.preview_label.clear()
         self.preview_label.setHidden(True)
         self.preview_meta_label.setText("")
@@ -499,6 +519,8 @@ class CaptureDetail(QWidget):
         table = self._event_table()
         if table is None or row is None or row < 0 or row >= table.rowCount():
             return False
+        if self.kind == 'frame' and table.isRowHidden(row):
+            self.event_search.clear()
         table.setCurrentCell(row, 0)
         table.selectRow(row)
         item = table.item(row, 0)
@@ -756,6 +778,9 @@ class CaptureDetail(QWidget):
         self.error = str(message)
         self.status_label.setText(self.error)
         self.summary_label.setText("")
+        self.event_search.clear()
+        _fill_table(self.event_detail_table, ["字段", "值"], [])
+        self.geometry_preview.set_geometry(None)
         self.preview_label.clear()
         self.preview_label.setHidden(True)
         self.preview_meta_label.setText("")
@@ -765,6 +790,10 @@ class CaptureDetail(QWidget):
 
     def _clear_tabs(self):
         self._event_meta = []
+        self._frame_events = []
+        self._search_text = []
+        for widget in (self.event_search, self.event_detail_table, self.geometry_preview):
+            widget.hide()
         while self.tabs.count():
             widget = self.tabs.widget(0)
             self.tabs.removeTab(0)
@@ -830,7 +859,13 @@ class CaptureDetail(QWidget):
     # ------------------------------------------------------------------ frame
 
     def _render_frame(self, data):
+        # Analysis enriches events in place; preserve fields supplied by the archive.
+        original = data.get('events') or []
+        data = dict(data, events=[dict(e) if isinstance(e, dict) else e for e in original])
         analyze_frame_debugger(data)
+        for event, raw in zip(data['events'], original):
+            if isinstance(raw, dict):
+                event.update(raw)
         analysis = data.get("analysis")
         analysis = analysis if isinstance(analysis, dict) else {}
         astats = analysis.get("stats")
@@ -882,6 +917,10 @@ class CaptureDetail(QWidget):
         warnings = analysis.get("warnings")
         limitations = analysis.get("limitations")
         notes = []
+        missing = analysis.get('missing_detail_indices')
+        if isinstance(missing, list) and missing:
+            ids = ', '.join(f'#{index}' for index in missing[:16])
+            notes.append('详情缺失: ' + ids + (' …' if len(missing) > 16 else ''))
         if isinstance(warnings, (list, tuple)):
             notes.extend(str(item) for item in warnings if item)
         if isinstance(limitations, (list, tuple)):
@@ -1007,6 +1046,7 @@ class CaptureDetail(QWidget):
             event_time, event_domain = self._event_time_info(event)
             event_meta.append(
                 {
+                    "position": position,
                     "row": len(event_rows),
                     "index": self._as_event_index(event.get("index", position)),
                     "time": event_time,
@@ -1040,7 +1080,7 @@ class CaptureDetail(QWidget):
                     shader = real or ""
             mesh_name = event.get("mesh_name")
             if not mesh_name:
-                mesh = detail.get("mesh")
+                mesh = event.get("mesh") or detail.get("mesh")
                 mesh_name = mesh.get("name") if isinstance(mesh, dict) else ""
             event_rows.append(
                 [
@@ -1054,16 +1094,62 @@ class CaptureDetail(QWidget):
                     _fmt_int(vertices),
                     _fmt_int(indices),
                     _fmt_int(instances),
+                    str(event.get("event_path") or event.get("path") or _MISSING),
+                    _join_list([t.get('name') for t in event.get('texture_bindings') or [] if isinstance(t, dict)]),
+                    _fmt_int(event.get('mesh_subset')),
+                    _fmt_value(event.get('missing_reasons') or None),
                 ]
             )
-        self._add_tab(
-            "events",
-            "事件",
-            ["#", "类型", "Kind", "Pass", "Shader / Pass", "Mesh", "Draws", "顶点", "索引", "实例"],
-            event_rows,
+        table = self._add_tab(
+            'events', '事件',
+            ['#', '类型', 'Kind', 'Pass', 'Shader / Pass', 'Mesh', 'Draws', '顶点', '索引', '实例',
+             '事件路径', '纹理', '子网格', '缺失原因'], event_rows,
         )
         self._event_meta = event_meta
         self.event_count = len(event_rows)
+        self._frame_events = [events[m['position']] for m in event_meta]
+        self._search_text = [' '.join(str(value) for _, value in self._frame_fields(e)).casefold()
+                             for e in self._frame_events]
+        self.tabs.setCurrentWidget(table)
+        self.event_search.show()
+        self.event_detail_table.show()
+        self.geometry_preview.show()
+        table.currentCellChanged.connect(self._show_event_detail)
+        if event_rows:
+            table.setCurrentCell(0, 0)
+
+    def _filter_event_rows(self, text):
+        table = self.tables.get('events')
+        if self.kind != 'frame' or table is None:
+            return
+        query = text.strip().casefold()
+        first = -1
+        for row, haystack in enumerate(self._search_text):
+            hidden = query not in haystack
+            table.setRowHidden(row, hidden)
+            if not hidden and first < 0:
+                first = row
+        if table.currentRow() < 0 or table.isRowHidden(table.currentRow()):
+            table.setCurrentCell(first, 0)
+
+    @staticmethod
+    def _frame_fields(event):
+        mesh = event.get('mesh') or {}
+        rows = [('事件路径', event.get('event_path') or event.get('name') or _MISSING),
+                ('Mesh', mesh.get('name') or event.get('mesh_name') or _MISSING),
+                ('mesh_subset', event.get('mesh_subset'))]
+        rows.extend((key, value) for key, value in mesh.items() if key not in ('name', 'submeshes'))
+        rows.extend((f'子网格 #{i}', value) for i, value in enumerate(mesh.get('submeshes') or []))
+        rows.extend((f'纹理 #{i}', value) for i, value in enumerate(event.get('texture_bindings') or []))
+        rows.extend((f'缺失: {key}', value) for key, value in (event.get('missing_reasons') or {}).items())
+        return rows
+
+    def _show_event_detail(self, row):
+        event = self._frame_events[row] if 0 <= row < len(self._frame_events) else {}
+        detail = event.get('detail') or {}
+        self.geometry_preview.set_geometry(detail.get('geometry'))
+        rows = self._frame_fields(event) if event else []
+        _fill_table(self.event_detail_table, ['字段', '值'], rows)
 
     @staticmethod
     def _format_properties(properties):
@@ -1131,6 +1217,9 @@ class CaptureDetail(QWidget):
                 )
             )
             self.notes_label.setHidden(False)
+        analysis = data.get("analysis") if isinstance(data.get("analysis"), dict) else {}
+        correlation = analysis.get("correlation") if isinstance(analysis.get("correlation"), dict) else {}
+        matches = correlation.get('matches') if isinstance(correlation.get('matches'), list) else []
         unity_ref = (
             data.get("unity") if isinstance(data.get("unity"), dict) else {}
         )
@@ -1158,8 +1247,9 @@ class CaptureDetail(QWidget):
             self._show_error("综合帧原始数据路径无效")
             return
         try:
-            with open(unity_path, "r", encoding="utf-8-sig") as fp:
-                unity_doc = json.load(fp)
+            if not unity_path.lower().endswith('.frame-debugger.json'):
+                raise ValueError('无效的 Unity 帧调试器文件')
+            _, unity_doc = capture_data(Path(unity_path))
             with open(gpu_path, "r", encoding="utf-8-sig") as fp:
                 gpu_doc = json.load(fp)
         except (OSError, ValueError) as exc:
@@ -1220,6 +1310,8 @@ class CaptureDetail(QWidget):
         rows = [
             ["模式", sync.get("mode")],
             ["校验状态", sync.get("status")],
+            ['事件关联', correlation.get('status') or '未采集'],
+            ['关联说明', correlation.get('reason') or _MISSING],
         ]
         if sync.get("reason"):
             rows.append(["校验说明", sync.get("reason")])
@@ -1277,6 +1369,47 @@ class CaptureDetail(QWidget):
         )
         self.unified_unity_detail = unity_detail
         self.unified_gpu_detail = gpu_detail
+        lookup = [{m['position']: m for m in child._event_meta} for child in (unity_detail, gpu_detail)]
+        links = []
+        for match in matches:
+            if not isinstance(match, dict) or correlation.get('status') == 'timeline_only':
+                continue
+            u, g = match.get('unity_index'), match.get('gpu_index')
+            if type(u) is int and type(g) is int and u in lookup[0] and g in lookup[1]:
+                links.append([str(u), str(g), match.get('confidence'), match.get('mesh_name'),
+                              _join_list(match.get('evidence'))])
+        if links:
+            mapping = self._add_tab('correlation', '事件关联（推断）',
+                                    ['定位 Unity', '定位 GPU', '置信度', 'Mesh', '证据'], links)
+
+            def locate(row, column):
+                if column not in (0, 1):
+                    return
+                child = (unity_detail, gpu_detail)[column]
+                meta = lookup[column][int(links[row][column])]
+                child._select_event_row(meta['row'])
+                child.current_event_index = meta['index']
+                child.current_time = meta['time']
+                child._update_position_label(meta['index'], meta['time'])
+                self.tabs.setCurrentWidget(child)
+
+            mapping.cellClicked.connect(locate)
+
+            def cross_locate(side, row):
+                candidates = [i for i, link in enumerate(links)
+                              if lookup[side][int(link[side])]['row'] == row]
+                if not candidates:
+                    return
+                mapping.selectRow(candidates[0])
+                if len(candidates) == 1:
+                    locate(candidates[0], 1 - side)
+                else:
+                    self.tabs.setCurrentWidget(mapping)
+
+            for side, child in enumerate((unity_detail, gpu_detail)):
+                events = child.tables['events']
+                events.setToolTip('双击已关联的事件可定位到另一侧')
+                events.cellDoubleClicked.connect(lambda row, col, side=side: cross_locate(side, row))
         self.tabs.setHidden(False)
         self.event_count = table.rowCount()
 
@@ -1311,6 +1444,7 @@ class CaptureDetail(QWidget):
             event_time, event_domain = self._event_time_info(event)
             event_meta.append(
                 {
+                    "position": position,
                     "row": len(event_meta),
                     "index": self._as_event_index(event.get("index", position)),
                     "time": event_time,
@@ -1321,6 +1455,7 @@ class CaptureDetail(QWidget):
         self.tables = {
             "events": self.gpu_detail.events_table,
             "resources": self.gpu_detail.resources_table,
+            "buffers": self.gpu_detail.buffers_table,
         }
 
     # ----------------------------------------------------------------- memory

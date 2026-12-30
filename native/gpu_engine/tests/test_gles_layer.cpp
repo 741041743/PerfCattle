@@ -1686,6 +1686,115 @@ TEST(GlesLayer, CapturesIndirectDrawsRenderStateAndShaderSources) {
 }  // namespace
 
 
+TEST(GlesLayer, WaitTriggerRestoresVaoAndTracksUpdatesAndNameReuse) {
+  LayerEnv env(1u, true);
+  auto bind = wrapper_for("glBindBuffer", &fake_glBindBuffer);
+  auto data = wrapper_for("glBufferData", &fake_glBufferData);
+  auto vao = wrapper_for("glBindVertexArray", +[](GLuint) {});
+  auto enable = wrapper_for("glEnableVertexAttribArray", +[](GLuint) {});
+  auto layout = wrapper_for("glVertexAttribPointer", +[](GLuint, GLint, GLenum, GLboolean, GLsizei, const void*) {});
+  auto draw = wrapper_for("glDrawElements", &fake_glDrawElements);
+  auto swap = wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers);
+  auto current = wrapper_for("eglMakeCurrent", &fake_eglMakeCurrent);
+  auto use = [&](int id) { current(reinterpret_cast<EGLDisplay>(1), nullptr, nullptr, reinterpret_cast<EGLContext>(uintptr_t(id))); };
+  use(10);
+  vao(3);
+  bind(0x8892, 11);
+  float values[] = {1, 2, 3, 4, 5, 6};
+  data(0x8892, sizeof(values), values, 0x88E4);
+  enable(0);
+  layout(0, 2, 0x1406, 0, 0, nullptr);
+  bind(0x8893, 12);
+  uint8_t indices[] = {1, 2, 0};
+  data(0x8893, sizeof(indices), indices, 0x88E4);
+  vao(4);
+  bind(0x8893, 13);
+  use(20);
+  vao(3);
+  bind(0x8893, 12);
+  use(10);
+  vao(3);
+  set_prop("debug.perfcattle.trigger", "1");
+  swap(reinterpret_cast<EGLDisplay>(1), reinterpret_cast<EGLSurface>(2));
+  float patch = 7;
+  wrapper_for("glBufferSubData", +[](GLenum, GLintptr, GLsizeiptr, const void*) {})(0x8892, 8, 4, &patch);
+  draw(4, 3, 0x1401, nullptr);
+  GLuint id = 11;
+  wrapper_for("glDeleteBuffers", +[](GLsizei, const GLuint*) {})(1, &id);
+  bind(0x8892, id);
+  data(0x8892, 1024, nullptr, 0x88E4);
+  layout(0, 2, 0x1406, 0, 0, nullptr);
+  draw(4, 3, 0x1401, nullptr);
+  swap(reinterpret_cast<EGLDisplay>(1), reinterpret_cast<EGLSurface>(2));
+  const auto doc = read_document(env.dir.path);
+  ASSERT_EQ(doc.events.size(), 3u);
+  const auto& first = doc.events[0].details;
+  const auto& second = doc.events[1].details;
+  EXPECT_EQ(first.at("geometry").at("positions"), nlohmann::json::parse("[[7,4,0],[5,6,0],[1,2,0]]"));
+  EXPECT_NE(first.at("array_buffer"), second.at("array_buffer"));
+  EXPECT_EQ(second.at("geometry").at("status"), "unavailable");
+  EXPECT_TRUE(second.at("geometry").at("positions").empty());
+  std::map<uint32_t, uint64_t> sizes;
+  for (auto& r : doc.resources) if (r.kind == "buffer") EXPECT_TRUE(sizes.emplace(r.id, r.length).second);
+  EXPECT_EQ(sizes.at(first.at("array_buffer").get<uint32_t>()), 24u);
+  EXPECT_EQ(sizes.at(second.at("array_buffer").get<uint32_t>()), 1024u);
+}
+
+TEST(GlesLayer, PreexistingBuffersAreReadAndBindingIsRestored) {
+  LayerEnv env(1u);
+  static GLint bound;
+  static int maps;
+  bound = 91;
+  maps = 0;
+  wrapper_for("glGetString", +[](GLenum) {
+    return reinterpret_cast<const GLubyte*>("OpenGL ES 3.0");
+  });
+  wrapper_for("glGetIntegerv", +[](GLenum key, GLint* out) {
+    *out = key == 0x8894 ? bound : key == 0x8895 ? 42 : key == 0x8869 ? 4 : 0;
+  });
+  wrapper_for("glBindBuffer", +[](GLenum target, GLuint name) {
+    EXPECT_EQ(target, 0x8892u);
+    bound = name;
+  });
+  wrapper_for("glGetVertexAttribiv", +[](GLuint slot, GLenum key, GLint* out) {
+    *out = key == 0x8622 ? (slot == 0) : key == 0x889F ? 41 :
+           key == 0x8623 ? 3 : key == 0x8624 ? 16 : key == 0x8625 ? 0x1406 : 0;
+  });
+  wrapper_for("glGetVertexAttribPointerv", +[](GLuint, GLenum, void** out) {
+    *out = reinterpret_cast<void*>(4);
+  });
+  wrapper_for("glGetBufferParameteriv", +[](GLenum target, GLenum key, GLint* out) {
+    *out = key == 0x8764 ? (target == 0x8893 ? 8 : 48) : 0;
+  });
+  wrapper_for("glMapBufferRange", +[](GLenum target, GLintptr off, GLsizeiptr bytes, GLbitfield flags) -> void* {
+    static uint16_t elements[] = {99, 3, 1, 3};
+    static float verts[] = {99,1,2,3, 99,4,5,6, 99,7,8,9};
+    ++maps;
+    EXPECT_EQ(flags, 1u);
+    EXPECT_LE(off + bytes, target == 0x8893 ? 8 : 48);
+    if (target == 0x8893) return reinterpret_cast<char*>(elements) + off;
+    EXPECT_EQ(bound, 41);
+    return reinterpret_cast<char*>(verts) + off;
+  });
+  wrapper_for("glUnmapBuffer", +[](GLenum) -> GLboolean { return 1; });
+  auto draw = wrapper_for("glDrawElementsBaseVertex", &fake_glDrawElementsBaseVertex);
+  draw(4, 3, 0x1403, reinterpret_cast<void*>(2), -1);
+  EXPECT_EQ(bound, 91);
+  EXPECT_EQ(maps, 2);
+  draw(4, 3, 0x1403, reinterpret_cast<void*>(6), -1);
+  EXPECT_EQ(maps, 2);
+  wrapper_for("eglSwapBuffers", &fake_eglSwapBuffers)(reinterpret_cast<EGLDisplay>(1), reinterpret_cast<EGLSurface>(2));
+  const auto doc = read_document(env.dir.path);
+  ASSERT_EQ(doc.events.size(), 3u);
+  const auto& g = doc.events[0].details.at("geometry");
+  EXPECT_EQ(g.at("status"), "complete");
+  EXPECT_EQ(g.at("indices"), nlohmann::json::array({0,1,0}));
+  EXPECT_EQ(g.at("positions"), nlohmann::json::parse("[[7,8,9],[1,2,3]]"));
+  EXPECT_EQ(doc.events[1].details.at("geometry").at("status"), "unavailable");
+  for (const auto& r : doc.resources) if (r.kind == "buffer")
+    EXPECT_EQ(r.length, r.details.at("gl_name") == 42 ? 8u : 48u);
+}
+
 TEST(GlesLayer, CapturesBaseVertexDraws) {
   LayerEnv env(1u);
   auto clear = wrapper_for("glClear", &fake_glClear);

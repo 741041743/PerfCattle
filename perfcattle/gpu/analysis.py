@@ -230,6 +230,15 @@ def capture_draw_analysis(events: Any, resources: Any) -> dict:
     shader_source_count = 0
     program_count = 0
     program_linked_count = 0
+    geometry_coverage = {"complete": 0, "partial": 0, "unavailable": 0}
+    for event in draw_events:
+        details = event.get("details")
+        details = details if isinstance(details, dict) else {}
+        geometry = details.get("geometry")
+        status = geometry.get("status") if isinstance(geometry, dict) else "unavailable"
+        if status not in geometry_coverage:
+            status = "unavailable"
+        geometry_coverage[status] += 1
     for resource in resources:
         if not isinstance(resource, dict):
             continue
@@ -266,4 +275,5 @@ def capture_draw_analysis(events: Any, resources: Any) -> dict:
         "gpu_time_ns_total": gpu_time_total,
         "gpu_frame_time_ns": frame_gpu_times,
         "top_gpu_draws": draw_gpu_times[:20],
+        "geometry_coverage": geometry_coverage,
     }

@@ -722,6 +722,8 @@ class ProtocolBackend(object):
             "json_file": json_path,
             "json_name": os.path.basename(json_path),
             "json_size": json_size,
+            "frame_hash": document["frame_hash"],
+            "missing_detail_indices": document["analysis"]["missing_detail_indices"],
             "messages": data.get("messages", 0),
             "event_count": document["event_count"],
             "detail_count": detail_count,

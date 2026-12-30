@@ -6,7 +6,7 @@
 渲染目标 / 纹理 / 网格资源汇总。全部基于 FrameDebugger 已采集的数据推导，
 不依赖 RenderDoc、Unity Editor 或其他外部环境。
 """
-FRAME_ANALYSIS_VERSION = 1
+FRAME_ANALYSIS_VERSION = 2
 
 DRAW_TYPES = {
     "StaticBatch",
@@ -156,12 +156,11 @@ def _texture_entries(detail):
         if not isinstance(entry, dict):
             continue
         name = _clean(entry.get("texture_name"))
-        if not name:
-            continue
         textures.append(
             {
                 "name": name,
                 "property": _clean(entry.get("name")),
+                "flags": entry.get("flags"),
             }
         )
     return textures
@@ -183,30 +182,29 @@ def _mesh_data(detail):
     if not isinstance(mesh, dict):
         return None
     name = _clean(mesh.get("name"))
-    vertex_count = _int(mesh.get("vertex_count"), 0)
-    if not name and not vertex_count:
+    vertex_count = _int(mesh.get("vertex_count"), None)
+    if not (name or vertex_count or mesh.get("submeshes") or mesh.get("submesh_count") or mesh.get("parse_error")):
         return None
     submeshes = []
-    submesh_index_total = 0
     for submesh in mesh.get("submeshes") or []:
-        if not isinstance(submesh, dict):
-            continue
-        count = _int(submesh.get("index_count"), 0)
-        submesh_index_total += count
-        submeshes.append(
-            {
-                "index_count": count,
-                "first_index": _int(submesh.get("first_index"), 0),
-            }
-        )
+        if isinstance(submesh, dict):
+            submeshes.append({
+                "index_count": _int(submesh.get("index_count"), None),
+                "first_index": _int(submesh.get("first_index"), None),
+            })
+    declared = _int(mesh.get("submesh_count"), None)
+    complete = (declared == len(submeshes) and not mesh.get("parse_error")
+                and all(v is not None and v >= 0 for row in submeshes for v in row.values()))
     bounds = mesh.get("bounds")
     if not isinstance(bounds, dict):
         bounds = None
     return {
-        "name": name or "(unnamed)",
+        "name": name,
         "vertex_count": vertex_count,
-        "index_count": _int(detail.get("index_count"), submesh_index_total),
-        "submesh_count": _int(mesh.get("submesh_count"), len(submeshes)),
+        "index_format": mesh.get("index_format"),
+        "index_count": sum(row["index_count"] for row in submeshes) if complete else None,
+        "submesh_count": declared,
+        "submeshes_complete": complete,
         "submeshes": submeshes,
         "bounds": bounds,
     }
@@ -276,6 +274,7 @@ def analyze_frame_debugger(document):
     target_map = {}
     texture_map = {}
     mesh_map = {}
+    missing_detail_indices = []
     passes = []
     current_pass = None
     pending_signature = None
@@ -295,9 +294,31 @@ def analyze_frame_debugger(document):
         keywords = _keyword_names(detail)
         texture_names = []
         for entry in textures:
-            if entry["name"] not in texture_names:
+            if entry["name"] and entry["name"] not in texture_names:
                 texture_names.append(entry["name"])
 
+        event["event_path"] = _clean(event.get("name"))
+        event["mesh"] = mesh
+        event["mesh_subset"] = detail.get("mesh_subset")
+        event["texture_bindings"] = textures
+        reasons = event["missing_reasons"] = {}
+        if not event["event_path"]:
+            reasons["event_path"] = "Unity event list did not report a path"
+        if not has_detail:
+            missing_detail_indices.append(event.get("index", index))
+            reasons["detail"] = event.get("detail_missing_reason") or "No event detail received"
+        elif kind == "draw":
+            if not mesh:
+                reasons["mesh"] = "Unity did not report mesh data for this draw"
+            else:
+                if not mesh["name"]:
+                    reasons["mesh_name"] = "Unity did not report a mesh name"
+                if not mesh["vertex_count"]:
+                    reasons["mesh_vertex_count"] = "No mesh vertex buffer reported"
+                if not mesh["submeshes_complete"]:
+                    reasons["submeshes"] = detail["mesh"].get("parse_error") or "Missing or incomplete submesh descriptors"
+            if not textures or any(not entry["name"] for entry in textures):
+                reasons["texture_names"] = "Unity did not report all texture names" if textures else "No texture bindings reported"
         event["kind"] = kind
         event["shader"] = shader_display
         event["shader_name"] = shader
@@ -306,7 +327,7 @@ def analyze_frame_debugger(document):
         event["mesh_name"] = mesh["name"] if mesh else None
         event["texture_names"] = texture_names
         event["draws"] = _int(detail.get("draw_call_count"), 0) if kind == "draw" else None
-        event["vertices"] = _int(detail.get("vertex_count"), 0) if kind == "draw" else None
+        event["vertices"] = _int(detail.get("vertex_count"), None) if kind == "draw" else None
         event["indices"] = _int(detail.get("index_count"), 0) if kind == "draw" else None
         event["instances"] = _int(detail.get("instance_count"), 0) if kind == "draw" else None
 
@@ -489,32 +510,31 @@ def analyze_frame_debugger(document):
             ):
                 bucket["passes"].append(current_pass["index"])
 
+        counted_textures = set()
         for entry in textures:
             name = entry["name"]
+            if not name:
+                continue
             bucket = texture_map.get(name)
             if bucket is None:
                 bucket = _new_aggregate(name)
                 bucket["property_names"] = []
                 texture_map[name] = bucket
-            _add_counts(bucket, kind, detail)
+            if name not in counted_textures:
+                _add_counts(bucket, kind, detail)
+                counted_textures.add(name)
             if entry["property"] and entry["property"] not in bucket["property_names"]:
                 bucket["property_names"].append(entry["property"])
 
-        if mesh is not None:
+        if mesh is not None and mesh["name"]:
             name = mesh["name"]
             bucket = mesh_map.get(name)
             if bucket is None:
                 bucket = _new_aggregate(name)
-                bucket.update(
-                    {
-                        "vertex_count": mesh["vertex_count"],
-                        "index_count": mesh["index_count"],
-                        "submesh_count": mesh["submesh_count"],
-                        "submeshes": mesh["submeshes"],
-                        "bounds": mesh.get("bounds"),
-                    }
-                )
+                bucket.update(mesh)
                 mesh_map[name] = bucket
+            elif not bucket["submeshes_complete"] and mesh["submeshes_complete"]:
+                bucket.update(mesh)
             if bucket.get("bounds") is None and mesh.get("bounds"):
                 bucket["bounds"] = mesh["bounds"]
             _add_counts(bucket, kind, detail)
@@ -529,7 +549,7 @@ def analyze_frame_debugger(document):
     declared_complete = document.get("details_complete")
     if declared_complete is None:
         declared_complete = stats["detail_count"] == stats["event_count"]
-    stats["details_complete"] = bool(declared_complete)
+    stats["details_complete"] = bool(declared_complete) and stats["detail_count"] == len(events)
 
     warnings = []
     missing = stats["event_count"] - stats["detail_count"]
@@ -555,6 +575,7 @@ def analyze_frame_debugger(document):
     document["analysis"] = {
         "version": FRAME_ANALYSIS_VERSION,
         "stats": stats,
+        "missing_detail_indices": missing_detail_indices,
         "passes": passes,
         "shaders": sorted_rows(shader_map),
         "render_targets": sorted_rows(target_map),

@@ -39,6 +39,7 @@ from perfcattle.unity.unified_capture import (
     summarize_frame_debugger_document,
     validate_frame_debugger_document,
     validate_gpu_capture_document,
+    reanalyze_unified_frame,
 )
 
 _UNIFIED_NAME_RE = re.compile(r"^unified_frame_[A-Za-z0-9._-]+\.json$")
@@ -257,6 +258,9 @@ def archive_unified_frame(
             }
         },
     }
+    index_document = reanalyze_unified_frame(
+        index_document, unity_document, gpu_document
+    )
     index_path = scene_dir / UNIFIED_DIRNAME / index_name
     _atomic_write(index_path, index_document)
     return {
@@ -420,7 +424,7 @@ def load_unified_frame(scene_dir, name):
     else:
         summarize_frame_debugger_document(unity_doc)
     validate_gpu_capture_document(gpu_doc)
-    return document
+    return reanalyze_unified_frame(document, unity_doc, gpu_doc)
 
 
 def write_failure_diagnostics(report_dir, capture_token, failure, artifacts=None):

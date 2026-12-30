@@ -6,6 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from perfcattle.unity.frame_analysis import DRAW_TYPES, analyze_frame_debugger
+from perfcattle.unity.protocol import enrich_frame_debugger_geometry
 from perfcattle.unity.snapshot_parser import NewSnapshotReader, SnapshotParseError, write_snapshot_json
 
 SUFFIXES = {'frame': ('.frame-debugger.json',), 'memory': ('.snap', '.snapshot')}
@@ -138,6 +139,8 @@ def list_captures(root, kind):
 def capture_data(path):
     if path.name.lower().endswith(SUFFIXES['frame']):
         data = _json(path)
+        raw_path = path.with_suffix('.raw')
+        enrich_frame_debugger_geometry(data, raw_path)
         analyze_frame_debugger(data)
         data['summary'] = frame_summary(data)
         data['summary']['draw_types'] = sorted(DRAW_TYPES)

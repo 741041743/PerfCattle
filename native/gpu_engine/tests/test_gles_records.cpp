@@ -89,6 +89,44 @@ std::string read_file(const fs::path& path) {
 
 }  // namespace
 
+TEST(GlesCaptureState, DrawGeometryUsesExplicitAvailabilityContract) {
+  TempDir dir;
+  GlesCaptureState state;
+  state.set_capture_directory(dir.path);
+  const uint32_t surface_id =
+      state.register_resource(0x01, make_resource("egl_surface", "surface"));
+  ASSERT_TRUE(state.begin_capture(1u));
+  state.record_draw_arrays("glDrawArrays", kGlTriangles, 0, 3, 1, false);
+  state.record_present("eglSwapBuffers", surface_id, 0u);
+  const CaptureDocument doc = read_document(dir.path);
+  ASSERT_EQ(doc.events.size(), 2u);
+  const auto& geometry = doc.events[0].details.at("geometry");
+  EXPECT_EQ(geometry.at("status").get<std::string>(), "unavailable");
+  EXPECT_FALSE(geometry.at("reason").get<std::string>().empty());
+  EXPECT_TRUE(geometry.at("positions").is_array());
+  EXPECT_TRUE(geometry.at("indices").is_array());
+  EXPECT_TRUE(geometry.at("attributes").is_array());
+}
+
+TEST(GlesCaptureState, ResourceMetadataCanUpdateDuringCapture) {
+  TempDir dir;
+  GlesCaptureState state;
+  state.set_capture_directory(dir.path);
+  ResourceRecord initial = make_resource("buffer", "buffer_1");
+  const uint32_t id = state.register_resource(0x10, initial);
+  ASSERT_TRUE(state.begin_capture(1u));
+  ResourceRecord updated = initial;
+  updated.length = 128;
+  updated.details = {{"gl_name", 1u}, {"byte_size", 128u}};
+  EXPECT_EQ(state.register_or_update_resource(0x10, updated), id);
+  state.record_present("eglSwapBuffers", 0x20u, 0u);
+  const CaptureDocument doc = read_document(dir.path);
+  const ResourceRecord* resource = find_resource(doc, id);
+  ASSERT_NE(resource, nullptr);
+  EXPECT_EQ(resource->length, 128u);
+  EXPECT_EQ(resource->details.at("byte_size").get<uint32_t>(), 128u);
+}
+
 TEST(GlesCaptureState, ResourceRegistrationIsIdempotentAndStable) {
   GlesCaptureState state;
   ResourceRecord surface = make_resource("egl_surface", "egl_surface");

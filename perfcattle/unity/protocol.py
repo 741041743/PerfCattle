@@ -355,20 +355,50 @@ def _parse_shader_info(reader):
     }
 
 
-def _parse_mesh(reader):
-    name = reader.string()
+_FRAME_GEOMETRY_VERTICES = 32768
+_FRAME_GEOMETRY_INDICES = 131072
+_EVENT_GEOMETRY_VERTICES = 10000
+_EVENT_GEOMETRY_INDICES = 30000
+
+
+def _unavailable_geometry(reason):
+    return {"status": "unavailable", "reason": reason, "positions": [],
+            "indices": [], "attributes": []}
+
+
+def _parse_mesh(reader, budget):
+    # The mesh is the final optional block; retain verified fields on truncation.
+    result = {}
+    geometry = _unavailable_geometry("Unity did not send a mesh vertex buffer")
+    try:
+        _read_mesh(reader, result, geometry, budget)
+    except UnityProtocolError as exc:
+        result["parse_error"] = geometry["reason"] = str(exc)
+        if geometry["positions"]:
+            geometry["status"] = "partial"
+    return result, geometry
+
+
+def _read_mesh(reader, result, geometry, budget):
+    result["name"] = reader.string()
     reader.align4()
     vertex_count = reader.u32()
-    result = {"name": name, "vertex_count": vertex_count}
+    result["vertex_count"] = vertex_count
     if vertex_count == 0:
-        return result
+        return
     raw_vertices = reader._take(vertex_count * 12)
     min_xyz = [float("inf"), float("inf"), float("inf")]
     max_xyz = [float("-inf"), float("-inf"), float("-inf")]
     valid = 0
-    for x, y, z in struct.iter_unpack("<3f", raw_vertices):
+    positions = geometry["positions"]
+    limit = min(_EVENT_GEOMETRY_VERTICES, budget[0])
+    for i, (x, y, z) in enumerate(struct.iter_unpack("<3f", raw_vertices)):
         if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            # Never renumber later vertices by compacting a hole.
+            limit = min(i, limit)
             continue
+        if i < limit:
+            positions.append([x, y, z])
         valid += 1
         if x < min_xyz[0]: min_xyz[0] = x
         if y < min_xyz[1]: min_xyz[1] = y
@@ -382,28 +412,107 @@ def _parse_mesh(reader):
             "max": max_xyz,
             "size": [max_xyz[i] - min_xyz[i] for i in range(3)],
         }
+    if positions:
+        geometry["attributes"] = [{"name": "position", "components": 3, "type": "float32"}]
+    reason = None
+    if len(positions) < vertex_count:
+        reason = "Non-finite mesh position" if valid < vertex_count else "Vertex preview budget reached"
     index_format = reader.u32()
+    if index_format not in (0, 1):
+        raise UnityProtocolError("Unsupported mesh index format: {}".format(index_format))
+    result["index_format"] = "uint32" if index_format else "uint16"
     submesh_count = reader.u32()
-    submeshes = []
+    result["submesh_count"] = submesh_count
+    submeshes = result["submeshes"] = []
+    indices = geometry["indices"]
+    index_limit = min(_EVENT_GEOMETRY_INDICES, budget[1])
     index_size = 4 if index_format == 1 else 2
     for _ in range(submesh_count):
         index_count = reader.u32()
         first_index = reader.u32()
-        reader.skip(index_count * index_size)
+        raw_indices = reader._take(index_count * index_size)
+        # Do not splice a partial primitive or reference unavailable positions.
+        if len(indices) + index_count > index_limit:
+            reason = reason or "Index preview budget reached"
+        elif positions:
+            fmt = "<{}I" if index_format else "<{}H"
+            values = struct.unpack(fmt.format(index_count), raw_indices)
+            if all(value < len(positions) for value in values):
+                indices.extend(values)
+            else:
+                reason = reason or "Submesh references unavailable vertex positions"
         submeshes.append(
             {"index_count": index_count, "first_index": first_index}
         )
-    result.update(
-        {
-            "index_format": "uint32" if index_format == 1 else "uint16",
-            "submesh_count": submesh_count,
-            "submeshes": submeshes,
-        }
-    )
-    return result
+
+    geometry["reason"] = reason
+    if positions:
+        geometry["status"] = "partial" if reason else "complete"
 
 
-def parse_frame_debugger_event_detail(payload, include_preview=False):
+def _consume_geometry(budget, geometry):
+    budget[0] = max(0, budget[0] - len(geometry.get("positions") or []))
+    budget[1] = max(0, budget[1] - len(geometry.get("indices") or []))
+
+
+def enrich_frame_debugger_geometry(document, raw_path):
+    """Attach missing previews from the matching raw capture, in place."""
+    budget = [_FRAME_GEOMETRY_VERTICES, _FRAME_GEOMETRY_INDICES]
+    pending = {}
+    for event in document.get("events") or []:
+        if not isinstance(event, dict) or not isinstance(event.get("detail"), dict):
+            continue
+        detail = event["detail"]
+        if (detail.get("geometry") or {}).get("positions"):
+            _consume_geometry(budget, detail["geometry"])
+            continue
+        pending[event.get("index")] = detail
+    if not pending:
+        return document
+    frame_hash = None
+    reason = "No matching frame and event in raw capture"
+    try:
+        with open(raw_path, "rb") as fp:
+            while pending:
+                header = fp.read(4)
+                if not header:
+                    break
+                size = int.from_bytes(header, "little")
+                if len(header) != 4 or not 8 <= size <= 64 * 1024 * 1024:
+                    reason = "Invalid raw message size"
+                    break
+                payload = fp.read(size)
+                if len(payload) != size:
+                    reason = "Truncated raw capture"
+                    break
+                if struct.unpack_from("<I", payload, 4)[0] == 5:
+                    frame_hash = parse_frame_debugger_event_list(payload)["frame_hash"]
+                    continue
+                if frame_hash is None or frame_hash != document.get("frame_hash"):
+                    continue
+                parsed = parse_frame_debugger_event_detail(payload, geometry_budget=budget)
+                index = parsed["frame_event_index"]
+                detail = pending.get(index)
+                if detail is None:
+                    continue
+                mesh = detail.get("mesh") or {}
+                if any(mesh.get(k) != parsed["mesh"].get(k) for k in ("name", "vertex_count") if k in mesh):
+                    continue
+                detail["geometry"] = parsed["geometry"]
+                if parsed["mesh"].get("bounds") and mesh:
+                    mesh["bounds"] = parsed["mesh"]["bounds"]
+                _consume_geometry(budget, parsed["geometry"])
+                del pending[index]
+    except OSError:
+        reason = "FrameDebugger raw file unavailable"
+    except UnityProtocolError as exc:
+        reason = str(exc)
+    for detail in pending.values():
+        detail["geometry"] = _unavailable_geometry(reason)
+    return document
+
+
+def parse_frame_debugger_event_detail(payload, include_preview=False, geometry_budget=None):
     """Parse a player-to-editor type 6 event-detail message."""
     message = parse_frame_debugger_message(payload)
     if message["kind"] != "event_detail":
@@ -483,9 +592,12 @@ def parse_frame_debugger_event_detail(payload, include_preview=False):
     batch_break_cause = reader.u32()
 
     shader_info = _parse_shader_info(reader)
-    mesh = _parse_mesh(reader)
+    if geometry_budget is None:
+        geometry_budget = (_EVENT_GEOMETRY_VERTICES, _EVENT_GEOMETRY_INDICES)
+    mesh, geometry = _parse_mesh(reader, geometry_budget)
 
     return {
+        "geometry": geometry,
         "render_target_name": strings[0],
         "original_shader_name": strings[1],
         "real_shader_name": strings[2],
@@ -1301,8 +1413,9 @@ class UnityProtocolSession(object):
 
         cursor = 0
         pending_details = {}
+        budget = [_FRAME_GEOMETRY_VERTICES, _FRAME_GEOMETRY_INDICES]
         event_list = None
-        details_hash = None
+        restarts = 0
         stop_reason = None
         selected_preview = None
         event_previews = []
@@ -1315,8 +1428,9 @@ class UnityProtocolSession(object):
                 return
             with self._frame_debugger_cond:
                 current = self._frame_debugger_preview
-                if current is not None:
-                    current = dict(current)
+                if current is None or current[0] != cursor:
+                    return
+                current = current[1]
             if not current or current.get("event_index") != detail_index:
                 return
             width, height = current.get("width"), current.get("height")
@@ -1380,76 +1494,69 @@ class UnityProtocolSession(object):
                 message = parse_frame_debugger_message(raw)
                 if message["kind"] == "event_list":
                     event_list = parse_frame_debugger_event_list(raw)
-                    details_hash = event_list["frame_hash"]
                 # Details before the first list have no frame identity and are
                 # discarded; the player will resend one after a limit change.
 
             index = 0
-            while True:
-                events = event_list["events"]
-                while index < len(events) and index in pending_details:
-                    index += 1
-                if index >= len(events):
-                    break
+            retried = False
+            while index < event_list["event_count"]:
+                # Type 6 carries only an index. Already queued replies
+                # predate this request and cannot identify the new frame.
+                with self._frame_debugger_cond:
+                    request_start = len(self._frame_debugger_frames)
                 self._send_frame_debugger_command(2, index + 1)
-                request_deadline = time.monotonic() + timeout
                 request_started = time.monotonic()
+                request_deadline = request_started + timeout
                 hash_changes = 0
-                got_detail = False
-                resend = False
-                while not got_detail:
-                    if time.monotonic() >= request_deadline:
-                        stop_reason = "unstable" if hash_changes else "timeout"
-                        break
-                    raw = next_frame(request_deadline)
+                while True:
+                    raw = next_frame(request_deadline) if time.monotonic() < request_deadline else None
                     if raw is None:
-                        stop_reason = "unstable" if hash_changes else "timeout"
+                        if not hash_changes and not retried:
+                            retried = True
+                        else:
+                            stop_reason = "unstable" if hash_changes else "timeout"
                         break
                     message = parse_frame_debugger_message(raw)
                     if message["kind"] == "event_list":
                         info = parse_frame_debugger_event_list(raw)
-                        if info["frame_hash"] != event_list["frame_hash"]:
-                            hash_changes += 1
+                        changed = (info["frame_hash"], info["event_count"]) != (
+                            event_list["frame_hash"], event_list["event_count"]
+                        )
                         event_list = info
-                        if index >= info["event_count"]:
-                            index = 0
-                            resend = True
-                            break
-                    else:
-                        detail = parse_frame_debugger_event_detail(raw)
-                        current_hash = event_list["frame_hash"]
-                        detail_index = detail["frame_event_index"]
-                        if current_hash != details_hash:
-                            # The frame changed and is now stable; partial
-                            # details collected for the old frame are stale.
-                            pending_details = {}
-                            details_hash = current_hash
-                            index = 0
-                        if 0 <= detail_index < event_list["event_count"]:
-                            pending_details.setdefault(detail_index, detail)
-                            if detail_index == index:
-                                got_detail = True
-                                hash_changes = 0
-                                collect_preview(detail_index)
-                            else:
-                                resend = True
+                        if changed:
+                            hash_changes += 1
+                            pending_details.clear()
+                            budget = [_FRAME_GEOMETRY_VERTICES, _FRAME_GEOMETRY_INDICES]
+                            selected_preview = None
+                            event_previews.clear()
+                            preview_indexes.clear()
+                            if index or not info["event_count"]:
+                                index = 0
+                                restarts += 1
+                                if restarts >= unstable_hash_changes:
+                                    stop_reason = "unstable"
+                                retried = False
                                 break
-                        else:
-                            resend = True
+                        if (hash_changes >= unstable_hash_changes
+                                and time.monotonic() - request_started >= stability_wait):
+                            stop_reason = "unstable"
                             break
-                    if (
-                        hash_changes >= unstable_hash_changes
-                        and time.monotonic() - request_started >= stability_wait
-                    ):
-                        stop_reason = "unstable"
-                        break
+                        continue
+                    if cursor <= request_start:
+                        continue
+                    detail = parse_frame_debugger_event_detail(raw, geometry_budget=budget)
+                    if detail["frame_event_index"] != index:
+                        # Ignore late or unsolicited details without extending
+                        # the current deadline or satisfying a future request.
+                        continue
+                    _consume_geometry(budget, detail["geometry"])
+                    pending_details[index] = detail
+                    collect_preview(index)
+                    index += 1
+                    retried = False
+                    break
                 if stop_reason:
                     break
-                if got_detail:
-                    index += 1
-                    continue
-                if resend:
-                    continue
         finally:
             try:
                 self._send_frame_debugger_command(1)
@@ -1466,7 +1573,7 @@ class UnityProtocolSession(object):
         if directory:
             os.makedirs(directory, exist_ok=True)
         with open(path, "wb") as fp:
-            seen_lists = set()
+            last_list = None
             written = 0
             for payload in frames:
                 if len(payload) >= 8 and struct.unpack_from("<I", payload, 4)[0] == 5:
@@ -1476,19 +1583,14 @@ class UnityProtocolSession(object):
                         info["event_count"],
                         info["total_draw_calls"],
                     )
-                    if key in seen_lists:
+                    if key == last_list:
                         continue
-                    seen_lists.add(key)
+                    last_list = key
                 fp.write(struct.pack("<I", len(payload)))
                 fp.write(payload)
                 written += 1
 
         chosen_list = event_list
-        if pending_details and details_hash != chosen_list["frame_hash"]:
-            # The frame changed after the last detail arrived; those details
-            # no longer describe the latest event list.
-            pending_details = {}
-
         detail_count = sum(
             1
             for index in range(chosen_list["event_count"])
@@ -1522,6 +1624,7 @@ class UnityProtocolSession(object):
                     "type": event["type"],
                     "type_name": event.get("type_name"),
                     "detail": pending_details.get(index),
+                    **({"detail_missing_reason": stop_reason} if index not in pending_details else {}),
                 }
             )
         result = {
@@ -1549,17 +1652,17 @@ class UnityProtocolSession(object):
 
     def _on_frame_debugger_frame(self, payload):
         raw = bytes(payload)
+        preview = None
         if self._frame_debugger_active:
             try:
                 preview = _extract_frame_debugger_preview(raw)
             except Exception:
-                preview = None
-            if preview is not None:
-                with self._frame_debugger_cond:
-                    self._frame_debugger_preview = preview
+                pass
         payload = _compact_frame_debugger_payload(raw)
         with self._frame_debugger_cond:
             self._frame_debugger_frames.append(payload)
+            if preview is not None:
+                self._frame_debugger_preview = (len(self._frame_debugger_frames), preview)
             self._frame_debugger_cond.notify_all()
 
     # ------------------------------------------------------------ close

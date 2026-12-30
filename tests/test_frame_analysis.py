@@ -306,6 +306,29 @@ def test_analyze_frame_debugger_builds_passes_resources_and_stats():
     assert again["analysis"] == analysis
 
 
+def test_analysis_reports_resource_evidence_and_missing_fields():
+    event = {"index": 148, "type_name": "Mesh", "name": "Camera/RenderLoop.Draw",
+             "detail": {"mesh_subset": 0, "vertex_count": 77,
+                        "mesh": {"name": "", "submesh_count": 2,
+                                 "submeshes": [{"index_count": 3, "first_index": 0}]},
+                        "shader_info": {"textures": [
+                            {"name": "_MainTex", "texture_name": "Atlas", "flags": 2},
+                            {"name": "_Other", "texture_name": ""}]}}}
+    tail = {"index": 149, "type_name": "Mesh"}
+    analysis = analyze_frame_debugger({"events": [event, tail], "details_complete": True})["analysis"]
+    assert event["event_path"] == event["name"]
+    assert event["mesh_name"] is None and event["mesh_subset"] == 0
+    assert event["mesh"]["vertex_count"] is None
+    assert not event["mesh"]["submeshes_complete"]
+    assert event["texture_names"] == ["Atlas"]
+    assert event["texture_bindings"][1]["property"] == "_Other"
+    assert event["texture_bindings"][0]["flags"] == 2
+    assert {"mesh_name", "submeshes", "texture_names"} <= event["missing_reasons"].keys()
+    assert tail["vertices"] is None and tail["missing_reasons"]["detail"]
+    assert analysis["missing_detail_indices"] == [149]
+    assert not analysis["stats"]["details_complete"]
+
+
 def test_analyze_handles_incomplete_details_without_fabricating_data():
     document = _sample_document()
     document["events"][1]["detail"] = None

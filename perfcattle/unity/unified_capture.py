@@ -24,6 +24,7 @@ import uuid
 from logzero import logger
 
 from perfcattle.gpu.schema import CAPTURE_FORMAT, validate_capture
+from perfcattle.unity.draw_correlation import match_draws
 
 UNIFIED_FRAME_FORMAT = "perfcattle-unified-frame"
 UNIFIED_FRAME_FORMAT_VERSION = 1
@@ -355,6 +356,7 @@ def build_unified_frame_document(
         analysis = {
             "correlation": {
                 "status": "timeline_only",
+                "matches": [],
                 "reason": "no verified per-event mapping between Unity events and GPU API calls",
             }
         }
@@ -384,6 +386,74 @@ def build_unified_frame_document(
         "gpu": dict(gpu_paths),
         "analysis": dict(analysis),
     }
+
+
+def _correlation_blocker(index, unity, gpu):
+    sync = index.get("sync")
+    if (index.get("format") != UNIFIED_FRAME_FORMAT or not index.get("capture_token")
+            or not isinstance(sync, dict) or sync.get("status") not in UNIFIED_SYNC_STATUSES
+            or sync.get("same_frame") is False):
+        return "missing unified capture identity or incompatible frame sync"
+    mode = UNIFIED_SYNC_MODE if sync["status"] == UNIFIED_SYNC_STATUS else UNIFIED_SYNC_MODE_NORMAL
+    if sync.get("mode", mode) != mode:
+        return "conflicting synchronization mode and status"
+    # Legacy sources lack embedded tokens. The archive names both artifacts
+    # after the transaction, so reject explicitly foreign references as well.
+    stem = UNIFIED_INDEX_PREFIX + str(index["capture_token"])
+    for side, key in (("unity", "json"), ("gpu", "capture_json")):
+        paths = index.get(side)
+        if not isinstance(paths, dict) or not isinstance(paths.get(key), str):
+            return "missing unified capture source reference"
+        for part in paths[key].replace("\\", "/").split("/"):
+            if part.startswith(UNIFIED_INDEX_PREFIX) and part not in (stem, stem + ".frame-debugger.json"):
+                return "capture token conflicts with source reference"
+    u = sync.get("unity")
+    g = sync.get("gpu")
+    frame = gpu.get("frame")
+    if (not all(isinstance(item, dict) for item in (u, g, frame))
+            or unity.get("format") != FRAME_DEBUGGER_FORMAT or gpu.get("format") != CAPTURE_FORMAT
+            or gpu.get("complete") is not True or g.get("frame_count", 1) != 1):
+        return "missing or incomplete unified source documents"
+    for key in ("capture_token", "session_id", "package", "device", "api"):
+        values = [doc[key] for doc in (index, sync, u, g, unity, gpu) if doc.get(key)]
+        if any(value != values[0] for value in values):
+            return "conflicting capture identity: " + key
+    # A Unity frame hash is NOT a GPU frame counter. Check each against its
+    # own archived summary, and compare explicit frame indices only if present.
+    if (not _is_int(u.get("frame_hash")) or u["frame_hash"] != unity.get("frame_hash")
+            or not _is_int(frame.get("index")) or g.get("frame_index") != frame["index"]
+            or any(doc.get("frame_index", frame["index"]) != frame["index"]
+                   for doc in (sync, u, unity, gpu))):
+        return "frame identity conflicts with the unified capture"
+    for summary, doc in ((u, unity), (g, gpu)):
+        events = doc.get("events")
+        if not isinstance(events, list) or summary.get("event_count") != len(events):
+            return "event list differs from the unified capture summary"
+        if any(event.get("frame_index", frame["index"]) != frame["index"]
+               for event in events if isinstance(event, dict)):
+            return "event belongs to another frame"
+    return ""
+
+
+def reanalyze_unified_frame(index_document, unity_doc, gpu_doc):
+    """Refresh hints in memory using only the two validated sources of this index."""
+    reason = _correlation_blocker(index_document, unity_doc, gpu_doc)
+    matches = []
+    if not reason:
+        matches = match_draws(
+            unity_doc["events"], gpu_doc["events"],
+            exact=index_document["sync"]["status"] == UNIFIED_SYNC_STATUS,
+        )
+        reason = ("ordered draw signatures; not verified event identities" if matches else
+                  "insufficient unique ordered draw signatures")
+    previous = index_document.get("analysis")
+    analysis = dict(previous) if isinstance(previous, dict) else {}
+    analysis["correlation"] = {
+        "status": "heuristic" if matches else "timeline_only",
+        "reason": reason,
+        "matches": matches,
+    }
+    return dict(index_document, analysis=analysis)
 
 
 def _extract_document(payload, *, kind):

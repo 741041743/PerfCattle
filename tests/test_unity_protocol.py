@@ -408,6 +408,31 @@ def test_frame_debugger_event_detail_is_parsed_from_native_layout():
     }
 
 
+def test_frame_debugger_geometry_replay_checks_hash_and_budget(tmp_path, monkeypatch):
+    from perfcattle.unity import protocol
+
+    mesh = {"name": "Part", "vertices": [(1, 2, 3), (4, 5, 6)], "index_format": 0,
+            "submeshes": [{"index_count": 3, "indices": [0, 1, 0]}]}
+    raw = _detail_message(mesh=mesh)
+    detail = protocol.parse_frame_debugger_event_detail(raw)
+    geometry = detail.pop("geometry")
+    assert geometry["positions"] == [[1, 2, 3], [4, 5, 6]]
+    assert geometry["indices"] == [0, 1, 0] and geometry["status"] == "complete"
+    path = tmp_path / "capture.raw"
+    messages = [_event_list_message(2, 1, 1, [("Draw", 14)]), raw]
+    path.write_bytes(b"".join(struct.pack("<I", len(m)) + m for m in messages))
+    document = {"frame_hash": 1, "events": [{"index": 0, "detail": detail}]}
+    protocol.enrich_frame_debugger_geometry(document, path)
+    assert detail["geometry"]["status"] == "unavailable"
+    document["frame_hash"] = 2
+    monkeypatch.setattr(protocol, "_FRAME_GEOMETRY_VERTICES", 1)
+    protocol.enrich_frame_debugger_geometry(document, path)
+    assert detail["geometry"]["positions"] == [[1, 2, 3]]
+    assert not detail["geometry"]["indices"] and detail["geometry"]["reason"]
+    monkeypatch.setattr(protocol, "_EVENT_GEOMETRY_VERTICES", 1)
+    assert protocol.parse_frame_debugger_event_detail(raw)["geometry"]["status"] == "partial"
+
+
 def test_frame_debugger_detail_compaction_strips_repeated_preview_pixels():
     from perfcattle.unity.protocol import (
         _compact_frame_debugger_payload,
@@ -525,6 +550,48 @@ def test_frame_debugger_capture_follows_replaced_frame(tmp_path):
         bytes.fromhex("150000000200000001000000"),
         bytes.fromhex("1500000001000000"),
     ]
+
+
+def test_frame_debugger_changed_hash_rejects_late_detail_and_retries_tail(tmp_path):
+    session = _frame_debugger_session()
+    requests = []
+    events = [("First", 14), ("Last", 14)]
+    emit = session._on_frame_debugger_frame
+
+    def send(packet):
+        command = struct.unpack_from("<I", packet, 28)[0]
+        if command == 0:
+            emit(_event_list_message(1, 2, 2, events))
+        elif command == 2:
+            limit = struct.unpack_from("<I", packet, 32)[0]
+            requests.append(limit)
+            if len(requests) == 2:
+                emit(_event_list_message(2, 2, 2, events))
+                emit(_detail_message(index=1, real_shader_name="Late", preview=(1, 1, b"abcd")))
+            elif limit == 1:
+                emit(_detail_message(index=0, real_shader_name="First"))
+            elif requests.count(2) == 3:
+                emit(_detail_message(index=1, real_shader_name="Last"))
+
+    session._send = send
+    result = session.capture_frame_debugger(str(tmp_path / "late.raw"), timeout=0.03)
+    assert result["frame_hash"] == 2
+    assert [e["detail"]["real_shader_name"] for e in result["events"]] == ["First", "Last"]
+    assert requests == [1, 2, 1, 2, 2]
+    assert "preview" not in result and "event_previews" not in result
+
+
+def test_frame_debugger_truncated_mesh_keeps_verified_submeshes():
+    from perfcattle.unity.protocol import parse_frame_debugger_event_detail
+
+    mesh = {"name": "Part", "vertices": [(1, 2, 3)], "index_format": 1,
+            "submeshes": [{"index_count": 1, "indices": [0]}] * 2}
+    payload = _detail_message(mesh=mesh)
+    detail = parse_frame_debugger_event_detail(payload[:-1])
+    assert detail["mesh"]["submesh_count"] == 2
+    assert len(detail["mesh"]["submeshes"]) == 1
+    assert detail["mesh"]["parse_error"]
+    assert len(parse_frame_debugger_event_detail(payload)["mesh"]["submeshes"]) == 2
 
 
 def test_frame_debugger_capture_waits_for_frame_to_stabilize(tmp_path):

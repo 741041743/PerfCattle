@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from perfcattle.desktop import i18n
+from perfcattle.desktop.widgets.geometry_preview import GeometryPreview
 from perfcattle.desktop.model_utils import format_int as _fmt_int
 from perfcattle.gpu.schema import capture_thumbnail_info, summarize_capture
 from perfcattle.gpu.store import resolve_thumbnail_path
@@ -208,19 +209,32 @@ class GpuCaptureDetail(QWidget):
         self.tabs.setObjectName("gpuCaptureTabs")
         layout.addWidget(self.tabs, 1)
 
+        self.event_detail_table = _make_table(self)
+        self.event_detail_table.setObjectName("gpuEventDetailTable")
+        self.geometry_preview = GeometryPreview(self)
+        self.geometry_preview.setObjectName("gpuGeometryPreview")
+        self.geometry_preview.setWordWrap(True)
+        layout.addWidget(self.event_detail_table)
+        layout.addWidget(self.geometry_preview)
+
         self.events_table = _make_table(self.tabs)
         self.events_table.setObjectName("gpuEventsTable")
         self.resources_table = _make_table(self.tabs)
         self.resources_table.setObjectName("gpuResourcesTable")
         self.counters_table = _make_table(self)
         self.counters_table.setObjectName("gpuCountersTable")
+        self.buffers_table = _make_table(self.tabs)
+        self.buffers_table.setObjectName('gpuBuffersTable')
+        self.events_table.currentCellChanged.connect(self._show_event_detail)
         self.tables = {
+            'buffers': self.buffers_table,
             "events": self.events_table,
             "resources": self.resources_table,
             "counters": self.counters_table,
         }
         self.tabs.addTab(self.events_table, "GPU 事件")
         self.tabs.addTab(self.resources_table, "GPU 资源")
+        self.tabs.addTab(self.buffers_table, 'Buffer')
 
         self.clear()
 
@@ -319,7 +333,23 @@ class GpuCaptureDetail(QWidget):
         except Exception:
             self._clear_thumbnail()
 
+    def _show_event_detail(self, row):
+        event = self._events[row] if 0 <= row < len(self._events) else {}
+        details = event.get('details') if isinstance(event.get('details'), dict) else {}
+        geometry = details.get('geometry') if isinstance(details.get('geometry'), dict) else {}
+        self.geometry_preview.set_geometry(geometry)
+        rows = [(key, value) for key, value in details.items() if key != 'geometry']
+        for key, value in geometry.items():
+            if isinstance(value, list):
+                rows.append((key + f' ({len(value)})', value[:32]))
+            else:
+                rows.append((key, value))
+        _fill_table(self.event_detail_table, ['字段', '值'], rows)
+
     def _fill_empty_tables(self):
+        self._events = []
+        self._show_event_detail(-1)
+        self.buffers_table.setRowCount(0)
         _fill_table(self.events_table, ["#", "Kind", "名称", "CPU 时间 (ns)", "GPU 耗时", "详情"], [])
         _fill_table(
             self.resources_table,
@@ -596,6 +626,9 @@ class GpuCaptureDetail(QWidget):
                 else ""
             )
         _fill_table(self.events_table, headers, event_rows)
+        self._events = [event for event in events if isinstance(event, dict)]
+        if self._events:
+            self._show_event_detail(0)
         tooltip_column = 5 if draw_timings else 4
         for row, tooltip in enumerate(event_tooltips):
             if not tooltip:
@@ -628,6 +661,10 @@ class GpuCaptureDetail(QWidget):
             resource_rows,
         )
         resource_entries = [r for r in resources if isinstance(r, dict)]
+        _fill_table(self.buffers_table, ['ID', 'Kind', '名称', '长度', '详情'], [
+            [r.get('id'), r.get('kind'), r.get('name'), r.get('length'), r.get('details')]
+            for r in resource_entries if 'buffer' in str(r.get('kind')).lower()
+            and 'framebuffer' not in str(r.get('kind')).lower()])
         for row, resource in enumerate(resource_entries):
             details = resource.get("details")
             if isinstance(details, dict) and details:

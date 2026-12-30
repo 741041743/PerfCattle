@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <map>
 #include <utility>
+#include <thread>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -58,6 +59,9 @@ class GlesCaptureState {
   uint32_t register_or_update_resource(uint64_t key,
                                        const ResourceRecord& record);
   uint32_t find_resource(uint64_t key) const;
+  /* Removes a tracked resource and its key mapping. GL names can be reused
+   * after deletion, so the next registration receives fresh metadata/identity. */
+  void delete_resource(uint64_t key);
 
   /* Arms a capture for the next `frames` frames and opens the writer.
    * Rejects frames == 0, an already active capture, a second capture after a
@@ -93,10 +97,25 @@ class GlesCaptureState {
   /* GLES binding state. Updated regardless of whether a capture is active,
    * because applications bind state before/around the capture window. IDs are
    * stable resource IDs returned by register_resource(); 0 means "unbound".
-   * Limitation: this is a single global binding state per process (mirroring
-   * the layer's single set of per-function next pointers). Binding a different
-   * context resets it, so alternating or concurrent contexts can lose
-   * bindings for calls made on the other context. */
+   * Input bindings are context-local; element buffers follow the VAO. */
+  struct Attribute {
+    uint32_t buffer = 0, type = 0, components = 0, stride = 0, divisor = 0;
+    uint64_t offset = 0;
+    bool enabled = false, normalized = false, integer = false, constant = false;
+  };
+  struct VertexArray {
+    uint32_t element = 0;
+    std::map<uint32_t, Attribute> attributes;
+  };
+  void bind_vertex_array(uint32_t name);
+  void delete_vertex_array(uint32_t name);
+  enum class Field { Layout, Enabled, Divisor };
+  void update_attribute(uint32_t slot, Attribute a, Field field);
+  VertexArray vertex_array() const;
+  uint32_t bound_buffer(uint32_t target) const;
+  void set_buffer_length(uint32_t id, uint64_t length);
+  bool read_snapshot(uint32_t id, uint64_t offset, size_t bytes, void* out) const;
+  void set_draw_geometry(nlohmann::json geometry, uint32_t position);
   void bind_context(uint64_t context_id);
   void bind_program(uint32_t program_id);
   void bind_buffer(uint32_t target, uint32_t buffer_id);
@@ -219,12 +238,19 @@ class GlesCaptureState {
 
   uint64_t context_id_ = 0;
   uint32_t program_id_ = 0;
-  uint32_t array_buffer_ = 0;
-  uint32_t element_array_buffer_ = 0;
-  std::map<uint32_t, uint32_t> bound_buffers_;
+  struct Inputs {
+    uint32_t vao = 0, position = 0;
+    std::map<uint32_t, VertexArray> arrays;
+    std::map<uint32_t, uint32_t> buffers;
+    nlohmann::json geometry;
+  };
+  mutable std::map<std::thread::id, uint64_t> current_;
+  mutable std::map<uint64_t, Inputs> inputs_;
+  Inputs& inputs() const { return inputs_[current_[std::this_thread::get_id()]]; }
+  void flush_buffers_locked();
   uint32_t read_framebuffer_ = 0;
   uint32_t draw_framebuffer_ = 0;
-  uint32_t indirect_buffer_ = 0;
+  size_t snapshot_bytes_ = 0;
   int32_t viewport_x_ = 0;
   int32_t viewport_y_ = 0;
   int32_t viewport_width_ = 0;

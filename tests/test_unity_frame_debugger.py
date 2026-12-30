@@ -103,6 +103,8 @@ def test_protocol_backend_frame_debugger_persists_incomplete_details_warning(tmp
     assert result["details_complete"] is False
     assert result["detail_count"] == 0
     assert result["warning"] == "FrameDebugger details incomplete (0/1)"
+    assert result["frame_hash"] == 456
+    assert result["missing_detail_indices"] == [0]
     document = json.loads(
         (tmp_path / "frame_debugger_warn.frame-debugger.json").read_text(
             encoding="utf-8"
